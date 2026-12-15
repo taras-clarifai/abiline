@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -36,11 +37,16 @@ func run(ctx context.Context, args []string, output io.Writer) (returnErr error)
 	flags := flag.NewFlagSet("abiline", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	configPath := flags.String("config", "", "YAML configuration file")
+	showVersion := flags.Bool("version", false, "print the build's Git commit and exit")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {
 		return errUnexpectedArgs
+	}
+	if *showVersion {
+		_, err := io.WriteString(output, buildRevision()+"\n")
+		return err
 	}
 
 	var input io.Reader
@@ -103,7 +109,7 @@ func serve(ctx context.Context, address string, service *server.Service, logger 
 		activities.Wait()
 		exited <- err
 	}()
-	logger.InfoContext(ctx, "listening", "address", listener.Addr().String())
+	logger.InfoContext(ctx, "listening", "address", listener.Addr().String(), "version", buildRevision())
 
 	<-ctx.Done()
 	shutdown, stop := context.WithTimeout(context.Background(), 10*time.Second)
@@ -120,6 +126,17 @@ func serve(ctx context.Context, address string, service *server.Service, logger 
 	case <-shutdown.Done():
 		return shutdown.Err()
 	}
+}
+
+func buildRevision() string {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			if setting.Key == "vcs.revision" {
+				return setting.Value
+			}
+		}
+	}
+	return "unknown"
 }
 
 var errUnexpectedArgs = errors.New("unexpected positional arguments")

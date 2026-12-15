@@ -8,6 +8,8 @@ Run the commands from the Abiline checkout in one Bash shell with `sudo`. To try
 
 Use Linux with systemd 248+, cgroup v2, local storage with id-mapped mounts, Make, Go 1.26, Git, curl, tar and OpenSSL. Install [jai](https://jai.scs.stanford.edu/install.html) system-wide with its setuid launcher and dedicated `jai` user. This setup was tested on Ubuntu 24.04 with systemd 255 and jai 0.3.
 
+To cross-compile both binaries, use `make build GOOS=linux GOARCH=arm64` for 64-bit ARM or `make build GOOS=linux GOARCH=arm GOARM=7` for 32-bit ARMv7. Copy the binaries from `bin/` to the target machine before installing them. Use `abiline -version` to print the build's Git commit.
+
 ```sh
 stat -fc %T /sys/fs/cgroup   # expect cgroup2fs
 jai --version

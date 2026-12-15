@@ -2,6 +2,8 @@ GO ?= go
 SQLC ?= sqlc
 TEST_FLAGS ?=
 
+export GOOS GOARCH GOARM GOARM64
+
 .PHONY: build lint test test-unit test-integration test-jails test-live test-live-opencode vendors sqlc vet-sqlc-local
 
 build:
