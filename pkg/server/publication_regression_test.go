@@ -119,6 +119,8 @@ func TestIntegrationReconcilesDraftCreatedOnLastPublicationAttempt(t *testing.T)
 				pullNumber, request.Body, request.Base, request.Head, strings.TrimSpace(string(sha))))
 			w.WriteHeader(http.StatusBadGateway)
 			return true
+		case r.URL.Path == "/repos/owner/tracker/issues/comments/100/reactions" && creates.Load() == 0:
+			return false
 		case r.Method != http.MethodGet:
 			t.Errorf("unexpected GitHub write: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusMethodNotAllowed)

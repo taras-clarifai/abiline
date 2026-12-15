@@ -116,6 +116,9 @@ func (s *Service) enqueue(ctx context.Context, request common.SubmitRequest, dig
 		reply = queuedReceipt(task.ID, id)
 		return nil
 	})
+	if err == nil && reply.ExecutionID == id {
+		s.acknowledgeSubmission(ctx, request.Target, request.Event)
+	}
 	return reply, err
 }
 

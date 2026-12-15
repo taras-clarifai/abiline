@@ -9,6 +9,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -22,6 +23,23 @@ import (
 
 var errInvalidCommentResponse = errors.New("GitHub did not return a result comment ID")
 var checksLine = regexp.MustCompile(`(?i)checks:[ \t]*([^\r\n]+)`)
+
+func (s *Service) acknowledgeSubmission(ctx context.Context, target common.Target, event common.TriggerEvent) {
+	owner, repo, _ := strings.Cut(target.Repository, "/")
+	if event.Type == eventIssueComment {
+		id, _ := strconv.ParseInt(event.ID, 10, 64)
+		if _, _, err := s.github.Reactions.CreateIssueCommentReaction(ctx, owner, repo, id, "eyes"); err != nil {
+			s.logger.WarnContext(ctx, "could not react to triggering comment")
+		}
+	}
+	if target.Type == targetPull {
+		if _, _, err := s.github.Issues.CreateComment(ctx, owner, repo, target.Number, github.IssueCommentRequest{
+			Body: "Working on it.",
+		}); err != nil {
+			s.logger.WarnContext(ctx, "could not post PR acknowledgment")
+		}
+	}
+}
 
 func (s *Service) deliverComments(ctx context.Context, now int64) error {
 	pending, err := s.store.ListPendingComments(ctx, now)

@@ -145,7 +145,14 @@ func TestIntegrationNewIssueSourceOnlyAppliesDuringReservation(t *testing.T) {
 }
 
 func TestIntegrationSubmitReplay(t *testing.T) {
-	handler, store := issueFixture(t, []string{"maintainer"})
+	var reactions atomic.Int32
+	service, store, _ := newIssueFixture(t, []string{"maintainer"}, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && r.URL.Path == "/repos/owner/tracker/issues/comments/100/reactions" {
+			reactions.Add(1)
+		}
+		return false
+	})
+	handler := service.Handler()
 	id := reserveFixture(t, handler)
 	body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
 		"event":{"type":"issue_comment","id":"100"},"message":"first prompt","context":"opaque",
@@ -171,6 +178,9 @@ func TestIntegrationSubmitReplay(t *testing.T) {
 	conflict := post(handler, "/tasks", "key", strings.Replace(body, "first prompt", "changed prompt", 1))
 	if conflict.Code != 409 {
 		t.Fatalf("different payload accepted on replay: %d %s", conflict.Code, conflict.Body)
+	}
+	if reactions.Load() != 1 {
+		t.Fatalf("got %d reactions for one accepted comment", reactions.Load())
 	}
 	init := post(handler, "/tasks/init", "key", initIssue)
 	if init.Code != 200 || !strings.Contains(init.Body.String(), `"setup_required":false`) {
@@ -826,8 +836,20 @@ func testDraftPublication(t *testing.T, mode string) {
 func TestIntegrationReservePullRequest(t *testing.T) {
 	var sha, review string
 	var superseded, protected atomic.Bool
+	var reactions, comments atomic.Int32
 	service := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
 		switch r.URL.Path {
+		case "/repos/owner/backend/issues/comments/200/reactions":
+			reactions.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		case "/repos/owner/backend/issues/12/comments":
+			var comment struct{ Body string }
+			if err := json.NewDecoder(r.Body).Decode(&comment); err != nil ||
+				r.Method != http.MethodPost || comment.Body != "Working on it." {
+				t.Errorf("unexpected PR acknowledgment: %s %q (%v)", r.Method, comment.Body, err)
+			}
+			comments.Add(1)
+			fmt.Fprint(w, `{"id":400}`)
 		case "/repos/owner/backend/pulls/12", "/repos/owner/backend/pulls/13":
 			fork := r.URL.Path[len(r.URL.Path)-2:] == "13"
 			source, number := "owner/backend", 12
@@ -858,6 +880,9 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 			fmt.Fprintf(w, `{"id":%d,"user":{"login":"maintainer"},
 				"issue_url":"https://api.github.com/repos/owner/backend/issues/%d"}`, id, number)
 		default:
+			if r.Method == http.MethodPost {
+				t.Errorf("unexpected GitHub POST: %s", r.URL.Path)
+			}
 			return false
 		}
 		return true
@@ -897,8 +922,14 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 	if response := post(handler, "/tasks", "key", wrongType); response.Code != 409 {
 		t.Fatalf("mismatched initial event type: %d %s", response.Code, response.Body)
 	}
+	if reactions.Load() != 0 || comments.Load() != 0 {
+		t.Fatal("acknowledged PR before accepting a submission")
+	}
 	if response := post(handler, "/tasks", "key", execution); response.Code != 202 {
 		t.Fatalf("PR comment did not queue: %d %s", response.Code, response.Body)
+	}
+	if reactions.Load() != 1 || comments.Load() != 1 {
+		t.Fatalf("PR comment: got %d reactions and %d acknowledgments", reactions.Load(), comments.Load())
 	}
 	protected.Store(true)
 	if response := post(handler, "/tasks/init", "key", request); response.Code != 409 {
@@ -909,6 +940,9 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 		"event":{"type":"pull_request_review","id":"300","head_sha":%q},"message":"address review feedback"}`, task.ID, sha)
 	if response := post(handler, "/tasks", "key", feedback); response.Code != 202 {
 		t.Fatalf("current review did not queue: %d %s", response.Code, response.Body)
+	}
+	if reactions.Load() != 1 || comments.Load() != 2 {
+		t.Fatalf("after review: got %d reactions and %d acknowledgments", reactions.Load(), comments.Load())
 	}
 	for _, script := range []string{":", "echo changed > README"} {
 		setAgentScript(t, service, script)
@@ -991,6 +1025,14 @@ func newIssueFixture(t *testing.T, allowed []string, extraHandlers ...func(http.
 			fmt.Fprint(w, `{"full_name":"Owner/Backend","permissions":{"push":true}}`)
 		case "/repos/owner/backend/git/ref/heads/main":
 			fmt.Fprint(w, `{"ref":"refs/heads/main","object":{"sha":"2222222222222222222222222222222222222222"}}`)
+		case "/repos/owner/tracker/issues/comments/100/reactions", "/repos/owner/tracker/issues/comments/103/reactions",
+			"/repos/owner/tracker/issues/comments/104/reactions":
+			var reaction struct{ Content string }
+			if err := json.NewDecoder(r.Body).Decode(&reaction); err != nil ||
+				r.Method != http.MethodPost || reaction.Content != "eyes" {
+				t.Errorf("unexpected reaction: %s %q (%v)", r.Method, reaction.Content, err)
+			}
+			fmt.Fprint(w, `{}`)
 		case "/repos/owner/tracker/issues/comments/100", "/repos/owner/tracker/issues/comments/101",
 			"/repos/owner/tracker/issues/comments/102", "/repos/owner/tracker/issues/comments/103",
 			"/repos/owner/tracker/issues/comments/104":
