@@ -33,7 +33,7 @@ func TestIntegrationLifecycle(t *testing.T) {
 	http.DefaultTransport = stopDuringValidation(cancel)
 	defer func() { http.DefaultTransport = transport }()
 	t.Setenv("STATE_DIRECTORY", filepath.Join(t.TempDir(), "state"))
-	t.Setenv("AGENT_API_KEY", "dummy-api-key")
+	t.Setenv("ABI_AGENT_API_KEY", "dummy-api-key")
 	t.Setenv("GITHUB_PAT", "dummy-github-pat")
 	t.Setenv("TASK_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 	t.Setenv("PATH", t.TempDir())

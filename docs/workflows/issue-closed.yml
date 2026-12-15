@@ -16,5 +16,5 @@ jobs:
       - name: Finalize task
         env:
           ABI_SERVER_URL: ${{ vars.ABI_SERVER_URL }}
-          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+          ABI_AGENT_API_KEY: ${{ secrets.ABI_AGENT_API_KEY }}
         run: abi-cli finalize

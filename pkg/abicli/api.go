@@ -20,7 +20,7 @@ import (
 
 var (
 	errServerURL = errors.New("ABI_SERVER_URL must be an HTTPS URL or loopback HTTP URL")
-	errAPIKey    = errors.New("AGENT_API_KEY is missing or invalid")
+	errAPIKey    = errors.New("ABI_AGENT_API_KEY is missing or invalid")
 	errTransport = errors.New("server response unavailable")
 )
 
@@ -40,7 +40,7 @@ func newAPI(log io.Writer) (*api, error) {
 	if err != nil || !validServerURL(baseURL) {
 		return nil, errServerURL
 	}
-	key := os.Getenv("AGENT_API_KEY")
+	key := os.Getenv("ABI_AGENT_API_KEY")
 	if strings.TrimSpace(key) == "" || strings.ContainsAny(key, "\r\n") {
 		return nil, errAPIKey
 	}

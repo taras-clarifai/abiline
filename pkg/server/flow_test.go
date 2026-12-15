@@ -425,7 +425,7 @@ func TestIntegrationProvisionedCleanup(t *testing.T) {
 	directory := t.TempDir()
 	service.cfg.Hooks.TimeoutSeconds = 3
 	t.Setenv("HOME", directory)
-	t.Setenv("AGENT_API_KEY", "controller-secret")
+	t.Setenv("ABI_AGENT_API_KEY", "controller-secret")
 
 	handler := service.Handler()
 	id := reserveFixture(t, handler)
@@ -449,7 +449,7 @@ func TestIntegrationProvisionedCleanup(t *testing.T) {
 				"TASK_EFFECT": effect,
 				"TASK_EMPTY":  "",
 			},
-			Cleanup: "set -eu\n[ \"$PWD\" = / ]\n[ \"$ROLE\" = cleanup ]\n[ -z \"${AGENT_API_KEY+x}\" ]\n[ -z \"$TASK_EMPTY\" ]\n" +
+			Cleanup: "set -eu\n[ \"$PWD\" = / ]\n[ \"$ROLE\" = cleanup ]\n[ -z \"${ABI_AGENT_API_KEY+x}\" ]\n[ -z \"$TASK_EMPTY\" ]\n" +
 				"if [ ! -e \"$TASK_EFFECT\" ]; then : > \"$TASK_EFFECT\"; exit 1; fi\n" +
 				"printf '%s' \"$TASK_VALUE\" > \"$TASK_EFFECT\"\n",
 		},
@@ -617,7 +617,7 @@ set -eu
 [ "$ROLE" = "agent only" ]
 [ "$1 $2 $3 $4 $5 $6 $7" = "run --standalone --session $4 --format json --model" ]
 [ "$8" = "openai/gpt-6-luna" ]
-[ -z "${AGENT_API_KEY+x}" ]
+[ -z "${ABI_AGENT_API_KEY+x}" ]
 [ "$TASK_VALUE" = "saved" ]
 [ -f README ]
 case "$(cat)" in

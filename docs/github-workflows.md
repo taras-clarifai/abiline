@@ -44,9 +44,9 @@ Invalid or repeated `repo:` lines block new tasks. Follow-ups always use the sav
 
 `abi-cli` takes the text after `@abi` as the request. It collects the description, prior discussion and, for PRs, reviews, inline comments and changed file names. This context excludes the triggering body but includes its inline comments. The CLI strips HTML comments and elements with their contents, preserving Markdown code and autolinks. Use backticks or code blocks around code containing angle brackets.
 
-When adapting the examples, keep these steps in the same job and use a private temporary directory for `ABI_WORKDIR`:
+When adapting the examples, keep these steps in the same job and use a private temporary directory for `ABI_WORKDIR`. Pass the protected `ABI_AGENT_API_KEY` secret to each `abi-cli` step, including finalization:
 
-1. **Initialize.** `abi-cli init --bot abi --state "$ABI_WORKDIR/state.json"` reads [the event name and payload](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#default-environment-variables) (`GITHUB_EVENT_NAME`, `GITHUB_EVENT_PATH`) and uses `GH_TOKEN` to collect context. For a forwarded review, also pass `--review-number` and `--review-id`. On `POST /tasks/init` success, the CLI saves its state and writes `task_id` and `setup_required` to `GITHUB_OUTPUT`. Skipped events leave both outputs unset.
+1. **Initialize.** `abi-cli init --bot abi --state "$ABI_WORKDIR/state.json"` reads [the event name and payload](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#default-environment-variables) (`GITHUB_EVENT_NAME`, `GITHUB_EVENT_PATH`) and uses `ABI_GH_TOKEN` to collect context. For a forwarded review, also pass `--review-number` and `--review-id`. On `POST /tasks/init` success, the CLI saves its state and writes `task_id` and `setup_required` to `GITHUB_OUTPUT`. Skipped events leave both outputs unset.
 2. **Set up once.** Provision resources only when `steps.abi.outputs.setup_required == 'true'`. Use the stable `task_id` to name them.
 3. **Submit.** If `steps.abi.outputs.task_id` is present and earlier steps succeeded, run `abi-cli submit --state "$ABI_WORKDIR/state.json"` with any [setup files](#optional-setup-and-cleanup). `POST /tasks` returns `202` once queued. Commands are limited to 8 KiB, context to 32 KiB and the full submission to 256 KiB.
 
@@ -87,7 +87,7 @@ For private repositories in one organization, keep [abiline-review.yml](workflow
 on:
   workflow_call:
     secrets:
-      AGENT_API_KEY:
+      ABI_AGENT_API_KEY:
         required: true
 ```
 
@@ -104,7 +104,7 @@ jobs:
       pull-requests: read
     uses: acme/automation/.github/workflows/abiline.yml@v1
     secrets:
-      AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+      ABI_AGENT_API_KEY: ${{ secrets.ABI_AGENT_API_KEY }}
 ```
 
 GitHub preserves the original event and caller repository. The called jobs can narrow the caller's permissions but cannot expand them. [Pass the environment secret by name](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow) even though its value lives only in the caller's `abi` environment. The calling job cannot set `environment` or insert steps between `init` and `submit`.
@@ -119,7 +119,7 @@ if: >-
   (github.repository == 'acme/api' || github.repository == 'acme/web')
 ```
 
-Install trusted `setup.sh` and `cleanup.sh` pairs under `/opt/abi/acme/api/` and `/opt/abi/acme/web/` on each eligible runner. In `&provision`, invoke `"/opt/abi/$GITHUB_REPOSITORY/setup.sh" "$TASK_ID" > "$ABI_WORKDIR/setup.json"`. In the successful provisioning branch of `&submit`, use `--cleanup-file "/opt/abi/$GITHUB_REPOSITORY/cleanup.sh"`. Other repositories submit without either file. This selects scripts by the repository receiving the event, even if `ABI_SOURCE_REPOSITORY` points elsewhere.
+Install trusted `setup.sh` and `cleanup.sh` pairs under `/opt/abi/acme/api/` and `/opt/abi/acme/web/` on each eligible runner. In `&provision`, invoke `"/opt/abi/$GITHUB_REPOSITORY/setup.sh" "$ABI_TASK_ID" > "$ABI_WORKDIR/setup.json"`. In the successful provisioning branch of `&submit`, use `--cleanup-file "/opt/abi/$GITHUB_REPOSITORY/cleanup.sh"`. Other repositories submit without either file. This selects scripts by the repository receiving the event, even if `ABI_SOURCE_REPOSITORY` points elsewhere.
 
 ## Logs and recovery
 

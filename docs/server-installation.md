@@ -81,8 +81,8 @@ umask 077
 api=$(openssl rand -hex 32)
 key=$(openssl rand -base64 32)
 cat > /etc/abiline/credentials.env <<EOF
-# Shared bearer key: copy only this value to the trusted runner's AGENT_API_KEY secret.
-AGENT_API_KEY=$api
+# Shared bearer key: copy only this value to the protected GitHub environment's ABI_AGENT_API_KEY secret.
+ABI_AGENT_API_KEY=$api
 # Independent 32-byte key: back up separately from SQLite to recover saved tasks.
 TASK_ENCRYPTION_KEY=$key
 # Controller-only fine-grained token for GitHub API calls and Git transport.

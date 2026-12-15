@@ -77,18 +77,18 @@ jobs:
       - name: Verify review and initialize task
         id: abi
         env:
-          GH_TOKEN: ${{ github.token }}
-          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
-          PR_NUMBER: ${{ needs.selector.outputs.number }}
-          REVIEW_ID: ${{ needs.selector.outputs.review_id }}
+          ABI_GH_TOKEN: ${{ github.token }}
+          ABI_AGENT_API_KEY: ${{ secrets.ABI_AGENT_API_KEY }}
+          ABI_PR_NUMBER: ${{ needs.selector.outputs.number }}
+          ABI_REVIEW_ID: ${{ needs.selector.outputs.review_id }}
         run: |
           abi-cli init --bot abi --state "$ABI_WORKDIR/state.json" \
-            --review-number "$PR_NUMBER" --review-id "$REVIEW_ID"
+            --review-number "$ABI_PR_NUMBER" --review-id "$ABI_REVIEW_ID"
 
       - name: Submit task
         if: steps.abi.outputs.task_id != ''
         env:
-          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+          ABI_AGENT_API_KEY: ${{ secrets.ABI_AGENT_API_KEY }}
         run: abi-cli submit --state "$ABI_WORKDIR/state.json"
 
       - name: Remove local request files

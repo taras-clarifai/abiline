@@ -8,7 +8,7 @@ import (
 func TestProcessEnvironment(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("AGENT_API_KEY", "controller-only")
+	t.Setenv("ABI_AGENT_API_KEY", "controller-only")
 	t.Setenv("WRAPPER_CONFIG_DIR", "/example")
 	env, err := processEnvironment(map[string]string{"TASK_VALUE": "task"})
 	if err != nil {

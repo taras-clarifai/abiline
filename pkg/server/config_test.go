@@ -18,7 +18,7 @@ func TestLoadConfig(t *testing.T) {
 	}
 	t.Setenv("PATH", dir)
 	t.Setenv("STATE_DIRECTORY", filepath.Join(t.TempDir(), "state"))
-	t.Setenv("AGENT_API_KEY", "dummy-api-key")
+	t.Setenv("ABI_AGENT_API_KEY", "dummy-api-key")
 	t.Setenv("GITHUB_PAT", "dummy-github-pat")
 	t.Setenv("TASK_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString(make([]byte, 32)))
 
@@ -66,6 +66,7 @@ cleanup: {command: [/bin/sh, -eu, -s]}
 		"cleanup: {command: []}",
 		"environment: {reserved_prefixes: ['']}",
 		"environment: {reserved_prefixes: [BOX_]}\nagent: {passthrough_environment: [BOX_CONFIG]}",
+		"agent: {passthrough_environment: [ABI_AGENT_API_KEY]}",
 		"max_concurrent: 0",
 		"unknown_field: true",
 		"---\n{}\n---\n{}",

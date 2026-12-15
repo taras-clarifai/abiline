@@ -60,7 +60,7 @@ func TestFinalize(t *testing.T) {
 			defer server.Close()
 			setEvent(t, tt.event, tt.payload)
 			t.Setenv("ABI_SERVER_URL", server.URL)
-			t.Setenv("AGENT_API_KEY", "test-key")
+			t.Setenv("ABI_AGENT_API_KEY", "test-key")
 			var log bytes.Buffer
 			err := Run(t.Context(), []string{"finalize"}, &log)
 			if (err != nil) != tt.wantError {

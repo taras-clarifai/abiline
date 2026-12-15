@@ -72,7 +72,7 @@ The `Jails` subtest probes strict mode through workspace Git, supplies a hook on
 
 ## Check the installed service without GitHub
 
-Use a disposable installation with fresh state. Follow [server installation](server-installation.md) with a dummy nonempty `GITHUB_PAT` and a test-only API key. Keep the normal random encryption key. With `AGENT_API_KEY` exported in the test client shell, run from the Abiline checkout:
+Use a disposable installation with fresh state. Follow [server installation](server-installation.md) with a dummy nonempty `GITHUB_PAT` and a test-only API key. Keep the normal random encryption key. With `ABI_AGENT_API_KEY` exported in the test client shell, run from the Abiline checkout:
 
 ```sh
 sudo systemctl is-enabled abiline.service
@@ -83,7 +83,7 @@ check_service() {
   sudo journalctl -b "_SYSTEMD_INVOCATION_ID=$(systemctl show abiline.service -p InvocationID --value)" -n 15 --no-pager
 }
 check_service
-curl -i -H "Authorization: Bearer $AGENT_API_KEY" -H 'Content-Type: application/json' \
+curl -i -H "Authorization: Bearer $ABI_AGENT_API_KEY" -H 'Content-Type: application/json' \
   -d '{}' http://127.0.0.1:8765/tasks/init
 (
   set -eu
@@ -105,10 +105,10 @@ Expect `enabled`, `active`, `KillMode=control-group`, `SendSIGKILL=yes`, `Delega
 
 `abi-cli init` reads GitHub discussion data and the server independently verifies the event. Invented IDs and a local Git directory alone cannot queue a task. For a real repository follow [client installation](client-installation.md). For an isolated server rehearsal use a disposable VM with a local REST fixture and Git remote as described below.
 
-Supply a test fixture for `api.github.com` and `github.com` over HTTPS on loopback. See the [integration tests](../pkg/server/flow_test.go) for sample REST responses. Use a private test CA and scope the hosts file and CA bundle to the controller and client units with `BindReadOnlyPaths=`. Include the normal system CAs so OpenCode can still reach its provider. Check both names resolve to loopback inside each unit. Serve Git fetch and push with `git http-backend` against a disposable bare repository with `http.receivepack=true`. Use dummy tokens for both `GH_TOKEN` and `GITHUB_PAT`.
+Supply a test fixture for `api.github.com` and `github.com` over HTTPS on loopback. See the [integration tests](../pkg/server/flow_test.go) for sample REST responses. Use a private test CA and scope the hosts file and CA bundle to the controller and client units with `BindReadOnlyPaths=`. Include the normal system CAs so OpenCode can still reach its provider. Check both names resolve to loopback inside each unit. Serve Git fetch and push with `git http-backend` against a disposable bare repository with `http.receivepack=true`. Use dummy tokens for both `ABI_GH_TOKEN` and `GITHUB_PAT`.
 
 1. Use a tracked `README` containing `Original`. In the [server YAML](abiline.yaml), select the probed model, allow the fixture author, enable all four hook paths and cleanup, then restart. Use readable shell scripts that append their phase to `.abiline/hooks` after `mkdir -p .abiline`. Have cleanup check its saved test variable and write an idempotent marker in its own home.
-2. In a private directory on local storage, run `abi-cli init --state first.json` with an issue comment event such as `@abi Replace Original with Abiline in README. Do not commit.` Use the [client environment](github-workflows.md#dispatch-a-command) and the test server's `AGENT_API_KEY`. Submit with `abi-cli submit --state first.json --env-file setup.json --cleanup-file cleanup.sh`. Expect `200`, `setup_required=true`, then `202`. Replay `abi-cli submit --state first.json` and compare execution IDs.
+2. In a private directory on local storage, run `abi-cli init --state first.json` with an issue comment event such as `@abi Replace Original with Abiline in README. Do not commit.` Use the [client environment](github-workflows.md#dispatch-a-command) and the test server's `ABI_AGENT_API_KEY`. Submit with `abi-cli submit --state first.json --env-file setup.json --cleanup-file cleanup.sh`. Expect `200`, `setup_required=true`, then `202`. Replay `abi-cli submit --state first.json` and compare execution IDs.
 3. Check `after_create`, `before_run`, `after_run`, `before_publish` in order. Verify the pushed commit changes only `README`, a draft is recorded and the result and `abi: finished` label are delivered. A `202` alone proves only queue acceptance.
 4. Restart the service, use a new event ID and state file, and ask which word was inserted without using tools. Return an empty discussion to the CLI so the answer can only come from the session. Expect the same task and session, `setup_required=false`, a new execution, the remembered word, and only `before_run` and `after_run`.
 5. Mark the issue closed and run `abi-cli finalize` with the closure event. Expect `202`. Check cleanup ran once, even after a duplicate closure, and setup data was cleared. The worktree and session are retained.

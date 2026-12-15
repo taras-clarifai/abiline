@@ -164,7 +164,7 @@ func githubClient(client *github.Client) (*github.Client, error) {
 	if client != nil {
 		return client, nil
 	}
-	token := os.Getenv("GH_TOKEN")
+	token := os.Getenv("ABI_GH_TOKEN")
 	if token == "" {
 		return nil, errGitHubToken
 	}

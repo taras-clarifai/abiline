@@ -33,7 +33,7 @@ var (
 	errCleanupCommand  = errors.New("invalid or unavailable cleanup.command")
 	errIssuePrompt     = errors.New("invalid agent.issue_prompt template")
 	errPRPrompt        = errors.New("invalid agent.pr_prompt template")
-	errMissingAPIKey   = errors.New("AGENT_API_KEY is required")
+	errMissingAPIKey   = errors.New("ABI_AGENT_API_KEY is required")
 	errMissingPAT      = errors.New("GITHUB_PAT is required")
 	errInvalidKey      = errors.New("TASK_ENCRYPTION_KEY must be an independent 32-byte key encoded in base64")
 	errMissingRoot     = errors.New("an absolute persistent root_directory or STATE_DIRECTORY is required")
@@ -226,7 +226,7 @@ func (c *Config) Address() string {
 }
 
 func (c *Config) loadSecrets() error {
-	c.APIKey = os.Getenv("AGENT_API_KEY")
+	c.APIKey = os.Getenv("ABI_AGENT_API_KEY")
 	if strings.TrimSpace(c.APIKey) == "" {
 		return errMissingAPIKey
 	}

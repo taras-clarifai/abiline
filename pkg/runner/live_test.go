@@ -77,7 +77,7 @@ func TestLiveOpenCode(t *testing.T) {
 	if err := os.WriteFile(controllerFile, []byte("synthetic controller data"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("AGENT_API_KEY", "synthetic-controller-key")
+	t.Setenv("ABI_AGENT_API_KEY", "synthetic-controller-key")
 	t.Setenv("GITHUB_PAT", "synthetic-controller-pat")
 	t.Setenv("TASK_ENCRYPTION_KEY", "synthetic-controller-key-for-state")
 	environment := map[string]string{"ABILINE_LIVE_VALUE": "synthetic-task-value"}
@@ -128,7 +128,7 @@ func TestLiveOpenCode(t *testing.T) {
 		test ! -r "$1"
 		test ! -r "$2"
 		test "$ABILINE_LIVE_VALUE" = synthetic-task-value
-		test -z "${AGENT_API_KEY+x}${GITHUB_PAT+x}${TASK_ENCRYPTION_KEY+x}"
+		test -z "${ABI_AGENT_API_KEY+x}${GITHUB_PAT+x}${TASK_ENCRYPTION_KEY+x}"
 	`, "live-check", controllerFile, filepath.Join(spaces[1].Path, ".git", "HEAD"), cfg.ModeVariable)
 	version := strings.TrimSpace(string(probe(t, spaces[0].Path, "opencode", "--version")))
 	switch strings.TrimPrefix(strings.TrimPrefix(version, "opencode "), "v") {
@@ -157,7 +157,7 @@ func TestLiveOpenCode(t *testing.T) {
 		const gitProbe = `alias.abiline-check=!f() {
 			test "$(printenv "$1")" = strict &&
 			test ! -r "$HOME/$2" && test ! -r "$3" && test ! -r "$4" &&
-			test -z "${AGENT_API_KEY+x}${GITHUB_PAT+x}${TASK_ENCRYPTION_KEY+x}${ABILINE_LIVE_VALUE+x}"
+			test -z "${ABI_AGENT_API_KEY+x}${GITHUB_PAT+x}${TASK_ENCRYPTION_KEY+x}${ABILINE_LIVE_VALUE+x}"
 		}; f`
 		if _, err := space.localGit(ctx, "-c", gitProbe, "abiline-check", cfg.ModeVariable, sentinel, controllerFile, sibling); err != nil {
 			t.Fatalf("workspace Git isolation failed: %v", err)
@@ -165,7 +165,7 @@ func TestLiveOpenCode(t *testing.T) {
 		check := fmt.Sprintf(`set -eu
 			test "$(printenv %s)" = strict
 			test "$ABILINE_LIVE_VALUE" = synthetic-task-value
-			test -z "${AGENT_API_KEY+x}${GITHUB_PAT+x}${TASK_ENCRYPTION_KEY+x}"
+			test -z "${ABI_AGENT_API_KEY+x}${GITHUB_PAT+x}${TASK_ENCRYPTION_KEY+x}"
 			test ! -r "$HOME/%s"
 			test ! -r "$LIVE_CONTROLLER"
 			test ! -r "$LIVE_SIBLING"

@@ -20,7 +20,7 @@ const (
 	maxEntries   = 20
 )
 
-var errGitHubToken = errors.New("GH_TOKEN is required to collect GitHub context")
+var errGitHubToken = errors.New("ABI_GH_TOKEN is required to collect GitHub context")
 
 func issueContext(ctx context.Context, gh *github.Client, t trigger, issue *github.Issue, log io.Writer) (string, error) {
 	var text strings.Builder

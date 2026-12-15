@@ -16,9 +16,9 @@ abi-cli --help
 
 ## 2. Configure GitHub Actions
 
-In the repository that receives requests, [create a GitHub environment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) named `abi`. Restrict deployments to the protected default branch. Add `AGENT_API_KEY` from the server's `/etc/abiline/credentials.env` as an **environment secret**. Anyone with this key is trusted to supply prompts, context and, when enabled, executable cleanup scripts.
+In the repository that receives requests, [create a GitHub environment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) named `abi`. Restrict deployments to the protected default branch. Add `ABI_AGENT_API_KEY` from the server's `/etc/abiline/credentials.env` as an **environment secret**. Anyone with this key is trusted to supply prompts, context and, when enabled, executable cleanup scripts.
 
-Keep `GITHUB_PAT` and `TASK_ENCRYPTION_KEY` on the server. The workflows use GitHub's short-lived, read-only job token as `GH_TOKEN` to collect context.
+Keep `GITHUB_PAT` and `TASK_ENCRYPTION_KEY` on the server. The workflows pass GitHub's short-lived, read-only job token to `abi-cli` as `ABI_GH_TOKEN` to collect context.
 
 Set these **repository Actions variables** under **Settings > Secrets and variables > Actions > Variables**:
 
@@ -43,7 +43,7 @@ The per-event examples in [workflows/](workflows/) are for [separate issue and c
 
 ### Why a PR review takes two runs
 
-Ordinary issue and PR comments run against the default branch. A [submitted review](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_review) runs against the PR merge ref, where the proposed changes can modify the workflow itself. The protected `abi` environment only releases `AGENT_API_KEY` on the default branch.
+Ordinary issue and PR comments run against the default branch. A [submitted review](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_review) runs against the PR merge ref, where the proposed changes can modify the workflow itself. The protected `abi` environment only releases `ABI_AGENT_API_KEY` on the default branch.
 
 1. **Capture.** `abiline-review.yml` runs on a GitHub-hosted runner without Abiline credentials. The next run does not receive the original review payload, so this job uploads a small JSON artifact containing only the PR number and review ID. Nonmatching reviews produce an empty JSON object.
 2. **Verify and dispatch.** When `Abiline review capture` completes, GitHub starts `abiline.yml` on the default branch via [`workflow_run`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run). A GitHub-hosted job checks the run and validates the untrusted IDs. GitHub schedules the trusted job only for valid IDs and an allowed reviewer. There, `abi-cli` fetches the PR and review from GitHub and verifies them against the run before submitting the request.

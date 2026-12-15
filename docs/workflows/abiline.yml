@@ -1,5 +1,5 @@
 # Copy only abiline.yml and abiline-review.yml to .github/workflows/ on the default branch.
-# Set ABI_ALLOWED_USERS as a repository variable and AGENT_API_KEY in the protected abi environment.
+# Set ABI_ALLOWED_USERS as a repository variable and ABI_AGENT_API_KEY in the protected abi environment.
 name: Abiline
 
 on:
@@ -41,19 +41,19 @@ jobs:
       - name: Initialize issue task
         id: abi
         env:
-          GH_TOKEN: ${{ github.token }}
-          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
-          SOURCE_REPOSITORY: ${{ vars.ABI_SOURCE_REPOSITORY }}
-          BASE_BRANCH: ${{ vars.ABI_BASE_BRANCH }}
+          ABI_GH_TOKEN: ${{ github.token }}
+          ABI_AGENT_API_KEY: ${{ secrets.ABI_AGENT_API_KEY }}
+          ABI_SOURCE_REPOSITORY: ${{ vars.ABI_SOURCE_REPOSITORY }}
+          ABI_BASE_BRANCH: ${{ vars.ABI_BASE_BRANCH }}
         run: |
           abi-cli init --bot abi --state "$ABI_WORKDIR/state.json" \
-            --source "$SOURCE_REPOSITORY" --base "$BASE_BRANCH"
+            --source "$ABI_SOURCE_REPOSITORY" --base "$ABI_BASE_BRANCH"
 
       - &submit
         name: Submit task
         if: steps.abi.outputs.task_id != ''
         env:
-          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+          ABI_AGENT_API_KEY: ${{ secrets.ABI_AGENT_API_KEY }}
         run: abi-cli submit --state "$ABI_WORKDIR/state.json"
 
       - &cleanup
@@ -82,8 +82,8 @@ jobs:
       - name: Initialize PR task
         id: abi
         env:
-          GH_TOKEN: ${{ github.token }}
-          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+          ABI_GH_TOKEN: ${{ github.token }}
+          ABI_AGENT_API_KEY: ${{ secrets.ABI_AGENT_API_KEY }}
         run: abi-cli init --bot abi --state "$ABI_WORKDIR/state.json"
 
       - *submit
@@ -153,13 +153,13 @@ jobs:
       - name: Verify review and initialize task
         id: abi
         env:
-          GH_TOKEN: ${{ github.token }}
-          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
-          PR_NUMBER: ${{ needs.selector.outputs.number }}
-          REVIEW_ID: ${{ needs.selector.outputs.review_id }}
+          ABI_GH_TOKEN: ${{ github.token }}
+          ABI_AGENT_API_KEY: ${{ secrets.ABI_AGENT_API_KEY }}
+          ABI_PR_NUMBER: ${{ needs.selector.outputs.number }}
+          ABI_REVIEW_ID: ${{ needs.selector.outputs.review_id }}
         run: |
           abi-cli init --bot abi --state "$ABI_WORKDIR/state.json" \
-            --review-number "$PR_NUMBER" --review-id "$REVIEW_ID"
+            --review-number "$ABI_PR_NUMBER" --review-id "$ABI_REVIEW_ID"
 
       - *submit
       - *cleanup
@@ -173,5 +173,5 @@ jobs:
       - name: Finalize task
         env:
           ABI_SERVER_URL: ${{ vars.ABI_SERVER_URL }}
-          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+          ABI_AGENT_API_KEY: ${{ secrets.ABI_AGENT_API_KEY }}
         run: abi-cli finalize

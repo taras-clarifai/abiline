@@ -101,7 +101,7 @@ func TestIssueDispatch(t *testing.T) {
 			defer server.Close()
 			setEvent(t, "issue_comment", fmt.Sprintf(eventFormat, tt.body))
 			t.Setenv("ABI_SERVER_URL", server.URL)
-			t.Setenv("AGENT_API_KEY", "test-key")
+			t.Setenv("ABI_AGENT_API_KEY", "test-key")
 			t.Setenv("ABI_BOT_LOGIN", "abiline-bot")
 			dir := t.TempDir()
 			statePath := filepath.Join(dir, "state.json")
@@ -200,7 +200,7 @@ func TestNewIssueRejectsInvalidRepositoryDirective(t *testing.T) {
 			setEvent(t, "issue_comment", fmt.Sprintf(`{"action":"created","repository":{"full_name":"owner/repo","default_branch":"main"},
 				"issue":{"number":42},"comment":{"id":123,"user":{"login":"alice"},"body":%q}}`, "@abi add tests\n"+directive))
 			t.Setenv("ABI_SERVER_URL", server.URL)
-			t.Setenv("AGENT_API_KEY", "test-key")
+			t.Setenv("ABI_AGENT_API_KEY", "test-key")
 			t.Setenv("ABI_BOT_LOGIN", "abiline-bot")
 			statePath := filepath.Join(t.TempDir(), "state.json")
 			err := run(t.Context(), []string{"init", "--state", statePath}, io.Discard, githubTestClient(t, server.URL))
@@ -266,8 +266,8 @@ func TestIssueDispatchSkipsWithoutCredentials(t *testing.T) {
 			event := fmt.Sprintf(`{"action":"created","repository":{"full_name":"owner/repo"},"issue":{"number":42},
 				"comment":{"id":123,"user":{"login":%q},"body":%q}}`, tt.author, tt.body)
 			setEvent(t, "issue_comment", event)
-			t.Setenv("AGENT_API_KEY", "")
-			t.Setenv("GH_TOKEN", "")
+			t.Setenv("ABI_AGENT_API_KEY", "")
+			t.Setenv("ABI_GH_TOKEN", "")
 			t.Setenv("ABI_BOT_LOGIN", "abiline-bot")
 			state := filepath.Join(t.TempDir(), "state.json")
 			if err := Run(t.Context(), []string{"init", "--state", state}, io.Discard); err != nil {
@@ -289,6 +289,17 @@ func TestIssueDispatchRejectsMissingIssue(t *testing.T) {
 	}
 	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
 		t.Fatalf("invalid event created state: %v", err)
+	}
+}
+
+func TestGitHubClientUsesPrefixedToken(t *testing.T) {
+	t.Setenv("ABI_GH_TOKEN", "")
+	if _, err := githubClient(nil); err == nil || !strings.Contains(err.Error(), "ABI_GH_TOKEN") {
+		t.Fatalf("missing token error = %v; want an error naming ABI_GH_TOKEN", err)
+	}
+	t.Setenv("ABI_GH_TOKEN", "test-token")
+	if _, err := githubClient(nil); err != nil {
+		t.Fatal(err)
 	}
 }
 
