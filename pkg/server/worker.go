@@ -362,6 +362,7 @@ func (s *Service) prepare(ctx context.Context, id string) (runner.Workspace, db.
 	}
 	task.ExpectedSha = sha
 	task.SessionID = "ses_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	s.logger.InfoContext(ctx, "OpenCode session ID generated", "session_id", task.SessionID)
 	space.Expected = sha
 	err = s.store.RecordWorkspace(ctx, db.RecordWorkspaceParams{
 		ID:          task.ID,
