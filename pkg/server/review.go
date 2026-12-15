@@ -1,0 +1,91 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"strings"
+
+	"github.com/google/go-github/v93/github"
+	"gitlab.com/intmaker/abiline/pkg/common"
+)
+
+const eventPullReview = "pull_request_review"
+
+var errStaleReview = errors.New("review is stale, dismissed or superseded")
+
+func (s *Service) verifyTrigger(ctx context.Context, t common.Target, event common.TriggerEvent, expected string) error {
+	if event.Type == eventPullReview {
+		return s.verifyReview(ctx, t.Repository, t.Number, event, expected)
+	}
+	return s.verifyComment(ctx, t, event)
+}
+
+func (s *Service) verifyReview(ctx context.Context, repository string, number int, event common.TriggerEvent, expected string) error {
+	if event.Type != eventPullReview {
+		return nil
+	}
+	if event.HeadSHA != expected {
+		return errStaleReview
+	}
+	owner, repo, _ := strings.Cut(repository, "/")
+	id, _ := strconv.ParseInt(event.ID, 10, 64)
+	review, response, err := s.github.PullRequests.GetReview(ctx, owner, repo, number, id)
+	if err != nil {
+		return githubValidationError(response)
+	}
+	if review.GetID() != id || review.GetSubmittedAt().IsZero() || review.GetCommitID() != expected {
+		return errStaleReview
+	}
+	if err := s.authorize(review.GetUser().GetLogin()); err != nil {
+		return err
+	}
+	switch review.GetState() {
+	case "COMMENTED":
+		return nil
+	case "CHANGES_REQUESTED":
+		return s.currentChangeRequest(ctx, owner, repo, number, review)
+	default:
+		return errStaleReview
+	}
+}
+
+func (s *Service) currentChangeRequest(ctx context.Context, owner, repo string, number int, review *github.PullRequestReview) error {
+	reviewer := review.GetUser().GetID()
+	if reviewer == 0 {
+		return errStaleReview
+	}
+	options := &github.ListOptions{PerPage: 100}
+	found := false
+	for {
+		items, response, err := s.github.PullRequests.ListReviews(ctx, owner, repo, number, options)
+		if err != nil {
+			return githubValidationError(response)
+		}
+		for _, item := range items {
+			if item.GetUser().GetID() != reviewer {
+				continue
+			}
+			state := item.GetState()
+			if item.GetID() == review.GetID() {
+				if state != "CHANGES_REQUESTED" {
+					return errStaleReview
+				}
+				found = true
+			} else if found && (state == "APPROVED" || state == "CHANGES_REQUESTED" || state == "DISMISSED") {
+				return errStaleReview
+			}
+		}
+		if response.NextPage == 0 {
+			break
+		}
+		if response.NextPage <= options.Page {
+			return errGitHub
+		}
+		options.Page = response.NextPage
+	}
+	if !found {
+		return errStaleReview
+	}
+	return nil
+}

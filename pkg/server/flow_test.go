@@ -1,0 +1,1062 @@
+//go:build integration
+
+package server
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"text/template"
+	"time"
+
+	"github.com/google/go-github/v93/github"
+	"gitlab.com/intmaker/abiline/pkg/common"
+	"gitlab.com/intmaker/abiline/pkg/db"
+	"gitlab.com/intmaker/abiline/pkg/runner"
+)
+
+const initIssue = `{"target":{"repository":"Owner/Tracker","type":"issue","number":42},
+	"source":{"repository":"owner/backend","base_branch":"main"},"event":{"type":"issue_comment","id":"100"}}`
+
+func TestIntegrationReserveIssue(t *testing.T) {
+	handler, store := issueFixture(t, []string{"maintainer"})
+	for _, check := range []struct {
+		body string
+		key  string
+		want int
+	}{
+		{initIssue, "invalid", 401},
+		{strings.Replace(initIssue, `"100"`, `"101"`, 1), "key", 403},
+		{strings.Replace(initIssue, `"100"`, `"102"`, 1), "key", 400},
+		{strings.Replace(initIssue, `"100"`, `"999"`, 1), "key", 404},
+	} {
+		response := post(handler, "/tasks/init", check.key, check.body)
+		if response.Code != check.want || response.Header().Get("X-Request-ID") == "" {
+			t.Fatalf("want %d with request ID, got %d: %s", check.want, response.Code, response.Body)
+		}
+	}
+	pending, err := store.ListUnresolvedReservations(context.Background())
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("denied requests created reservations: %v, %v", pending, err)
+	}
+
+	var group sync.WaitGroup
+	responses := make(chan *httptest.ResponseRecorder, 2)
+	for range 2 {
+		group.Go(func() { responses <- post(handler, "/tasks/init", "key", initIssue) })
+	}
+	group.Wait()
+	close(responses)
+	var granted, conflicted int
+	for response := range responses {
+		switch response.Code {
+		case 200:
+			var body common.InitResponse
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil ||
+				body.TaskID == "" || body.SetupRequired == nil || !*body.SetupRequired {
+				t.Fatalf("invalid reservation %s: %v", response.Body, err)
+			}
+			granted++
+		case 409:
+			conflicted++
+		default:
+			t.Fatalf("unexpected status %d: %s", response.Code, response.Body)
+		}
+	}
+	if granted != 1 || conflicted != 1 {
+		t.Fatalf("wanted one grant and one conflict, got %d and %d", granted, conflicted)
+	}
+	readOnly, _, _ := newIssueFixture(t, nil, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/repos/owner/backend" {
+			return false
+		}
+		fmt.Fprint(w, `{"full_name":"owner/backend","permissions":{"push":false}}`)
+		return true
+	})
+	if response := post(readOnly.Handler(), "/tasks/init", "key", initIssue); response.Code != 409 {
+		t.Fatalf("read-only source was accepted: %d %s", response.Code, response.Body)
+	}
+	openHandler, _ := issueFixture(t, nil)
+	response := post(openHandler, "/tasks/init", "key", strings.Replace(initIssue, `"100"`, `"101"`, 1))
+	if response.Code != 200 {
+		t.Fatalf("empty allowlist rejected a verified author: %s", response.Body)
+	}
+}
+
+func TestIntegrationNewIssueSourceOnlyAppliesDuringReservation(t *testing.T) {
+	service, store, _ := newIssueFixture(t, []string{"maintainer"}, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/repos/owner/backend" {
+			return false
+		}
+		fmt.Fprint(w, `{"full_name":"Owner/Backend","default_branch":"main","permissions":{"push":true}}`)
+		return true
+	})
+	const target = `"target":{"repository":"owner/tracker","type":"issue","number":42}`
+	const firstEvent = `"event":{"type":"issue_comment","id":"100"}`
+	const followupEvent = `"event":{"type":"issue_comment","id":"103"}`
+	handler := service.Handler()
+	invalid := `{` + target + `,` + firstEvent + `,"new_issue_source":{"repository":"owner/.."}}`
+	if response := post(handler, "/tasks/init", "key", invalid); response.Code != http.StatusBadRequest {
+		t.Fatalf("invalid repository: %d %s", response.Code, response.Body)
+	}
+	init := `{` + target + `,` + firstEvent + `,"new_issue_source":{"repository":"Owner/Backend"}}`
+	response := post(handler, "/tasks/init", "key", init)
+	var reservation common.InitResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &reservation); err != nil || response.Code != http.StatusOK ||
+		reservation.TaskID == "" || reservation.SetupRequired == nil || !*reservation.SetupRequired {
+		t.Fatalf("initial reservation: %d %s (%v)", response.Code, response.Body, err)
+	}
+	followup := `{` + target + `,` + followupEvent + `,"new_issue_source":{"repository":"owner/other","base_branch":"next"}}`
+	if response := post(handler, "/tasks/init", "key", followup); response.Code != http.StatusConflict {
+		t.Fatalf("follow-up during initialization: %d %s", response.Code, response.Body)
+	}
+	submit := fmt.Sprintf(`{"task_id":%q,%s,%s,"message":"first prompt"}`, reservation.TaskID, target, firstEvent)
+	if response := post(handler, "/tasks", "key", submit); response.Code != http.StatusAccepted {
+		t.Fatalf("initial submission: %d %s", response.Code, response.Body)
+	}
+	for _, body := range []string{followup, strings.Replace(followup, "owner/other", "invalid", 1)} {
+		response := post(handler, "/tasks/init", "key", body)
+		var reply common.InitResponse
+		if err := json.Unmarshal(response.Body.Bytes(), &reply); err != nil || response.Code != http.StatusOK ||
+			reply.TaskID != reservation.TaskID || reply.SetupRequired == nil || *reply.SetupRequired {
+			t.Fatalf("follow-up reservation: %d %s (%v)", response.Code, response.Body, err)
+		}
+	}
+	if response := post(handler, "/tasks/init", "key", strings.Replace(followup, "new_issue_source", "source", 1)); response.Code != http.StatusConflict {
+		t.Fatalf("conflicting explicit source: %d %s", response.Code, response.Body)
+	}
+	task, err := store.GetTaskByID(t.Context(), reservation.TaskID)
+	if err != nil || task.SourceRepository != "owner/backend" || task.BaseBranch != "main" {
+		t.Fatalf("saved source = %s:%s (%v)", task.SourceRepository, task.BaseBranch, err)
+	}
+}
+
+func TestIntegrationSubmitReplay(t *testing.T) {
+	handler, store := issueFixture(t, []string{"maintainer"})
+	id := reserveFixture(t, handler)
+	body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
+		"event":{"type":"issue_comment","id":"100"},"message":"first prompt","context":"opaque",
+		"setup":{"environment":{"DB_NAME":"fixture-database"}}}`, id)
+	wrongEvent := strings.Replace(body, `"100"`, `"103"`, 1)
+	if response := post(handler, "/tasks", "key", wrongEvent); response.Code != 409 {
+		t.Fatalf("mismatched initial event ID: %d %s", response.Code, response.Body)
+	}
+	var group sync.WaitGroup
+	const requests = 32
+	replies := make(chan *httptest.ResponseRecorder, requests)
+	for range requests {
+		group.Go(func() { replies <- post(handler, "/tasks", "key", body) })
+	}
+	group.Wait()
+	close(replies)
+	first := <-replies
+	for reply := range replies {
+		if first.Code != 202 || reply.Code != 202 || first.Body.String() != reply.Body.String() {
+			t.Fatalf("concurrent retries did not share one receipt: %d %s, %d %s", first.Code, first.Body, reply.Code, reply.Body)
+		}
+	}
+	conflict := post(handler, "/tasks", "key", strings.Replace(body, "first prompt", "changed prompt", 1))
+	if conflict.Code != 409 {
+		t.Fatalf("different payload accepted on replay: %d %s", conflict.Code, conflict.Body)
+	}
+	init := post(handler, "/tasks/init", "key", initIssue)
+	if init.Code != 200 || !strings.Contains(init.Body.String(), `"setup_required":false`) {
+		t.Fatalf("initialized task did not resolve: %d %s", init.Code, init.Body)
+	}
+	followup := post(handler, "/tasks", "key", `{"task_id":"`+id+`","target":{"repository":"owner/tracker","type":"issue","number":42},
+		"event":{"type":"issue_comment","id":"103"},"message":"Follow up"}`)
+	if followup.Code != 202 || followup.Body.String() == first.Body.String() {
+		t.Fatalf("follow-up did not queue separately: %d %s", followup.Code, followup.Body)
+	}
+	execution, err := store.GetExecutionByEvent(context.Background(), db.GetExecutionByEventParams{
+		TargetRepository: "owner/tracker",
+		EventType:        "issue_comment",
+		EventID:          "100",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cipher, err := db.NewCipher(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	message, err := cipher.Open("executions", execution.ID, "message", execution.Message)
+	if err != nil || message != "first prompt" || bytes.Contains(execution.Message, []byte(message)) {
+		t.Fatalf("message was not protected: %v", err)
+	}
+	if _, err := cipher.Open("executions", execution.ID, "context", execution.Message); err == nil {
+		t.Fatal("ciphertext from the message authenticated as context")
+	}
+}
+
+func reserveFixture(t *testing.T, handler http.Handler) string {
+	t.Helper()
+	response := post(handler, "/tasks/init", "key", initIssue)
+	if response.Code != 200 {
+		t.Fatalf("fixture init: %d %s", response.Code, response.Body)
+	}
+	var reply common.InitResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &reply); err != nil {
+		t.Fatal(err)
+	}
+	return reply.TaskID
+}
+
+func TestIntegrationFinalizeIssue(t *testing.T) {
+	service, store, closed := newIssueFixture(t, []string{"maintainer"})
+	handler := service.Handler()
+	id := reserveFixture(t, handler)
+	body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
+		"event":{"type":"issue_comment","id":"100"},"message":"first prompt"}`, id)
+	followup := strings.Replace(body, `"100"`, `"103"`, 1)
+	reply := post(handler, "/tasks", "key", body)
+	if reply.Code != 202 || post(handler, "/tasks", "key", followup).Code != 202 {
+		t.Fatal("fixture did not queue both events")
+	}
+	finalize := `{"target":{"repository":"owner/tracker","type":"issue","number":42},"reason":"issue_closed"}`
+	response := post(handler, "/tasks/finalize", "key", finalize)
+	if response.Code != 409 {
+		t.Fatalf("open issue closure: %d %s", response.Code, response.Body)
+	}
+	closed.Store(true)
+	for range 2 {
+		response = post(handler, "/tasks/finalize", "key", finalize)
+		if response.Code != 202 {
+			t.Fatalf("issue closure: %d %s", response.Code, response.Body)
+		}
+	}
+	store = reopenFixture(t, service)
+	handler = service.Handler()
+	for _, event := range []string{"100", "103"} {
+		execution, err := store.GetExecutionByEvent(context.Background(), db.GetExecutionByEventParams{
+			TargetRepository: "owner/tracker",
+			EventType:        "issue_comment",
+			EventID:          event,
+		})
+		if err != nil || execution.Status != "cancelled" {
+			t.Fatalf("execution %s not cancelled: %s (%v)", event, execution.Status, err)
+		}
+	}
+	replayed := post(handler, "/tasks", "key", body)
+	if replayed.Code != 202 || replayed.Body.String() != reply.Body.String() {
+		t.Fatalf("receipt changed after closure: %d %s", replayed.Code, replayed.Body)
+	}
+	closed.Store(false)
+	response = post(handler, "/tasks", "key", strings.Replace(body, `"100"`, `"104"`, 1))
+	if response.Code != 409 {
+		t.Fatalf("finalized task accepted new work: %d %s", response.Code, response.Body)
+	}
+}
+
+func TestIntegrationExpireReservation(t *testing.T) {
+	service, store, _ := newIssueFixture(t, nil)
+	handler := service.Handler()
+	id := reserveFixture(t, handler)
+	if err := service.expireTasks(context.Background(), time.Now().Add(49*time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	task, err := store.GetTaskByID(context.Background(), id)
+	if err != nil || task.Lifecycle != "finalizing" || task.InitializedAt.Valid {
+		t.Fatalf("interrupted setup was not held: %q, %v", task.Lifecycle, err)
+	}
+	response := post(handler, "/tasks/init", "key", initIssue)
+	if response.Code != 409 {
+		t.Fatalf("expired setup granted a second reservation: %d %s", response.Code, response.Body)
+	}
+}
+
+func issueFixture(t *testing.T, allowed []string) (http.Handler, *db.Store) {
+	t.Helper()
+	service, store, _ := newIssueFixture(t, allowed)
+	return service.Handler(), store
+}
+
+func TestIntegrationResultCommentRetry(t *testing.T) {
+	var sent atomic.Int32
+	var saved atomic.Value
+	api := func(w http.ResponseWriter, r *http.Request) bool {
+		switch {
+		case r.URL.Path == "/user":
+			fmt.Fprint(w, `{"id":123,"login":"automation"}`)
+		case r.URL.Path == "/repos/owner/tracker/issues/42/comments" && r.Method == "POST":
+			var body struct{ Body string }
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			saved.Store(body.Body)
+			sent.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		case r.URL.Path == "/repos/owner/tracker/issues/42/comments" && r.Method == "GET":
+			fmt.Fprintf(w, `[{"id":456,"body":%q,"user":{"id":123}}]`, saved.Load())
+		default:
+			return false
+		}
+		return true
+	}
+	service, store, closed := newIssueFixture(t, nil, api)
+	handler := service.Handler()
+	id := reserveFixture(t, handler)
+	body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
+		"event":{"type":"issue_comment","id":"100"},"message":"never echo this"}`, id)
+	if response := post(handler, "/tasks", "key", body); response.Code != 202 {
+		t.Fatal(response.Body.String())
+	}
+	closed.Store(true)
+	finalize := `{"target":{"repository":"owner/tracker","type":"issue","number":42},"reason":"issue_closed"}`
+	if response := post(handler, "/tasks/finalize", "key", finalize); response.Code != 202 {
+		t.Fatal(response.Body.String())
+	}
+	ctx := context.Background()
+	now := time.Now().Unix()
+	if err := service.deliverComments(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	store = reopenFixture(t, service)
+	if err := service.deliverComments(ctx, now+600); err != nil {
+		t.Fatal(err)
+	}
+	execution, err := store.GetExecutionByEvent(ctx, db.GetExecutionByEventParams{
+		TargetRepository: "owner/tracker",
+		EventType:        "issue_comment",
+		EventID:          "100",
+	})
+	if err != nil || execution.CommentState != "delivered" || sent.Load() != 1 {
+		t.Fatalf("ambiguous create was not reconciled: state %q, sent %d, error %v", execution.CommentState, sent.Load(), err)
+	}
+	text, _ := saved.Load().(string)
+	if !strings.Contains(text, "cancelled") || strings.Contains(text, "never echo this") {
+		t.Fatal("cancellation comment exposed request text or omitted the result")
+	}
+}
+
+func TestIntegrationProgressLabels(t *testing.T) {
+	var mu sync.Mutex
+	labels := map[string]bool{"unrelated": true}
+	failNext := true
+	api := func(w http.ResponseWriter, r *http.Request) bool {
+		prefix := "/repos/owner/tracker/issues/42/labels"
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/repos/owner/tracker/labels/"):
+			fmt.Fprint(w, `{}`)
+		case r.URL.Path == prefix && r.Method == "GET":
+			fmt.Fprint(w, "[")
+			separator := ""
+			for label := range labels {
+				fmt.Fprintf(w, `%s{"name":%q}`, separator, label)
+				separator = ","
+			}
+			fmt.Fprint(w, "]")
+		case r.URL.Path == prefix && r.Method == "POST":
+			if failNext {
+				failNext = false
+				w.WriteHeader(http.StatusBadGateway)
+				return true
+			}
+			var body []string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			for _, label := range body {
+				labels[label] = true
+			}
+			fmt.Fprint(w, `[]`)
+		case strings.HasPrefix(r.URL.Path, prefix+"/") && r.Method == "DELETE":
+			delete(labels, strings.TrimPrefix(r.URL.Path, prefix+"/"))
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			return false
+		}
+		return true
+	}
+	service, _, closed := newIssueFixture(t, nil, api)
+	service.cfg.Agent.Name = "abiline"
+	handler := service.Handler()
+	id := reserveFixture(t, handler)
+	ctx := context.Background()
+	now := time.Now().Unix()
+	for _, instant := range []int64{now, now + 60} {
+		if err := service.reconcileLabels(ctx, instant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	hadAssigned := labels["abiline: assigned"]
+	mu.Unlock()
+	if !hadAssigned {
+		t.Fatal("assigned label did not retry")
+	}
+	body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
+		"event":{"type":"issue_comment","id":"100"},"message":"task"}`, id)
+	if response := post(handler, "/tasks", "key", body); response.Code != 202 {
+		t.Fatal(response.Body.String())
+	}
+	closed.Store(true)
+	finalize := `{"target":{"repository":"owner/tracker","type":"issue","number":42},"reason":"issue_closed"}`
+	if response := post(handler, "/tasks/finalize", "key", finalize); response.Code != 202 {
+		t.Fatal(response.Body.String())
+	}
+	if err := service.reconcileLabels(ctx, now+61); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(labels) != 2 || !labels["unrelated"] || !labels["abiline: failed"] {
+		t.Fatalf("managed labels did not converge: %v", labels)
+	}
+}
+
+func TestIntegrationProvisionedCleanup(t *testing.T) {
+	service, store, closed := newIssueFixture(t, nil)
+	directory := t.TempDir()
+	service.cfg.Hooks.TimeoutSeconds = 3
+	t.Setenv("HOME", directory)
+	t.Setenv("AGENT_API_KEY", "controller-secret")
+
+	handler := service.Handler()
+	id := reserveFixture(t, handler)
+	value := "line one\n$literal=#;\"\\\n"
+	effect := filepath.Join(directory, "effect")
+	request := common.SubmitRequest{
+		TaskID: id,
+		Target: common.Target{
+			Repository: "owner/tracker",
+			Type:       targetIssue,
+			Number:     42,
+		},
+		Event: common.TriggerEvent{
+			Type: eventIssueComment,
+			ID:   "100",
+		},
+		Message: "coding request",
+		Setup: &common.TaskSetup{
+			Environment: map[string]string{
+				"TASK_VALUE":  value,
+				"TASK_EFFECT": effect,
+				"TASK_EMPTY":  "",
+			},
+			Cleanup: "set -eu\n[ \"$PWD\" = / ]\n[ \"$ROLE\" = cleanup ]\n[ -z \"${AGENT_API_KEY+x}\" ]\n[ -z \"$TASK_EMPTY\" ]\n" +
+				"if [ ! -e \"$TASK_EFFECT\" ]; then : > \"$TASK_EFFECT\"; exit 1; fi\n" +
+				"printf '%s' \"$TASK_VALUE\" > \"$TASK_EFFECT\"\n",
+		},
+	}
+	payload, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply := post(handler, "/tasks", "key", string(payload)); reply.Code != http.StatusBadRequest {
+		t.Fatalf("accepted cleanup without a configured command: %d", reply.Code)
+	}
+	cleanupCommand := []string{"/usr/bin/env", "ROLE=cleanup", "/bin/sh", "-s"}
+	service.cfg.Cleanup.Command = cleanupCommand
+	service.cfg.Environment.ReservedPrefixes = []string{"BOX_"}
+	blocked := strings.Replace(string(payload), `"TASK_VALUE"`, `"BOX_CONFIG"`, 1)
+	if reply := post(handler, "/tasks", "key", blocked); reply.Code != http.StatusBadRequest {
+		t.Fatalf("accepted launcher settings from a workflow: %d", reply.Code)
+	}
+	reply := post(handler, "/tasks", "key", string(payload))
+	if reply.Code != 202 {
+		t.Fatalf("setup not accepted: %d %s", reply.Code, reply.Body)
+	}
+	closed.Store(true)
+	finalize := `{"target":{"repository":"owner/tracker","type":"issue","number":42},"reason":"issue_closed"}`
+	if response := post(handler, "/tasks/finalize", "key", finalize); response.Code != 202 {
+		t.Fatal(response.Body.String())
+	}
+	ctx := context.Background()
+	now := time.Now().Unix()
+	pending, err := store.ListPendingCleanup(ctx, now)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending cleanup: %d, %v", len(pending), err)
+	}
+	service.cfg.Cleanup.Command = nil
+	if err := service.cleanup(ctx, pending[0]); err == nil {
+		t.Fatal("saved cleanup succeeded without a configured command")
+	}
+	if _, err := os.Stat(effect); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("saved cleanup ran without a configured command")
+	}
+	service.cfg.Cleanup.Command = cleanupCommand
+	service.cfg.Environment.ReservedPrefixes = []string{"TASK_"}
+	if err := service.cleanup(ctx, pending[0]); !errors.Is(err, runner.ErrInvalidEnvironment) {
+		t.Fatalf("did not check stored values against the current environment policy: %v", err)
+	}
+	service.cfg.Environment.ReservedPrefixes = nil
+	damaged := pending[0]
+	damaged.Cleanup = []byte{}
+	if err := service.cleanup(ctx, damaged); err == nil {
+		t.Fatal("empty cleanup ciphertext was accepted")
+	}
+	damaged = pending[0]
+	damaged.SetupEnvironment = []byte{}
+	damaged.Cleanup = service.cipher.Seal("tasks", id, "cleanup", ":")
+	if err := service.cleanup(ctx, damaged); err == nil {
+		t.Fatal("empty environment ciphertext was accepted")
+	}
+	if err := service.cleanFinalizedTasks(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	task, err := store.GetTaskByID(ctx, id)
+	if err != nil || task.Lifecycle != "finalizing" || len(task.Cleanup) == 0 || len(task.SetupEnvironment) == 0 {
+		t.Fatalf("failed cleanup was not retained: %q, %v", task.Lifecycle, err)
+	}
+	store = reopenFixture(t, service)
+	handler = service.Handler()
+	service.systemdInvocation = testSystemdInvocation("a")
+	rows, err := store.BeginCleanup(ctx, db.BeginCleanupParams{
+		ID:                       id,
+		CleanupBootID:            sql.NullString{String: service.bootID, Valid: true},
+		CleanupSystemdInvocation: service.systemdInvocation,
+	})
+	if err != nil || rows != 1 {
+		t.Fatalf("record interrupted cleanup: %d, %v", rows, err)
+	}
+	if err := service.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := store.ListPendingCleanup(ctx, now+600); err != nil || len(pending) != 0 {
+		t.Fatalf("same-boot restart released interrupted cleanup: %d, %v", len(pending), err)
+	}
+	service.systemdInvocation = testSystemdInvocation("b")
+	if err := service.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.cleanFinalizedTasks(ctx, now+600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(effect)
+	if err != nil || string(got) != value {
+		t.Fatalf("environment did not round-trip: %q, %v", got, err)
+	}
+	task, err = store.GetTaskByID(ctx, id)
+	if err != nil || task.Lifecycle != "finalized" || len(task.Cleanup) != 0 || len(task.SetupEnvironment) != 0 {
+		t.Fatalf("cleanup did not finalize: %q, %v", task.Lifecycle, err)
+	}
+	replayed := post(handler, "/tasks", "key", string(payload))
+	if replayed.Code != 202 || replayed.Body.String() != reply.Body.String() {
+		t.Fatal("erasing setup changed the receipt")
+	}
+}
+
+func TestIntegrationPrepareIssueWorkspace(t *testing.T) {
+	service := workerFixture(t)
+	handler := service.Handler()
+	id := reserveFixture(t, handler)
+	body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
+		"event":{"type":"issue_comment","id":"100"},"message":"first prompt"}`, id)
+	for _, submission := range []string{body, strings.Replace(body, `"100"`, `"103"`, 1)} {
+		if response := post(handler, "/tasks", "key", submission); response.Code != 202 {
+			t.Fatal(response.Body.String())
+		}
+	}
+	ctx := context.Background()
+	execution, err := service.claim(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace, task, err := service.prepare(ctx, execution.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.ID != id || execution.EventID != "100" || !strings.HasPrefix(task.SessionID, "ses_") {
+		t.Fatalf("wrong execution or workspace state: %s %s %s", task.ID, execution.EventID, task.SessionID)
+	}
+	if content, err := os.ReadFile(filepath.Join(workspace.Path, "README")); err != nil || string(content) != "base\n" {
+		t.Fatalf("worktree did not check out verified base: %q, %v", content, err)
+	}
+	if _, err := service.claim(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("same task got concurrent work: %v", err)
+	}
+	reused, sameTask, err := service.prepare(ctx, execution.TaskID)
+	if err != nil || reused.Path != workspace.Path || task.SessionID != sameTask.SessionID {
+		t.Fatalf("worktree or session was not reused: %v", err)
+	}
+	service.cfg.Workspace.GitCommand = []string{"/usr/bin/env", "/bin/false"}
+	if _, _, err := service.prepare(ctx, execution.TaskID); !errors.Is(err, runner.ErrWorkspaceIdentity) {
+		t.Fatalf("workspace verification bypassed the configured Git command: %v", err)
+	}
+}
+
+func workerFixture(t *testing.T, extraHandlers ...func(http.ResponseWriter, *http.Request) bool) *Service {
+	t.Helper()
+	service, _, _ := newIssueFixture(t, nil, extraHandlers...)
+	service.cfg.MaxConcurrent = 2
+	service.cfg.RootDirectory = t.TempDir()
+	service.cfg.WorktreesPath = filepath.Join(service.cfg.RootDirectory, "worktrees")
+	service.cfg.RepositoriesPath = filepath.Join(service.cfg.RootDirectory, "repositories")
+	service.cfg.Workspace.GitCommand = []string{"/usr/bin/git"}
+	service.cfg.Hooks.Command = []string{"/bin/sh", "-s"}
+	service.cfg.Agent.TimeoutSeconds = 5
+	service.cfg.Agent.DefaultModel = "openai/gpt-6-luna"
+	service.cfg.IssueTemplate = template.Must(template.New("issue").Parse(defaultPrompt))
+	service.cfg.PRTemplate = service.cfg.IssueTemplate
+	remote := localRepository(t)
+	service.remoteURL = func(string) string { return remote }
+	return service
+}
+
+func TestIntegrationRunIssueFollowup(t *testing.T) {
+	service := workerFixture(t)
+	fake := filepath.Join(t.TempDir(), "fake-opencode")
+	script := `#!/bin/sh
+set -eu
+[ "$ROLE" = "agent only" ]
+[ "$1 $2 $3 $4 $5 $6 $7" = "run --standalone --session $4 --format json --model" ]
+[ "$8" = "openai/gpt-6-luna" ]
+[ -z "${AGENT_API_KEY+x}" ]
+[ "$TASK_VALUE" = "saved" ]
+[ -f README ]
+case "$(cat)" in
+  first*) printf '%s' "$4" > .git/test-session;;
+  follow*) [ "$(cat .git/test-session)" = "$4" ];;
+  wrong*) printf '{"type":"step_finish","sessionID":"ses_unexpected"}\n'; exit 0;;
+  *) exit 20;;
+esac
+printf '{"type":"step_finish","sessionID":"%s"}\n' "$4"
+`
+	if err := os.WriteFile(fake, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	service.cfg.Agent.OpenCodeCommand = []string{"/usr/bin/env", "ROLE=agent only", fake}
+	service.cfg.Hooks = HooksConfig{
+		Command:        []string{"/usr/bin/env", "ROLE=hook", "/bin/sh", "-s"},
+		TimeoutSeconds: 2,
+		AfterCreate:    recordHook(t, "create"),
+		BeforeRun:      recordHook(t, "before"),
+		AfterRun:       recordHook(t, "after"),
+	}
+	handler := service.Handler()
+	id := reserveFixture(t, handler)
+	body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
+		"event":{"type":"issue_comment","id":"100"},"message":"first prompt",
+		"setup":{"environment":{"TASK_VALUE":"saved"}}}`, id)
+	followup := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
+		"event":{"type":"issue_comment","id":"103"},"message":"follow-up"}`, id)
+	wrong := strings.NewReplacer(`"103"`, `"104"`, `"follow-up"`, `"wrong session"`).Replace(followup)
+	for _, submission := range []string{body, followup, wrong} {
+		if response := post(handler, "/tasks", "key", submission); response.Code != 202 {
+			t.Fatal(response.Body.String())
+		}
+	}
+	ctx := context.Background()
+	for _, event := range []string{"100", "103", "104"} {
+		claim, err := service.claim(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := service.execute(ctx, claim.ID); err != nil {
+			t.Fatal(err)
+		}
+		execution, err := service.store.GetExecutionByEvent(ctx, db.GetExecutionByEventParams{
+			TargetRepository: "owner/tracker",
+			EventType:        "issue_comment",
+			EventID:          event,
+		})
+		want := "succeeded"
+		if event == "104" {
+			want = "failed"
+		}
+		if err != nil || execution.Status != want || execution.CommentState != "pending" {
+			t.Fatalf("no-change result: %s / %s (%v)", execution.Status, execution.CommentState, err)
+		}
+	}
+	order, err := os.ReadFile(filepath.Join(service.cfg.WorktreesPath, id, ".git", "test-hooks"))
+	if err != nil || string(order) != "create\nbefore\nafter\nbefore\nafter\nbefore\nafter\n" {
+		t.Fatalf("unexpected hook sequence: %q, %v", order, err)
+	}
+}
+
+func recordHook(t *testing.T, name string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name+".sh")
+	if err := os.WriteFile(path, []byte("[ \"$ROLE\" = hook ] && printf '%s\\n' "+name+" >> .git/test-hooks\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestIntegrationPreparePublication(t *testing.T) {
+	for _, mode := range []string{"ambiguous draft", "closed draft", "rejected draft"} {
+		t.Run(mode, func(t *testing.T) { testDraftPublication(t, mode) })
+	}
+}
+
+func testDraftPublication(t *testing.T, mode string) {
+	var pull atomic.Value
+	var creates atomic.Int32
+	var remote string
+	service := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/repos/owner/backend/pulls" {
+			return false
+		}
+		if r.Method == "POST" {
+			creates.Add(1)
+			if mode == "rejected draft" {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				fmt.Fprint(w, `{"message":"Validation Failed"}`)
+				return true
+			}
+			var request struct {
+				Body  string
+				Head  string
+				Base  string
+				Draft bool
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || !request.Draft {
+				t.Error("expected draft creation")
+			}
+			sha, err := exec.Command("git", "-C", remote, "rev-parse", "refs/heads/"+request.Head).Output()
+			if err != nil {
+				t.Error(err)
+			}
+			state := "open"
+			if mode == "closed draft" {
+				state = "closed"
+			}
+			pull.Store(fmt.Sprintf(`{"number":12,"state":%q,"draft":true,"body":%q,
+				"base":{"ref":%q,"repo":{"full_name":"owner/backend"}},
+				"head":{"ref":%q,"sha":%q,"repo":{"full_name":"owner/backend"}}}`,
+				state, request.Body, request.Base, request.Head, strings.TrimSpace(string(sha))))
+			w.WriteHeader(http.StatusBadGateway)
+			return true
+		}
+		existing, _ := pull.Load().(string)
+		fmt.Fprint(w, "["+existing+"]")
+		return true
+	})
+	remote = service.remoteURL("")
+	fake := filepath.Join(t.TempDir(), "fake-opencode")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\ncat >/dev/null\nprintf 'new\\n' > README\n"+
+		"printf '{\"type\":\"text\",\"sessionID\":\"%s\",\"part\":{\"text\":\"Checks: passed.\"}}\\n' \"$4\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	service.cfg.Agent.OpenCodeCommand = []string{fake}
+	handler := service.Handler()
+	id := reserveFixture(t, handler)
+	body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
+		"event":{"type":"issue_comment","id":"100"},"message":"edit file"}`, id)
+	if response := post(handler, "/tasks", "key", body); response.Code != 202 {
+		t.Fatal(response.Body.String())
+	}
+	ctx := context.Background()
+	claim, err := service.claim(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.execute(ctx, claim.ID); err != nil {
+		t.Fatal(err)
+	}
+	execution, err := service.store.GetExecutionByID(ctx, claim.ID)
+	if err != nil || execution.Status != "publishing" {
+		t.Fatalf("no publication intent: %s (%v)", execution.Status, err)
+	}
+	now := time.Now().Unix()
+	if err := service.publishPending(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	reopenFixture(t, service)
+	task, err := service.store.GetTaskByID(ctx, id)
+	if err != nil || task.PublishedSha != execution.CandidateSha || task.PullNumber.Valid {
+		t.Fatalf("push was not persisted independently of draft creation: %q, %v, %v", task.PublishedSha, task.PullNumber, err)
+	}
+	if mode == "closed draft" {
+		response := post(service.Handler(), "/tasks/finalize", "key", `{"target":{"repository":"owner/backend","type":"pull_request",
+			"number":12},"reason":"pr_closed"}`)
+		if response.Code != 204 {
+			t.Fatalf("draft already tracked: %d %s", response.Code, response.Body)
+		}
+		if output, err := exec.CommandContext(ctx, "git", "-C", remote, "branch", "-D", task.Branch).CombinedOutput(); err != nil {
+			t.Fatalf("delete closed PR branch: %s (%v)", output, err)
+		}
+	}
+	var logs bytes.Buffer
+	service.logger = common.NewLogger(&logs)
+	if err := service.publishPending(ctx, now+600); err != nil {
+		t.Fatal(err)
+	}
+	execution, err = service.store.GetExecutionByID(ctx, claim.ID)
+	wantStatus := "succeeded"
+	if mode == "rejected draft" {
+		wantStatus = "failed"
+	} else {
+		var event map[string]any
+		if err := json.NewDecoder(&logs).Decode(&event); err != nil {
+			t.Fatal(err)
+		}
+		if event["msg"] != "publication recorded" || event["task_id"] != id || event["execution_id"] != claim.ID ||
+			event["github_issue"] != "owner/tracker#42" || event["github_pr"] != "owner/backend#12" {
+			t.Fatalf("unexpected publication log: %v", event)
+		}
+	}
+	if err != nil || execution.Status != wantStatus || creates.Load() != 1 {
+		t.Fatalf("publication did not reconcile: %s, creates %d (%v)", execution.Status, creates.Load(), err)
+	}
+	if mode == "closed draft" {
+		task, err := service.store.GetTaskByID(ctx, id)
+		if err != nil || task.Lifecycle != "finalized" || task.PullNumber.Int64 != 12 {
+			t.Fatalf("missed PR closure was not recovered: %q, %v, %v", task.Lifecycle, task.PullNumber, err)
+		}
+	} else if _, _, err := service.prepare(ctx, id); err != nil {
+		t.Fatalf("confirmed push left workspace unusable: %v", err)
+	}
+	pending, err := service.store.ListPendingComments(ctx, now+600)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("publication lost the agent report: %v", err)
+	}
+	text, err := service.resultText(pending[0])
+	if err != nil || !strings.Contains(text, "Checks: passed.") {
+		t.Fatalf("publication lost the agent report: %v", err)
+	}
+}
+
+func TestIntegrationReservePullRequest(t *testing.T) {
+	var sha, review string
+	var superseded, protected atomic.Bool
+	service := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/repos/owner/backend/pulls/12", "/repos/owner/backend/pulls/13":
+			fork := r.URL.Path[len(r.URL.Path)-2:] == "13"
+			source, number := "owner/backend", 12
+			if fork {
+				source, number = "contributor/backend", 13
+			}
+			fmt.Fprintf(w, `{"number":%d,"state":"open","head":{"ref":"topic","sha":%q,"repo":{"full_name":%q}},
+				"base":{"ref":"main","repo":{"full_name":"owner/backend"}}}`, number, sha, source)
+		case "/repos/owner/backend":
+			fmt.Fprint(w, `{"full_name":"owner/backend","default_branch":"main","permissions":{"push":true}}`)
+		case "/repos/owner/backend/branches/topic":
+			fmt.Fprintf(w, `{"name":"topic","commit":{"sha":%q},"protected":%t}`, sha, protected.Load())
+		case "/repos/owner/backend/pulls/12/reviews/300":
+			fmt.Fprint(w, review)
+		case "/repos/owner/backend/pulls/12/reviews":
+			later := ""
+			if superseded.Load() {
+				later = `,{"id":301,"user":{"login":"maintainer","id":9},"state":"APPROVED",
+					"commit_id":"` + sha + `","submitted_at":"2026-01-02T00:00:00Z"}`
+			}
+			fmt.Fprint(w, "["+review+later+"]")
+		case "/repos/owner/backend/issues/comments/200", "/repos/owner/backend/issues/comments/201":
+			fork := strings.HasSuffix(r.URL.Path, "201")
+			id, number := 200, 12
+			if fork {
+				id, number = 201, 13
+			}
+			fmt.Fprintf(w, `{"id":%d,"user":{"login":"maintainer"},
+				"issue_url":"https://api.github.com/repos/owner/backend/issues/%d"}`, id, number)
+		default:
+			return false
+		}
+		return true
+	})
+	ctx := t.Context()
+	remote := service.remoteURL("")
+	if output, err := exec.CommandContext(ctx, "git", "-C", remote, "branch", "topic", "main").CombinedOutput(); err != nil {
+		t.Fatalf("create PR head: %s (%v)", output, err)
+	}
+	head, err := exec.CommandContext(ctx, "git", "-C", remote, "rev-parse", "refs/heads/topic").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha = strings.TrimSpace(string(head))
+	review = fmt.Sprintf(`{"id":300,"user":{"login":"maintainer","id":9},"state":"CHANGES_REQUESTED",
+		"commit_id":%q,"submitted_at":"2026-01-01T00:00:00Z"}`, sha)
+	handler := service.Handler()
+	request := `{"target":{"repository":"owner/backend","type":"pull_request","number":12},
+		"source":{"repository":"ignore/this","base_branch":"other"},
+		"event":{"type":"issue_comment","id":"200"}}`
+	response := post(handler, "/tasks/init", "key", request)
+	if response.Code != 200 {
+		t.Fatalf("standalone PR rejected: %d %s", response.Code, response.Body)
+	}
+	var reply common.InitResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &reply); err != nil {
+		t.Fatal(err)
+	}
+	task, err := service.store.GetTaskByID(ctx, reply.TaskID)
+	if err != nil || task.Branch != "topic" || task.ExpectedSha != sha || task.SourceRepository != "owner/backend" {
+		t.Fatalf("unexpected PR mapping: %s %s %s, %v", task.Branch, task.ExpectedSha, task.SourceRepository, err)
+	}
+	execution := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/backend","type":"pull_request","number":12},
+		"event":{"type":"issue_comment","id":"200"},"message":"PR follow-up"}`, task.ID)
+	wrongType := strings.Replace(execution, `"type":"issue_comment","id":"200"`,
+		`"type":"pull_request_review","id":"200","head_sha":"`+sha+`"`, 1)
+	if response := post(handler, "/tasks", "key", wrongType); response.Code != 409 {
+		t.Fatalf("mismatched initial event type: %d %s", response.Code, response.Body)
+	}
+	if response := post(handler, "/tasks", "key", execution); response.Code != 202 {
+		t.Fatalf("PR comment did not queue: %d %s", response.Code, response.Body)
+	}
+	protected.Store(true)
+	if response := post(handler, "/tasks/init", "key", request); response.Code != 409 {
+		t.Fatalf("existing PR with protected head resolved: %d %s", response.Code, response.Body)
+	}
+	protected.Store(false)
+	feedback := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/backend","type":"pull_request","number":12},
+		"event":{"type":"pull_request_review","id":"300","head_sha":%q},"message":"address review feedback"}`, task.ID, sha)
+	if response := post(handler, "/tasks", "key", feedback); response.Code != 202 {
+		t.Fatalf("current review did not queue: %d %s", response.Code, response.Body)
+	}
+	for _, script := range []string{":", "echo changed > README"} {
+		setAgentScript(t, service, script)
+		claim, err := service.claim(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := service.execute(ctx, claim.ID); err != nil {
+			t.Fatal(err)
+		}
+		if script != ":" {
+			prepared, err := service.store.GetExecutionByID(ctx, claim.ID)
+			if err != nil || prepared.Status != "publishing" {
+				t.Fatalf("review was not staged for publication: %q, %v", prepared.Status, err)
+			}
+		}
+	}
+	superseded.Store(true)
+	if err := service.publishPending(ctx, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	reviewExecution, err := service.store.GetExecutionByEvent(ctx, db.GetExecutionByEventParams{
+		TargetRepository: "owner/backend",
+		EventType:        eventPullReview,
+		EventID:          "300",
+	})
+	if err != nil || reviewExecution.Status != "failed" {
+		t.Fatalf("superseded review execution: %q, %v", reviewExecution.Status, err)
+	}
+	if head, err := service.workspace(task).RemoteHead(ctx, ""); err != nil || head != sha {
+		t.Fatalf("superseded review changed remote head: %q, %v", head, err)
+	}
+	reviewInit := `{"target":{"repository":"owner/backend","type":"pull_request","number":12},
+		"event":{"type":"pull_request_review","id":"300","head_sha":"` + sha + `"}}`
+	if response := post(handler, "/tasks/init", "key", reviewInit); response.Code != 409 {
+		t.Fatalf("superseded review was accepted: %d %s", response.Code, response.Body)
+	}
+	fork := strings.NewReplacer(`"number":12`, `"number":13`, `"200"`, `"201"`).Replace(request)
+	if found := post(handler, "/tasks/init", "key", fork); found.Code != 409 {
+		t.Fatalf("fork was not rejected: %d %s", found.Code, found.Body)
+	}
+}
+
+func localRepository(t *testing.T) string {
+	t.Helper()
+	repository := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		if output, err := exec.Command("git", append([]string{"-C", repository}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s (%v)", args, output, err)
+		}
+	}
+	git("init", "--initial-branch=main")
+	if err := os.WriteFile(filepath.Join(repository, "README"), []byte("base\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "README")
+	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Base")
+	return repository
+}
+
+func newIssueFixture(t *testing.T, allowed []string, extraHandlers ...func(http.ResponseWriter, *http.Request) bool) (*Service, *db.Store, *atomic.Bool) {
+	t.Helper()
+	closed := &atomic.Bool{}
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		for _, handler := range extraHandlers {
+			if handler(w, r) {
+				return
+			}
+		}
+		switch r.URL.Path {
+		case "/repos/owner/tracker/issues/42":
+			state := "open"
+			if closed.Load() {
+				state = "closed"
+			}
+			fmt.Fprintf(w, `{"number":42,"state":%q}`, state)
+		case "/repos/owner/backend":
+			fmt.Fprint(w, `{"full_name":"Owner/Backend","permissions":{"push":true}}`)
+		case "/repos/owner/backend/git/ref/heads/main":
+			fmt.Fprint(w, `{"ref":"refs/heads/main","object":{"sha":"2222222222222222222222222222222222222222"}}`)
+		case "/repos/owner/tracker/issues/comments/100", "/repos/owner/tracker/issues/comments/101",
+			"/repos/owner/tracker/issues/comments/102", "/repos/owner/tracker/issues/comments/103",
+			"/repos/owner/tracker/issues/comments/104":
+			commentID := r.URL.Path[len(r.URL.Path)-3:]
+			author, issue := "Maintainer", 42
+			switch commentID {
+			case "101":
+				author = "Other"
+			case "102":
+				issue = 99
+			}
+			fmt.Fprintf(w, `{"id":%s,"user":{"login":%q},"issue_url":"https://api.github.com/repos/owner/tracker/issues/%d"}`,
+				commentID, author, issue)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(api.Close)
+	baseURL := api.URL + "/"
+	gitHub, err := github.NewClient(github.WithHTTPClient(api.Client()), github.WithURLs(&baseURL, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "tasks.sqlite")
+	store, err := db.Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{
+		APIKey:        "key",
+		AllowedUsers:  allowed,
+		EncryptionKey: make([]byte, 32),
+		DatabasePath:  path,
+		Environment: EnvironmentConfig{
+			TTLSeconds: 172800,
+		},
+	}
+	service, err := NewService(cfg, store, gitHub, common.NewLogger(io.Discard))
+	if err != nil {
+		t.Fatal(errors.Join(err, store.Close()))
+	}
+	t.Cleanup(func() {
+		if err := service.store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return service, store, closed
+}
+
+func reopenFixture(t *testing.T, service *Service) *db.Store {
+	t.Helper()
+	if err := service.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := db.Open(context.Background(), service.cfg.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.store = store
+	return store
+}
+
+func post(handler http.Handler, path, key, body string) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+	request.Header.Set("Authorization", "Bearer "+key)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	return response
+}

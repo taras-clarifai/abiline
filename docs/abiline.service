@@ -1,0 +1,70 @@
+# Start after logind starts lingering users and the network comes up.
+[Unit]
+# Identify the controller in systemctl and the journal.
+Description=Abiline coding task controller
+# Request networking for Git and model access, and logind for the lingering user.
+Wants=network-online.target systemd-logind.service
+# Order startup after both providers.
+After=network-online.target systemd-logind.service
+
+# Run one foreground controller with its own persistent state.
+[Service]
+# Report an exec failure at startup and track the controller as the main PID.
+Type=exec
+# Use the regular account that owns /home/abiline/.jai.
+User=abiline
+# Grant read access to the root-owned YAML and operator hooks.
+Group=abiline
+# Create /var/lib/abiline and pass it to the server as STATE_DIRECTORY.
+StateDirectory=abiline
+# Only the controller may traverse the database and private repository root.
+StateDirectoryMode=0700
+# Make newly created files and directories private to their owner.
+UMask=0077
+# PID 1 reads this root-only file before dropping privileges.
+EnvironmentFile=/etc/abiline/credentials.env
+# Logind may still be creating the jai mount point. Retry startup before claiming work.
+ExecStartPre=/bin/sh -ec 'cd "/run/user/$$(id -u)"'
+# Point to the installed binary and server YAML; do not wrap in a shell.
+ExecStart=/usr/local/bin/abiline -config /etc/abiline/abiline.yaml
+# Send structured server logs to journalctl -u abiline.service.
+StandardOutput=journal
+# Capture startup diagnostics in the same journal.
+StandardError=journal
+# Recover from crashes but respect an explicit stop.
+Restart=on-failure
+# Back off between failed starts.
+RestartSec=5s
+# Stop every launcher and descendant before the next invocation.
+KillMode=control-group
+# Force remaining processes to exit after the stop deadline.
+SendSIGKILL=yes
+# Keep the entire process tree in the unit's systemd-managed cgroup.
+Delegate=no
+# Optional limits for shared hosts. Uncomment and tune as needed.
+# Share 1.5 CPUs across the controller and all its subprocesses.
+# CPUQuota=150%
+# Give competing services with the default weight twice our CPU share.
+# CPUWeight=50
+# Start reclaiming memory at 40% of host RAM, with a hard cap at 50%.
+# MemoryHigh=40%
+# MemoryMax=50%
+# Keep heavy builds from filling the host's swap.
+# MemorySwapMax=0
+# Give the controller time to shut down and record outstanding work.
+TimeoutStopSec=30s
+# Disable ordinary core files containing controller secrets.
+LimitCORE=0
+# Keep the service's temporary files separate from the host's.
+PrivateTmp=yes
+# Leave the account home and /run/user visible for strict jai mounts.
+ProtectHome=read-only
+# Allow jai to maintain private homes, provider login and session history.
+ReadWritePaths=/home/abiline/.jai
+# Mount system software and /etc read-only inside the unit.
+ProtectSystem=full
+
+# Start the controller on normal multi-user boots when enabled.
+[Install]
+# systemctl enable links the unit into this target.
+WantedBy=multi-user.target

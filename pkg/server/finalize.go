@@ -1,0 +1,311 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/http"
+	"sync"
+	"time"
+
+	"gitlab.com/intmaker/abiline/pkg/common"
+	"gitlab.com/intmaker/abiline/pkg/db"
+	"gitlab.com/intmaker/abiline/pkg/runner"
+)
+
+const (
+	lifecycleOpen = "open"
+	issueClosed   = "issue_closed"
+	pullClosed    = "pr_closed"
+	expired       = "expired"
+)
+
+func (s *Service) finalizeTask(w http.ResponseWriter, r *http.Request) {
+	var request common.FinalizeRequest
+	if err := decodeRequest(w, r, &request); err != nil {
+		s.respondError(w, r, err)
+		return
+	}
+	ctx := r.Context()
+	t := request.Target
+	if !validateRequestTarget(ctx, &t) || t.Type == targetIssue && request.Reason != issueClosed ||
+		t.Type == targetPull && request.Reason != pullClosed {
+		s.respondError(w, r, errInvalidRequest)
+		return
+	}
+	lock := s.admissionLock(t)
+	lock.Lock()
+	task, err := s.taskForTarget(ctx, t)
+	lock.Unlock()
+	if errors.Is(err, sql.ErrNoRows) {
+		s.logger.InfoContext(ctx, "no task to finalize", common.LogStatus, http.StatusNoContent)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if err != nil {
+		s.respondError(w, r, err)
+		return
+	}
+	setStoredTaskLogAttrs(ctx, task)
+	if task.Lifecycle == lifecycleOpen {
+		if err := s.verifyClosed(ctx, t); err != nil {
+			s.respondError(w, r, err)
+			return
+		}
+		if err := s.requestFinalization(ctx, task.ID, request.Reason, sql.NullInt64{}); err != nil {
+			s.respondError(w, r, err)
+			return
+		}
+	}
+	s.logger.InfoContext(ctx, "task finalization accepted", common.LogStatus, http.StatusAccepted)
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func (s *Service) verifyClosed(ctx context.Context, t common.Target) error {
+	if t.Type == targetIssue {
+		return s.verifyIssueState(ctx, t.Repository, t.Number, "closed")
+	}
+	pull, err := s.getPull(ctx, t.Repository, t.Number)
+	if err != nil {
+		return err
+	}
+	if pull.GetState() != "closed" {
+		return errConflict
+	}
+	return nil
+}
+
+func (s *Service) requestFinalization(ctx context.Context, id, reason string, before sql.NullInt64) error {
+	err := s.store.Transaction(ctx, func(q *db.Queries) error {
+		return markFinalizing(ctx, q, id, reason, before)
+	})
+	if err == nil {
+		s.notify()
+	}
+	return err
+}
+
+func markFinalizing(ctx context.Context, q *db.Queries, id, reason string, before sql.NullInt64) error {
+	rows, err := q.RequestFinalization(ctx, db.RequestFinalizationParams{
+		ID:            id,
+		Reason:        sql.NullString{String: reason, Valid: true},
+		ExpiredBefore: before,
+	})
+	if err != nil || rows == 0 {
+		return err
+	}
+	if err := q.CancelQueuedExecutions(ctx, id); err != nil {
+		return err
+	}
+	return q.FinalizeIdleTask(ctx, id)
+}
+
+func (s *Service) expiry() sql.NullInt64 {
+	return sql.NullInt64{
+		Int64: time.Now().Unix() + s.cfg.Environment.TTLSeconds,
+		Valid: true,
+	}
+}
+
+func checkTaskAdmission(ctx context.Context, q *db.Queries, task db.Task) error {
+	if task.Lifecycle != lifecycleOpen {
+		return errConflict
+	}
+	if task.ExpiresAt.Valid && task.ExpiresAt.Int64 <= time.Now().Unix() {
+		active, err := q.TaskHasActiveExecution(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if !active {
+			return errConflict
+		}
+	}
+	return nil
+}
+
+func (s *Service) expireTasks(ctx context.Context, now int64) error {
+	deadline := sql.NullInt64{
+		Int64: now,
+		Valid: true,
+	}
+	tasks, err := s.store.ListExpiredTasks(ctx, deadline)
+	if err != nil {
+		return err
+	}
+	return runBatch(ctx, now, tasks, func(ctx context.Context, task db.ListExpiredTasksRow, _ int64) error {
+		setTaskLogAttrs(ctx, task.ID, task.OriginRepository, task.OriginType, task.OriginNumber, task.SourceRepository, task.PullNumber)
+		if err := s.requestFinalization(ctx, task.ID, expired, deadline); err != nil {
+			return err
+		}
+		s.logger.InfoContext(ctx, "idle task finalization requested")
+		return nil
+	})
+}
+
+type maintenanceJob struct {
+	name    string
+	run     func(context.Context, int64) error
+	timeout time.Duration
+	wake    chan struct{}
+}
+
+func newMaintenanceJob(name string, run func(context.Context, int64) error, timeout time.Duration) maintenanceJob {
+	return maintenanceJob{
+		name:    name,
+		run:     run,
+		timeout: timeout,
+		wake:    make(chan struct{}, 1),
+	}
+}
+
+func (s *Service) Maintain(ctx context.Context) {
+	var workers sync.WaitGroup
+	for _, job := range s.maintenance {
+		workers.Go(func() { s.maintain(ctx, job) })
+	}
+	workers.Wait()
+}
+
+func (s *Service) maintain(ctx context.Context, job maintenanceJob) {
+	ctx = common.WithLogScope(ctx)
+	common.LogAttrs(ctx).Operation = job.name
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		attempt, cancel := ctx, func() {}
+		if job.timeout > 0 {
+			attempt, cancel = context.WithTimeout(ctx, job.timeout)
+		}
+		err := job.run(attempt, time.Now().Unix())
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			s.logger.WarnContext(batchLogContext(ctx, err), "maintenance operation failed")
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		case <-job.wake:
+		}
+	}
+}
+
+type batchItemError struct {
+	ctx context.Context
+	err error
+}
+
+func (e *batchItemError) Error() string { return e.err.Error() }
+func (e *batchItemError) Unwrap() error { return e.err }
+
+func batchLogContext(ctx context.Context, err error) context.Context {
+	if itemErr, ok := errors.AsType[*batchItemError](err); ok {
+		return itemErr.ctx
+	}
+	return ctx
+}
+
+func runBatch[T any](ctx context.Context, now int64, pending []T, run func(context.Context, T, int64) error) error {
+	for _, item := range pending {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		itemCtx := common.WithLogScope(ctx)
+		if err := run(itemCtx, item, now); err != nil {
+			return &batchItemError{
+				ctx: itemCtx,
+				err: err,
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) cleanFinalizedTasks(ctx context.Context, now int64) error {
+	pending, err := s.store.ListPendingCleanup(ctx, now)
+	if err != nil {
+		return err
+	}
+	return runBatch(ctx, now, pending, s.cleanupAttempt)
+}
+
+func (s *Service) cleanupAttempt(ctx context.Context, task db.ListPendingCleanupRow, now int64) error {
+	setTaskLogAttrs(ctx, task.ID, task.OriginRepository, task.OriginType, task.OriginNumber, task.SourceRepository, task.PullNumber)
+	rows, err := s.store.BeginCleanup(ctx, db.BeginCleanupParams{
+		ID:           task.ID,
+		CleanupAfter: now + retrySeconds(task.CleanupAttempts),
+		CleanupBootID: sql.NullString{
+			String: s.bootID,
+			Valid:  true,
+		},
+		CleanupSystemdInvocation: s.systemdInvocation,
+	})
+	if err != nil || rows == 0 {
+		return err
+	}
+	err = s.cleanup(ctx, task)
+	record, cancel := recordContext(ctx)
+	defer cancel()
+	switch {
+	case err == nil:
+		if err := s.store.CompleteCleanup(record, task.ID); err != nil {
+			return err
+		}
+		s.logger.InfoContext(ctx, "task cleanup completed")
+		return nil
+	case errors.Is(err, runner.ErrProcessActive):
+		s.logger.ErrorContext(ctx, "cleanup requires operator reconciliation")
+		return err
+	default:
+		if ctx.Err() == nil {
+			s.logger.WarnContext(ctx, "will retry task cleanup")
+		}
+		return s.store.RetryCleanup(record, task.ID)
+	}
+}
+
+func (s *Service) cleanup(ctx context.Context, task db.ListPendingCleanupRow) error {
+	environment, err := s.taskEnvironment(task.ID, task.SetupEnvironment)
+	if err != nil {
+		return err
+	}
+	if task.Cleanup == nil {
+		return nil
+	}
+	script, err := s.cipher.Open("tasks", task.ID, "cleanup", task.Cleanup)
+	if err != nil {
+		return err
+	}
+	cleanup, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.Hooks.TimeoutSeconds)*time.Second)
+	defer cancel()
+	return runner.Cleanup(cleanup, s.cfg.Cleanup.Command, script, environment)
+}
+
+func (s *Service) taskEnvironment(taskID string, encrypted []byte) (map[string]string, error) {
+	if encrypted == nil {
+		return runner.DecodeEnvironment("")
+	}
+	text, err := s.cipher.Open("tasks", taskID, "environment", encrypted)
+	if err != nil {
+		return nil, err
+	}
+	environment, err := runner.DecodeEnvironment(text)
+	if err != nil {
+		return nil, err
+	}
+	for name := range environment {
+		if s.cfg.Environment.reserved(name) {
+			return nil, runner.ErrInvalidEnvironment
+		}
+	}
+	return environment, nil
+}
+
+func (s *Service) notify() {
+	for _, job := range s.maintenance {
+		select {
+		case job.wake <- struct{}{}:
+		default:
+		}
+	}
+}

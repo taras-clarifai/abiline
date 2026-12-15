@@ -1,0 +1,73 @@
+# Loopback HTTP API for a trusted client on this host.
+server:
+  # Use a loopback address, also when the client connects through a tunnel.
+  host: 127.0.0.1
+  # Match the port in the client's ABI_SERVER_URL (8765 by default).
+  port: 8765
+
+# Limit concurrent executions across tasks; each task still runs serially.
+max_concurrent: 2
+# Replace with verified GitHub authors. Empty or omitted allows any verified author.
+allowed_usernames: [your-github-login]
+# Override systemd's STATE_DIRECTORY only for a different private state root (0700).
+# root_directory: /var/lib/abiline
+
+# OpenCode runs in the task worktree with a persistent session per task.
+agent:
+  # Prefix for progress labels, e.g. "abi: finished". The CLI mention is independent.
+  name: abi
+  # Literal argv prefix. Abiline appends run, standalone, session, JSON and model flags.
+  opencode_command: [jai, -C, opencode, -mstrict, opencode]
+  # Select a provider/model listed in this jail, or omit to use OpenCode's default.
+  default_model: opencode/big-pickle
+  # Optional variant appended as #variant to an explicit model that supports it.
+  # default_reasoning_level: high
+  # Stop a single OpenCode invocation after this many seconds.
+  timeout_seconds: 3600
+  # Forward only these service environment names to OpenCode, never to hooks or cleanup.
+  # passthrough_environment: [MY_SERVICE_URL]
+  # Optional Go template for issue requests. The two fields below are the default prompt.
+  # issue_prompt: |-
+  #   {{ .UserRequest }}
+  #
+  #   {{ .TaskContext }}
+  # Optional replacement for PR comments and reviews, including PRs created from issues.
+  # pr_prompt: |-
+  #   {{ .UserRequest }}
+  #
+  #   {{ .TaskContext }}
+
+# Keep task checkouts separate from controller Git and SQLite.
+workspace:
+  # Pre-create this searchable but unlistable parent (0711) for strict jai.
+  # Omit for direct commands to use worktrees/ under the private state root.
+  worktrees_directory: /var/lib/abiline-worktrees
+  # Run workspace Git in its own strict home. The controller handles remote operations.
+  git_command: [jai, -C, default, -mstrict, -j, abiline-git, /usr/bin/git]
+
+# Lifetime and variable restrictions for workflow-provided setup.
+environment:
+  # Finalize idle tasks after 48 hours; completion resets the timer.
+  ttl_seconds: 172800
+  # Reject these prefixes in setup and passthrough so tasks cannot reconfigure jai.
+  reserved_prefixes: [JAI_]
+
+# Optional operator scripts. Use absolute paths readable by the controller.
+hooks:
+  # Read each script on stdin in the assigned worktree, with a separate strict home.
+  command: [jai, -C, default, -mstrict, -j, abiline-hooks, /bin/sh, -s]
+  # Deadline in seconds for each hook and each cleanup attempt.
+  timeout_seconds: 120
+  # Once per new worktree. Keep any scratch files under .abiline/.
+  # after_create: /etc/abiline/after-create.sh
+  # Before each agent execution, including follow-ups.
+  # before_run: /etc/abiline/before-run.sh
+  # After each agent invocation, including ordinary agent failures.
+  # after_run: /etc/abiline/after-run.sh
+  # Validate changes before publication; exit nonzero to block it.
+  # before_publish: /etc/abiline/before-publish.sh
+
+# Uncomment this block to accept trusted workflow cleanup scripts at submission.
+# cleanup:
+#   # Run the saved idempotent script on stdin without granting a worktree (-D).
+#   command: [jai, -C, default, -mstrict, -j, abiline-cleanup, -D, /bin/sh, -s]

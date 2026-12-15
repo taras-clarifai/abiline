@@ -1,0 +1,48 @@
+# Standalone example. For a full install, copy only abiline.yml and abiline-review.yml to .github/workflows/.
+name: Abiline PR comment
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  issues: read
+  pull-requests: read
+
+jobs:
+  dispatch:
+    if: >-
+      github.event.issue.pull_request &&
+      contains(github.event.comment.body, '@abi') &&
+      github.event.comment.user.login != '' &&
+      contains(format(' {0} ', vars.ABI_ALLOWED_USERS), format(' {0} ', github.event.comment.user.login))
+    runs-on: [self-hosted, linux, abi]
+    environment: abi
+    timeout-minutes: 5
+    env:
+      ABI_SERVER_URL: ${{ vars.ABI_SERVER_URL }}
+      ABI_BOT_LOGIN: ${{ vars.ABI_BOT_LOGIN }}
+    steps:
+      - name: Create private request directory
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/abi.XXXXXXXX")
+          printf 'ABI_WORKDIR=%s\n' "$dir" >> "$GITHUB_ENV"
+
+      - name: Initialize task
+        id: abi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+        run: abi-cli init --bot abi --state "$ABI_WORKDIR/state.json"
+
+      - name: Submit task
+        if: steps.abi.outputs.task_id != ''
+        env:
+          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+        run: abi-cli submit --state "$ABI_WORKDIR/state.json"
+
+      - name: Remove local request files
+        if: always() && env.ABI_WORKDIR != ''
+        run: |
+          rm -f -- "$ABI_WORKDIR/state.json"
+          rmdir -- "$ABI_WORKDIR"

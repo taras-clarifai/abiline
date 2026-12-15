@@ -1,0 +1,32 @@
+# golang output binary directory
+bin
+
+# golang vendor (dependencies) directory
+# vendor
+
+# Test binary, build with `go test -c`
+*.test
+!Dockerfile.test
+
+# Output of the go coverage tool, specifically when used with LiteIDE
+*.out
+*.log
+
+*.swp
+*.swo
+*~
+
+fullcode.txt
+.env
+.DS_Store
+
+.aider*
+.aicodeprep-gui
+.claude/
+.cursor/
+.continue/
+.copilot/
+tasks/
+
+.vagrant/
+Vagrantfile

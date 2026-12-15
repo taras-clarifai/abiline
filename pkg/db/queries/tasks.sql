@@ -1,0 +1,122 @@
+-- name: ReserveTask :execrows
+INSERT INTO tasks (
+    id, origin_type, origin_repository, origin_number,
+    source_repository, base_branch, initial_event_type, initial_event_id, expires_at,
+    branch, pull_number, expected_sha, published_sha
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT DO NOTHING;
+
+-- name: GetTaskByOrigin :one
+SELECT id, origin_type, origin_repository, origin_number, source_repository,
+       base_branch, initial_event_type, initial_event_id, created_at, initialized_at,
+       lifecycle, expires_at, finalization_reason, setup_environment, cleanup,
+       cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
+       pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation
+FROM tasks
+WHERE origin_repository = ? AND origin_type = ? AND origin_number = ?;
+
+-- name: GetTaskByID :one
+SELECT id, origin_type, origin_repository, origin_number, source_repository,
+       base_branch, initial_event_type, initial_event_id, created_at, initialized_at,
+       lifecycle, expires_at, finalization_reason, setup_environment, cleanup,
+       cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
+       pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation
+FROM tasks WHERE id = ?;
+
+-- name: GetTaskByPull :one
+SELECT id, origin_type, origin_repository, origin_number, source_repository,
+       base_branch, initial_event_type, initial_event_id, created_at, initialized_at,
+       lifecycle, expires_at, finalization_reason, setup_environment, cleanup,
+       cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
+       pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation
+FROM tasks WHERE source_repository = ? AND pull_number = ?;
+
+-- name: CompleteInitialization :exec
+UPDATE tasks SET initialized_at = unixepoch(), expires_at = ?, setup_environment = ?, cleanup = ?
+WHERE id = ? AND initialized_at IS NULL;
+
+-- name: ListExpiredTasks :many
+SELECT id, origin_repository, origin_type, origin_number, source_repository, pull_number
+FROM tasks WHERE lifecycle = 'open' AND expires_at <= ?
+AND NOT EXISTS (
+    SELECT 1 FROM executions WHERE task_id = tasks.id AND status IN ('preparing', 'running', 'publishing', 'reconciling')
+)
+ORDER BY expires_at, id LIMIT 32;
+
+-- name: RequestFinalization :execrows
+UPDATE tasks SET lifecycle = 'finalizing', finalization_reason = sqlc.arg(reason)
+WHERE tasks.id = sqlc.arg(id) AND lifecycle = 'open'
+AND (sqlc.narg(expired_before) IS NULL OR (
+    expires_at <= sqlc.narg(expired_before)
+    AND NOT EXISTS (
+        SELECT 1 FROM executions WHERE task_id = tasks.id AND status IN ('preparing', 'running', 'publishing', 'reconciling')
+    )
+));
+
+-- name: FinalizeIdleTask :exec
+UPDATE tasks SET lifecycle = 'finalized'
+WHERE tasks.id = ? AND tasks.lifecycle = 'finalizing' AND tasks.initialized_at IS NOT NULL
+AND setup_environment IS NULL AND cleanup IS NULL
+AND NOT EXISTS (
+    SELECT 1 FROM executions WHERE task_id = tasks.id AND status IN ('preparing', 'running', 'publishing', 'reconciling')
+);
+
+-- name: ListPendingCleanup :many
+SELECT id, setup_environment, cleanup, cleanup_attempts,
+       origin_repository, origin_type, origin_number, source_repository, pull_number
+FROM tasks
+WHERE lifecycle = 'finalizing' AND initialized_at IS NOT NULL AND cleanup_running = 0 AND cleanup_after <= ?
+AND NOT EXISTS (
+    SELECT 1 FROM executions WHERE task_id = tasks.id AND status IN ('preparing', 'running', 'publishing', 'reconciling')
+)
+ORDER BY cleanup_after, id LIMIT 8;
+
+-- name: BeginCleanup :execrows
+UPDATE tasks SET cleanup_running = 1, cleanup_attempts = cleanup_attempts + 1, cleanup_after = ?,
+    cleanup_boot_id = ?, cleanup_systemd_invocation = ?
+WHERE id = ? AND lifecycle = 'finalizing' AND cleanup_running = 0;
+
+-- name: RetryCleanup :exec
+UPDATE tasks SET cleanup_running = 0, cleanup_boot_id = NULL, cleanup_systemd_invocation = ''
+WHERE id = ? AND lifecycle = 'finalizing';
+
+-- name: CompleteCleanup :exec
+UPDATE tasks SET setup_environment = NULL, cleanup = NULL, cleanup_running = 0, cleanup_boot_id = NULL,
+    cleanup_systemd_invocation = '', lifecycle = 'finalized'
+WHERE id = ? AND lifecycle = 'finalizing' AND cleanup_running = 1;
+
+-- name: RecordWorkspace :exec
+UPDATE tasks SET branch = ?, session_id = ?, expected_sha = ? WHERE id = ?;
+
+-- name: RecordWorkspaceHead :exec
+UPDATE tasks SET expected_sha = ? WHERE id = ?;
+
+-- name: RenewExpiry :exec
+UPDATE tasks SET expires_at = ? WHERE id = ? AND lifecycle = 'open';
+
+-- name: BeginCreateHook :execrows
+UPDATE tasks SET after_create_state = 'running' WHERE id = ? AND after_create_state = 'pending';
+
+-- name: CompleteCreateHook :exec
+UPDATE tasks SET after_create_state = 'done' WHERE id = ? AND after_create_state = 'running';
+
+-- name: SetHookInProgress :exec
+UPDATE tasks SET hook_in_progress = ? WHERE id = ?;
+
+-- name: RecordPushedHead :exec
+UPDATE tasks SET published_sha = sqlc.arg(sha), expected_sha = sqlc.arg(sha) WHERE id = sqlc.arg(id);
+
+-- name: RecordAssociatedPull :exec
+UPDATE tasks SET pull_number = ? WHERE id = ?;
+
+-- name: ListUnresolvedReservations :many
+SELECT id, origin_repository, origin_type, origin_number, source_repository, pull_number
+FROM tasks WHERE initialized_at IS NULL ORDER BY created_at, id;
+
+-- name: ListInterruptedCleanups :many
+SELECT id, cleanup_boot_id, cleanup_systemd_invocation,
+       origin_repository, origin_type, origin_number, source_repository, pull_number
+FROM tasks WHERE cleanup_running = 1 ORDER BY id;

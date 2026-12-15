@@ -1,0 +1,113 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"errors"
+	"net/url"
+	"os"
+	"path/filepath"
+	"syscall"
+
+	"github.com/golang-migrate/migrate/v4"
+	migratesqlite "github.com/golang-migrate/migrate/v4/database/sqlite"
+	"github.com/golang-migrate/migrate/v4/source/iofs"
+)
+
+var ErrStateLocked = errors.New("another controller already holds the state directory lock")
+
+//go:embed migrations/*.sql
+var migrations embed.FS
+
+type Store struct {
+	*Queries
+	conn *sql.DB
+	lock *os.File
+}
+
+func Open(ctx context.Context, path string) (_ *Store, returnErr error) {
+	lock, err := os.OpenFile(filepath.Join(filepath.Dir(path), "controller.lock"),
+		os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if returnErr != nil {
+			returnErr = errors.Join(returnErr, lock.Close())
+		}
+	}()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, ErrStateLocked
+		}
+		return nil, err
+	}
+
+	dsn := url.URL{
+		Scheme:   "file",
+		Path:     path,
+		RawQuery: "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)",
+	}
+	conn, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if returnErr != nil {
+			returnErr = errors.Join(returnErr, conn.Close())
+		}
+	}()
+	conn.SetMaxOpenConns(1)
+	if err := conn.PingContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := migrateSchema(conn); err != nil {
+		return nil, err
+	}
+	return &Store{
+		Queries: New(conn),
+		conn:    conn,
+		lock:    lock,
+	}, nil
+}
+
+func (s *Store) Close() error {
+	return errors.Join(s.conn.Close(), s.lock.Close())
+}
+
+func (s *Store) Transaction(ctx context.Context, apply func(*Queries) error) (returnErr error) {
+	tx, err := s.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			returnErr = errors.Join(returnErr, err)
+		}
+	}()
+	if err := apply(s.Queries.WithTx(tx)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func migrateSchema(conn *sql.DB) (returnErr error) {
+	source, err := iofs.New(migrations, "migrations")
+	if err != nil {
+		return err
+	}
+	defer func() { returnErr = errors.Join(returnErr, source.Close()) }()
+	driver, err := migratesqlite.WithInstance(conn, &migratesqlite.Config{})
+	if err != nil {
+		return err
+	}
+	upgrade, err := migrate.NewWithInstance("iofs", source, "sqlite", driver)
+	if err != nil {
+		return err
+	}
+	if err := upgrade.Up(); err != nil && !errors.Is(err, migrate.ErrNoChange) {
+		return err
+	}
+	return nil
+}

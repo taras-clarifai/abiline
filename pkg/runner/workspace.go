@@ -1,0 +1,229 @@
+package runner
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+var (
+	ErrWorkspaceIdentity = errors.New("workspace identity changed")
+	errGitCommand        = errors.New("Git command failed")
+	shaPattern           = regexp.MustCompile(`^[0-9a-f]{40}$`)
+)
+
+type Workspace struct {
+	Path       string
+	Repository string
+	Remote     string
+	Branch     string
+	BaseBranch string
+	Expected   string
+	Published  string
+	GitCommand []string
+}
+
+func GitHubRemote(repository string) string {
+	return "https://github.com/" + repository + ".git"
+}
+
+func (w Workspace) Create(ctx context.Context, pat string) (_ string, returnErr error) {
+	destinations := [...]string{w.Repository, w.Path}
+	staging := make([]string, 0, len(destinations))
+	defer func() {
+		if returnErr == nil || errors.Is(returnErr, ErrProcessActive) {
+			return
+		}
+		for _, path := range slices.Backward(staging) {
+			returnErr = errors.Join(returnErr, os.RemoveAll(path))
+		}
+	}()
+	for _, directory := range destinations {
+		if _, err := os.Lstat(directory); err == nil {
+			return "", ErrWorkspaceIdentity
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(directory)
+		if err := os.MkdirAll(parent, 0700); err != nil {
+			return "", err
+		}
+		path, err := os.MkdirTemp(parent, ".prepare-")
+		if err != nil {
+			return "", err
+		}
+		staging = append(staging, path)
+	}
+	w.Repository, w.Path = staging[0], staging[1]
+	sha, err := w.create(ctx, pat)
+	if err != nil {
+		return "", err
+	}
+	for i, directory := range destinations {
+		if err := os.Rename(staging[i], directory); err != nil {
+			return "", err
+		}
+		staging[i] = directory
+	}
+	return sha, nil
+}
+
+func (w Workspace) create(ctx context.Context, pat string) (string, error) {
+	if _, err := controllerGit(ctx, w.Repository, "", "init", "--bare", "--template="); err != nil {
+		return "", err
+	}
+	base := "refs/heads/" + w.BaseBranch
+	if _, err := controllerGit(ctx, w.Repository, pat, "fetch", "--no-tags", "--no-recurse-submodules",
+		w.Remote, base+":refs/abiline/base"); err != nil {
+		return "", err
+	}
+	sha, err := controllerGit(ctx, w.Repository, "", "rev-parse", "--verify", "refs/abiline/base^{commit}")
+	if err != nil || !shaPattern.MatchString(sha) || w.Expected != "" && sha != w.Expected {
+		return "", errors.Join(ErrWorkspaceIdentity, err)
+	}
+	if _, err := controllerGit(ctx, w.Path, "", "init", "--template="); err != nil {
+		return "", err
+	}
+	if _, err := controllerGit(ctx, w.Path, "", "fetch", "--no-tags", "--no-recurse-submodules",
+		w.Repository, "refs/abiline/base:refs/abiline/base"); err != nil {
+		return "", err
+	}
+	if _, err := controllerGit(ctx, w.Path, "", "checkout", "-b", w.Branch, sha); err != nil {
+		return "", err
+	}
+	if _, err := controllerGit(ctx, w.Path, "", "remote", "add", "origin", w.Remote); err != nil {
+		return "", err
+	}
+	return sha, nil
+}
+
+func (w Workspace) Verify(ctx context.Context) error {
+	path, err := filepath.EvalSymlinks(w.Path)
+	if err != nil || path != w.Path {
+		return ErrWorkspaceIdentity
+	}
+	head, err := w.localGit(ctx, "symbolic-ref", "HEAD")
+	if err != nil || head != "refs/heads/"+w.Branch {
+		return errors.Join(ErrWorkspaceIdentity, err)
+	}
+	roots, err := w.localGit(ctx, "rev-parse", "--absolute-git-dir", "--show-toplevel")
+	if err != nil || roots != filepath.Join(w.Path, ".git")+"\n"+w.Path {
+		return errors.Join(ErrWorkspaceIdentity, err)
+	}
+	for _, direction := range [][]string{{}, {"--push"}} {
+		args := append([]string{"remote", "get-url", "--all"}, direction...)
+		remote, err := w.localGit(ctx, append(args, "origin")...)
+		if err != nil || remote != w.Remote {
+			return errors.Join(ErrWorkspaceIdentity, err)
+		}
+	}
+	if _, err := w.localGit(ctx, "merge-base", "--is-ancestor", w.Expected, "HEAD"); err != nil {
+		return errors.Join(ErrWorkspaceIdentity, err)
+	}
+	return nil
+}
+
+func (w Workspace) HasChanges(ctx context.Context) (bool, error) {
+	head, err := w.localGit(ctx, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return false, err
+	}
+	if head != w.Expected {
+		return true, nil
+	}
+	files, err := w.status(ctx, "--untracked-files=normal")
+	for _, line := range files {
+		if line != "" && !untrackedScratch(line) {
+			return true, nil
+		}
+	}
+	return false, err
+}
+
+func (w Workspace) status(ctx context.Context, options ...string) ([]string, error) {
+	args := append([]string{"status", "--porcelain=v1", "-z"}, options...)
+	status, err := w.localGit(ctx, append(args, "--no-renames")...)
+	if err != nil || status == "" {
+		return nil, err
+	}
+	return strings.Split(strings.TrimSuffix(status, "\x00"), "\x00"), nil
+}
+
+func (w Workspace) localGit(ctx context.Context, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd, err := w.localCommand(ctx, args...)
+	if err != nil {
+		return "", err
+	}
+	return gitOutput(ctx, cmd)
+}
+
+func (w Workspace) localCommand(ctx context.Context, args ...string) (*exec.Cmd, error) {
+	options := []string{"--no-replace-objects", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false"}
+	cmd, err := command(ctx, w.Path, nil, w.GitCommand, append(options, args...)...)
+	if err != nil {
+		return nil, err
+	}
+	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0")
+	return cmd, nil
+}
+
+func controllerGit(ctx context.Context, directory, pat string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	return gitOutput(ctx, controllerCommand(ctx, directory, pat, args...))
+}
+
+func controllerCommand(ctx context.Context, directory, pat string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-replace-objects", "-c", "core.hooksPath=/dev/null",
+		"-c", "credential.helper=", "-c", "http.followRedirects=false"}, args...)...)
+	cmd.Dir = directory
+	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"}
+	if pat != "" {
+		token := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + pat))
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader",
+			"GIT_CONFIG_VALUE_0=Authorization: Basic "+token)
+	}
+	return cmd
+}
+
+func gitOutput(ctx context.Context, cmd *exec.Cmd) (string, error) {
+	superviseProcess(cmd)
+	output := &boundedOutput{limit: 1 << 20}
+	cmd.Stdout = output
+	err := cmd.Run()
+	if output.truncated {
+		return "", errors.Join(errGitCommand, verifyInactive(ctx, cmd))
+	}
+	if err := verifyInactive(ctx, cmd); err != nil {
+		return "", err
+	}
+	value := strings.TrimSuffix(string(output.data), "\n")
+	if err != nil {
+		return value, errors.Join(errGitCommand, ctx.Err())
+	}
+	return value, nil
+}
+
+type boundedOutput struct {
+	data      []byte
+	limit     int
+	truncated bool
+}
+
+func (b *boundedOutput) Write(value []byte) (int, error) {
+	size := min(len(value), b.limit-len(b.data))
+	b.data = append(b.data, value[:size]...)
+	b.truncated = b.truncated || size != len(value)
+	return len(value), nil
+}

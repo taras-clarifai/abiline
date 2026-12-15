@@ -1,0 +1,123 @@
+package abicli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"gitlab.com/intmaker/abiline/pkg/common"
+)
+
+var (
+	errServerURL = errors.New("ABI_SERVER_URL must be an HTTPS URL or loopback HTTP URL")
+	errAPIKey    = errors.New("AGENT_API_KEY is missing or invalid")
+	errTransport = errors.New("server response unavailable")
+)
+
+type api struct {
+	baseURL string
+	key     string
+	http    *http.Client
+	log     io.Writer
+}
+
+func newAPI(log io.Writer) (*api, error) {
+	rawURL := os.Getenv("ABI_SERVER_URL")
+	if rawURL == "" {
+		rawURL = "http://127.0.0.1:8765"
+	}
+	baseURL, err := url.Parse(rawURL)
+	if err != nil || !validServerURL(baseURL) {
+		return nil, errServerURL
+	}
+	key := os.Getenv("AGENT_API_KEY")
+	if strings.TrimSpace(key) == "" || strings.ContainsAny(key, "\r\n") {
+		return nil, errAPIKey
+	}
+	return &api{
+		baseURL: strings.TrimRight(baseURL.String(), "/"),
+		key:     key,
+		http: &http.Client{
+			Timeout: 20 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		log: log,
+	}, nil
+}
+
+func validServerURL(u *url.URL) bool {
+	host := u.Hostname()
+	if host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return false
+	}
+	if u.Scheme == "https" {
+		return true
+	}
+	return u.Scheme == "http" && (strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback())
+}
+
+func (a *api) finalize(ctx context.Context, t common.Target, reason string) error {
+	body, err := json.Marshal(common.FinalizeRequest{
+		Target: t,
+		Reason: reason,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(a.log, "Finalizing %s %s#%d (%s)\n", t.Type, t.Repository, t.Number, reason)
+	_, err = a.post(ctx, common.EndpointTasksFinalize, body, http.StatusAccepted, http.StatusNoContent)
+	return err
+}
+
+type responseError struct {
+	path   string
+	status int
+}
+
+func (e responseError) Error() string {
+	return fmt.Sprintf("POST %s: HTTP %d %s", e.path, e.status, http.StatusText(e.status))
+}
+
+func (a *api) post(ctx context.Context, path string, body []byte, accepted ...int) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, errServerURL
+	}
+	req.Header.Set("Authorization", "Bearer "+a.key)
+	req.Header.Set("Content-Type", "application/json")
+	start := time.Now()
+	reply, err := a.http.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("POST %s: %w", path, ctx.Err())
+		}
+		return nil, fmt.Errorf("POST %s: %w", path, errTransport)
+	}
+	defer reply.Body.Close()
+	fmt.Fprintf(a.log, "POST %s -> %d %s (%s, request_id=%q)\n", path, reply.StatusCode,
+		http.StatusText(reply.StatusCode), time.Since(start).Round(time.Millisecond), reply.Header.Get("X-Request-ID"))
+	if !slices.Contains(accepted, reply.StatusCode) {
+		return nil, responseError{
+			path:   path,
+			status: reply.StatusCode,
+		}
+	}
+	const responseLimit = 4 << 10
+	response, err := io.ReadAll(io.LimitReader(reply.Body, responseLimit+1))
+	if err != nil || len(response) > responseLimit {
+		return nil, fmt.Errorf("POST %s: %w", path, errTransport)
+	}
+	return response, nil
+}

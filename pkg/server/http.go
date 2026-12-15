@@ -1,0 +1,137 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"hash/maphash"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/go-github/v93/github"
+	"gitlab.com/intmaker/abiline/pkg/common"
+	"gitlab.com/intmaker/abiline/pkg/db"
+	"gitlab.com/intmaker/abiline/pkg/runner"
+)
+
+const requestTimeout = 15 * time.Second
+
+var (
+	errInvalidRequest = errors.New("invalid request")
+	errNotAllowed     = errors.New("trigger author is not allowed")
+	errNotFound       = errors.New("target or event not found")
+	errConflict       = errors.New("task state conflicts with the request")
+	errGitHub         = errors.New("GitHub validation unavailable")
+	admissionHash     = maphash.MakeSeed()
+)
+
+type Service struct {
+	cfg               *Config
+	store             *db.Store
+	cipher            *db.Cipher
+	github            *github.Client
+	logger            *slog.Logger
+	maintenance       []maintenanceJob
+	remoteURL         func(string) string
+	workReady         chan struct{}
+	bootID            string
+	systemdInvocation string
+	admissionLocks    [64]sync.Mutex
+	commentAuthorID   atomic.Int64
+}
+
+// A closure lookup and the final check before reserving the same target must not overlap.
+func (s *Service) admissionLock(t common.Target) *sync.Mutex {
+	return &s.admissionLocks[maphash.Comparable(admissionHash, t)%uint64(len(s.admissionLocks))]
+}
+
+func NewService(cfg *Config, store *db.Store, github *github.Client, logger *slog.Logger) (*Service, error) {
+	cipher, err := db.NewCipher(cfg.EncryptionKey)
+	if err != nil {
+		return nil, err
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return nil, err
+	}
+	service := &Service{
+		cfg:               cfg,
+		store:             store,
+		cipher:            cipher,
+		github:            github,
+		logger:            logger,
+		remoteURL:         runner.GitHubRemote,
+		workReady:         make(chan struct{}, 1),
+		bootID:            strings.TrimSpace(string(boot)),
+		systemdInvocation: currentSystemdInvocation(),
+	}
+	service.maintenance = []maintenanceJob{
+		newMaintenanceJob("expire idle tasks", service.expireTasks, requestTimeout),
+		newMaintenanceJob("deliver pending comments", service.deliverComments, 0),
+		newMaintenanceJob("finish task cleanup", service.cleanFinalizedTasks, 0),
+		newMaintenanceJob("reconcile pending publication", service.publishPending, 0),
+		newMaintenanceJob("reconcile progress labels", service.reconcileLabels, requestTimeout),
+	}
+	if service.systemdInvocation != "" {
+		logger.Info("systemd restart recovery enabled")
+	}
+	return service, nil
+}
+
+func (s *Service) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("POST "+common.EndpointTasksInit, s.protected(s.initTask))
+	mux.Handle("POST "+common.EndpointTasks, s.protected(s.submitTask))
+	mux.Handle("POST "+common.EndpointTasksFinalize, s.protected(s.finalizeTask))
+	return mux
+}
+
+func (s *Service) protected(handler http.HandlerFunc) http.Handler {
+	return common.RequestID(common.Recover(s.logger, common.SoftTimeoutHandler(requestTimeout,
+		common.BearerAuth(s.cfg.APIKey, s.logger, handler))))
+}
+
+func decodeRequest(w http.ResponseWriter, r *http.Request, request any) error {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(request); err != nil {
+		return errInvalidRequest
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return errInvalidRequest
+	}
+	return nil
+}
+
+func (s *Service) respondError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(r.Context().Err(), context.Canceled) {
+		common.ErrorJSON(w, http.StatusServiceUnavailable, "")
+		return
+	}
+	status := http.StatusInternalServerError
+	message := ""
+	switch {
+	case errors.Is(err, errInvalidRequest):
+		status, message = http.StatusBadRequest, errInvalidRequest.Error()
+	case errors.Is(err, errNotAllowed):
+		status, message = http.StatusForbidden, errNotAllowed.Error()
+	case errors.Is(err, errNotFound), errors.Is(err, sql.ErrNoRows):
+		status, message = http.StatusNotFound, errNotFound.Error()
+	case errors.Is(err, errConflict), errors.Is(err, errStaleReview),
+		errors.Is(err, errHeadNotWritable), errors.Is(err, errPublicationInvalid):
+		status, message = http.StatusConflict, errConflict.Error()
+	case errors.Is(r.Context().Err(), context.DeadlineExceeded):
+		status = http.StatusGatewayTimeout
+	case errors.Is(err, errGitHub):
+		status, message = http.StatusBadGateway, errGitHub.Error()
+	}
+	s.logger.WarnContext(r.Context(), "request rejected", common.LogStatus, status)
+	common.ErrorJSON(w, status, message)
+}

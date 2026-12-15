@@ -1,0 +1,12 @@
+# Launcher prefix for the CLI and shell probes. The test appends the executable.
+agent_launcher: [jai, -C, opencode, -mstrict]
+# Workspace Git command, including the executable, in its own strict home.
+git_command: [jai, -C, default, -mstrict, -j, abiline-git, /usr/bin/git]
+# Receive a hook on stdin with the assigned workspace as the working directory.
+hook_command: [jai, -C, default, -mstrict, -j, abiline-hooks, /bin/sh, -s]
+# Receive cleanup on stdin in a separate home with no working directory grant.
+cleanup_command: [jai, -C, default, -mstrict, -j, abiline-cleanup, -D, /bin/sh, -s]
+# Must be unset on the host and report "strict" inside the jail.
+mode_variable: JAI_MODE
+# Optional host variable pointing to the absolute directory containing the profiles.
+config_dir_variable: JAI_CONFIG_DIR

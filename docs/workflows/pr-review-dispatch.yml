@@ -1,0 +1,98 @@
+# Review-only example with pr-review.yml. For a full install, copy only abiline.yml and abiline-review.yml to .github/workflows/.
+name: Dispatch Abiline PR review
+
+on:
+  workflow_run:
+    workflows: [Capture Abiline PR review]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  selector:
+    if: >-
+      github.event.workflow_run.event == 'pull_request_review' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      number: ${{ steps.read.outputs.number }}
+      review_id: ${{ steps.read.outputs.review_id }}
+    steps:
+      - name: Download untrusted selector
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: abi-review-${{ github.event.workflow_run.run_attempt }}
+          path: ${{ runner.temp }}/abi-review
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+
+      - name: Validate selector
+        id: read
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re
+
+          path = pathlib.Path(os.environ["RUNNER_TEMP"], "abi-review", "abi-review.json")
+          with path.open("rb") as file:
+              content = file.read(257)
+          if len(content) > 256:
+              raise SystemExit("Review selector is too large")
+          selector = json.loads(content)
+          if selector == {}:
+              raise SystemExit(0)
+          if not isinstance(selector, dict) or set(selector) != {"number", "id"}:
+              raise SystemExit("Invalid review selector")
+          number, review_id = selector["number"], selector["id"]
+          if not all(isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value) for value in (number, review_id)):
+              raise SystemExit("Invalid review identifiers")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
+              file.write(f"number={number}\nreview_id={review_id}\n")
+          PY
+
+  dispatch:
+    needs: selector
+    if: >-
+      needs.selector.outputs.review_id != '' &&
+      github.event.workflow_run.actor.login != '' &&
+      contains(format(' {0} ', vars.ABI_ALLOWED_USERS), format(' {0} ', github.event.workflow_run.actor.login))
+    runs-on: [self-hosted, linux, abi]
+    environment: abi
+    timeout-minutes: 5
+    permissions:
+      issues: read
+      pull-requests: read
+    env:
+      ABI_SERVER_URL: ${{ vars.ABI_SERVER_URL }}
+      ABI_BOT_LOGIN: ${{ vars.ABI_BOT_LOGIN }}
+    steps:
+      - name: Create private request directory
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/abi.XXXXXXXX")
+          printf 'ABI_WORKDIR=%s\n' "$dir" >> "$GITHUB_ENV"
+
+      - name: Verify review and initialize task
+        id: abi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+          PR_NUMBER: ${{ needs.selector.outputs.number }}
+          REVIEW_ID: ${{ needs.selector.outputs.review_id }}
+        run: |
+          abi-cli init --bot abi --state "$ABI_WORKDIR/state.json" \
+            --review-number "$PR_NUMBER" --review-id "$REVIEW_ID"
+
+      - name: Submit task
+        if: steps.abi.outputs.task_id != ''
+        env:
+          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+        run: abi-cli submit --state "$ABI_WORKDIR/state.json"
+
+      - name: Remove local request files
+        if: always() && env.ABI_WORKDIR != ''
+        run: |
+          rm -f -- "$ABI_WORKDIR/state.json"
+          rmdir -- "$ABI_WORKDIR"

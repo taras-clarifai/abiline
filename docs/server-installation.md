@@ -1,0 +1,144 @@
+# Server installation
+
+Run a single [abiline.service](abiline.service) on Linux. Production deployments require the supplied systemd unit for restart recovery. The server owns the GitHub write token, task queue and workspaces. OpenCode uses a persistent [jai](https://jai.scs.stanford.edu/) home for its provider login and conversations.
+
+Run the commands from the Abiline checkout in one Bash shell with `sudo`. To try an existing OpenCode profile or test without a GitHub token, see [local testing](testing.md).
+
+## 1. Build and create the account
+
+Use Linux with systemd 248+, cgroup v2, local storage with id-mapped mounts, Make, Go 1.26, Git, curl, tar and OpenSSL. Install [jai](https://jai.scs.stanford.edu/install.html) system-wide with its setuid launcher and dedicated `jai` user. This setup was tested on Ubuntu 24.04 with systemd 255 and jai 0.3.
+
+```sh
+stat -fc %T /sys/fs/cgroup   # expect cgroup2fs
+jai --version
+make build
+sudo install -m 0755 bin/abiline /usr/local/bin/
+sudo useradd --create-home --user-group --shell /bin/bash abiline
+sudo loginctl enable-linger abiline
+loginctl show-user abiline -p Linger -p RuntimePath
+sudo install -d -o abiline -g abiline -m 0711 /var/lib/abiline-worktrees
+sudo install -d -o root -g abiline -m 0750 /etc/abiline
+```
+
+`abiline` is a regular user with a locked password and home `/home/abiline`. Expect `Linger=yes` and `RuntimePath=/run/user/<uid>`. Lingering provides this mount point for jai without an interactive login. The unit checks it before starting the controller and retries after five seconds if it is missing. Start with fresh state for this pre-release.
+
+The unit creates `/var/lib/abiline` (0700) for `abiline.sqlite` and private Git repositories. The example puts worktrees outside that directory. Strict jai changes UID before entering a checkout, so it needs to traverse the separate parent (0711) without listing it. Each task directory stays private (0700).
+
+## 2. Install OpenCode inside jai
+
+Initialize the service user's profiles. Disable the optional interactive `.jairc` loader on this fresh account. The [OpenCode profile](opencode.conf) puts the private installer directory first on `PATH`. Git, hooks and cleanup use `default.conf` with separate jail names and homes.
+
+```sh
+as_abiline() (
+  cd / || exit 1
+  sudo -u abiline env -i HOME=/home/abiline PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 "$@"
+)
+as_abiline jai --init
+as_abiline sed -i '/^script? \.jairc$/d' /home/abiline/.jai/.defaults
+sudo install -o abiline -g abiline -m 0600 docs/opencode.conf /home/abiline/.jai/opencode.conf
+agent() { as_abiline jai -C opencode -mstrict -D "$@"; }
+agent bash -o pipefail -ec 'curl -fsSL https://opencode.ai/v2/install | bash -s -- --version 2.5.1 --no-modify-path'
+agent sh -ec 'command -v opencode; opencode --version'
+```
+
+Expect `/home/abiline/.opencode/bin/opencode` inside jai and `opencode v2.5.1`. The `agent` helper uses `-D` to keep the checkout out of the jail during installation and login.
+
+Sign in and check model access **inside the same jail the service will use**. Skip the login command if your provider does not require it.
+
+```sh
+agent opencode auth login --standalone
+agent opencode auth list --standalone
+agent opencode models --standalone
+```
+
+Choose a model available to that account and run the [standalone probe](testing.md#test-with-your-existing-opencode-profile) before enabling the service. A login in your host shell does not sign in the service jail. Preserve `/home/abiline/.jai/opencode.home` across upgrades. Abiline stores the session IDs, but OpenCode v2 keeps the provider login and conversations in its own database inside that home.
+
+## 3. Configure the server
+
+```sh
+sudo install -o root -g abiline -m 0640 docs/abiline.yaml /etc/abiline/abiline.yaml
+sudoedit /etc/abiline/abiline.yaml
+```
+
+In the [annotated YAML](abiline.yaml):
+
+- Replace `your-github-login` in `allowed_usernames` with the GitHub accounts allowed to request work. The server checks authors across all repositories, ignoring case. An empty or omitted list allows any verified author.
+- Set `agent.default_model` to the model you selected, or omit it to use OpenCode's default.
+- Keep `JAI_` reserved and the strict launchers in place. Do not grant the jails access to the state root, worktree parent or other homes. Strict mode does not restrict networking.
+- Leave `cleanup.command` disabled unless trusted workflows need to send [cleanup scripts](github-workflows.md#optional-setup-and-cleanup).
+
+For hooks, install each script with `sudo install -o root -g abiline -m 0640 before-run.sh /etc/abiline/` (adjust the filename for each phase) and enable the matching YAML paths. The controller reads the files and passes them on stdin. The scripts need no executable bit or jail access to `/etc/abiline`.
+
+Create a fine-grained GitHub personal access token (PAT) for the selected repositories under one owner. Grant **Contents**, **Issues** and **Pull requests** read/write and **Metadata** read. Do not grant Actions or Workflows write access. Use a separate automation account so you can review its PRs.
+
+Generate the two independent keys **once** and fill in `GITHUB_PAT` in the editor:
+
+```sh
+sudo sh -euC <<'SH'
+umask 077
+api=$(openssl rand -hex 32)
+key=$(openssl rand -base64 32)
+cat > /etc/abiline/credentials.env <<EOF
+# Shared bearer key: copy only this value to the trusted runner's AGENT_API_KEY secret.
+AGENT_API_KEY=$api
+# Independent 32-byte key: back up separately from SQLite to recover saved tasks.
+TASK_ENCRYPTION_KEY=$key
+# Controller-only fine-grained token for GitHub API calls and Git transport.
+GITHUB_PAT=
+EOF
+SH
+sudoedit /etc/abiline/credentials.env
+```
+
+## 4. Start and verify
+
+For shared hosts, [abiline.service](abiline.service) includes commented examples of CPU, memory and swap limits for the controller and all its subprocesses. Uncomment and tune them to fit your host, or reduce `max_concurrent` in [abiline.yaml](abiline.yaml).
+
+```sh
+sudo systemd-analyze verify docs/abiline.service
+sudo install -m 0644 docs/abiline.service /etc/systemd/system/abiline.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now abiline.service
+sudo systemctl status abiline.service --no-pager
+curl -i --retry 10 --retry-connrefused --retry-delay 1 -X POST http://127.0.0.1:8765/tasks/init
+sudo journalctl -u abiline.service -b -n 30 --no-pager
+```
+
+Expect `active (running)`, `systemd restart recovery enabled`, `listening` and HTTP `401` without a key. Run the [jail checks](testing.md#test-all-four-jails) as the service user, then continue with [client installation](client-installation.md).
+
+## Execution commands
+
+The [example configuration](abiline.yaml) explicitly selects strict jai for each command it enables. Omitting a launcher selects the **raw defaults** below. Raw commands run as the service account and can read its files, even with a filtered environment. This matters for workspace Git as well as OpenCode: the agent can change Git configuration to run external programs.
+
+| Setting | Default | What the server supplies |
+|---|---|---|
+| `agent.opencode_command` | `[opencode]` | `run --standalone --session ID --format json`, optional `--model provider/model#variant`, prompt on stdin in the worktree |
+| `workspace.git_command` | `[/usr/bin/git]` | Git options and arguments for inspecting the worktree, committing changes and creating bundles |
+| `hooks.command` | `[/bin/sh, -s]` | Each configured operator script on stdin in the worktree |
+| `cleanup.command` | Disabled | Workflow script on stdin in `/`, with the saved task environment and `hooks.timeout_seconds` deadline |
+
+Use a YAML list of literal arguments. The server resolves the first item on `PATH` or accepts an absolute executable path. It checks executability at startup without running the command, expanding shell syntax or adding isolation flags. Wrappers must forward arguments, stdin, stdout and exit status.
+
+## Troubleshoot the service
+
+Follow `sudo journalctl -fu abiline.service`. After editing YAML or credentials, run `sudo systemctl restart abiline.service`. For unit changes, run `sudo systemctl daemon-reload` first.
+
+| Symptom | Check |
+|---|---|
+| `active` but connection refused just after start | `Type=exec` reports success when the controller starts. It opens the listener after database startup and recovery. Use the retrying probe above and look for `listening` in the current invocation. |
+| Startup loop or `NAMESPACE` failure | Check `sudo systemctl cat abiline.service`, the installed binary and `/home/abiline/.jai`. Credentials must be root-only (0600); YAML must be readable by `abiline`. Check the first error in the journal. |
+| `startup recovery failed for task` and `Encrypted task data could not be read` | Check that `TASK_ENCRYPTION_KEY` matches the database. Restore the original key from backup and restart. A new random key cannot decrypt existing tasks. |
+| `can't cd to /run/user/...` in `ExecStartPre` or jai `move_mount` fails there | Check `loginctl show-user abiline -p Linger -p RuntimePath` and `systemctl status "user-runtime-dir@$(id -u abiline).service"`. Restore lingering with `sudo loginctl enable-linger abiline`. Keep `ProtectHome=read-only` and `ReadWritePaths`; `ProtectHome=yes` hides the required paths. |
+| jai works manually but fails in the unit | Compare `sudo systemctl cat abiline.service` with the [example](abiline.service). `NoNewPrivileges=yes` disables jai's setuid launcher. Check for additional mount or namespace restrictions. |
+| `chdir: Permission denied` or Git/hook failure | Check `sudo namei -l /var/lib/abiline-worktrees` and [test the launchers](testing.md#test-all-four-jails). The server accepts an existing absolute, symlink-free directory owned by `abiline` (0700 or 0711). Use 0711 for the example's strict jai parent, 0700 for each task. Changing the parent does not move existing worktrees. |
+| A setup or passthrough variable is missing | jai 0.3 filters names including `DATABASE_URL`, `*_TOKEN` and `*_API_KEY` even when Abiline forwards them. `DB_NAME` passes by default. If needed, add `setenv NAME` after `conf .defaults` only in the profile that needs it. `default.conf` is shared by Git, hooks and cleanup. |
+| OpenCode fails or reaches a usage limit | Run the [standalone probe](testing.md#test-with-your-existing-opencode-profile) in the service profile. A listed model may still refuse requests. |
+| Recovery message missing or work on hold | Use one [abiline.service](abiline.service) on cgroup v2. Check `sudo systemd-cgls --unit abiline.service`. Keep `KillMode=control-group`, `SendSIGKILL=yes`, `Delegate=no`. See [recovery](#recovery) before intervening. |
+| `hook changed repository files or the workspace could not be verified` | Keep scratch files under `.abiline/`. Hooks must leave other files and the index unchanged. A timeout can also prevent the final Git check and leave `hook_in_progress` set. Check `hooks.timeout_seconds`, verify inactivity and inspect the workspace before reconciling it. |
+| Publication blocked | Stage intended new files and exclude generated artifacts. Check for conflicting staged and unstaged changes, credential paths, private key headers and literal npm credentials. Short or common task and passthrough values can also trigger secret checks. |
+
+## Recovery
+
+- **Missing setup or submission receipt:** [Replay the saved submission](github-workflows.md#logs-and-recovery) if available. An unresolved initialization never receives a second setup grant, even after closure or expiry. Match the task ID in the journal to the workflow's provisioning records to find resources that need manual cleanup.
+- **Interrupted execution:** After a reboot or verified restart of the same unit, the server marks interrupted runs failed, retries idempotent cleanup and resumes pending publication without rerunning OpenCode. It checks remote commits and draft PRs before repeating writes. An uncertain push can hold the branch and delay cleanup.
+- **Work on hold:** If the server cannot verify that prior processes stopped, it logs the affected IDs. Pause dispatch, verify inactivity and check GitHub for changes before intervening. Attempts without a recorded boot ID need manual reconciliation even after reboot. Preserve the database, private Git repository and worktree, including unpublished changes. Follow-ups require the expected clean branch.

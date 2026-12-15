@@ -1,0 +1,177 @@
+# Copy only abiline.yml and abiline-review.yml to .github/workflows/ on the default branch.
+# Set ABI_ALLOWED_USERS as a repository variable and AGENT_API_KEY in the protected abi environment.
+name: Abiline
+
+on:
+  issue_comment:
+    types: [created]
+  issues:
+    types: [closed]
+  pull_request_target:
+    types: [closed]
+  workflow_run:
+    workflows: [Abiline review capture]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  issue-comment:
+    if: >-
+      github.event_name == 'issue_comment' &&
+      !github.event.issue.pull_request &&
+      contains(github.event.comment.body, '@abi') &&
+      github.event.comment.user.login != '' &&
+      contains(format(' {0} ', vars.ABI_ALLOWED_USERS), format(' {0} ', github.event.comment.user.login))
+    runs-on: [self-hosted, linux, abi]
+    environment: abi
+    timeout-minutes: 10
+    permissions:
+      issues: read
+    env: &client
+      ABI_SERVER_URL: ${{ vars.ABI_SERVER_URL }}
+      ABI_BOT_LOGIN: ${{ vars.ABI_BOT_LOGIN }}
+    steps:
+      - &prepare
+        name: Create private request directory
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/abi.XXXXXXXX")
+          printf 'ABI_WORKDIR=%s\n' "$dir" >> "$GITHUB_ENV"
+
+      - name: Initialize issue task
+        id: abi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+          SOURCE_REPOSITORY: ${{ vars.ABI_SOURCE_REPOSITORY }}
+          BASE_BRANCH: ${{ vars.ABI_BASE_BRANCH }}
+        run: |
+          abi-cli init --bot abi --state "$ABI_WORKDIR/state.json" \
+            --source "$SOURCE_REPOSITORY" --base "$BASE_BRANCH"
+
+      - &submit
+        name: Submit task
+        if: steps.abi.outputs.task_id != ''
+        env:
+          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+        run: abi-cli submit --state "$ABI_WORKDIR/state.json"
+
+      - &cleanup
+        name: Remove local request files
+        if: always() && env.ABI_WORKDIR != ''
+        run: |
+          rm -f -- "$ABI_WORKDIR/state.json"
+          rmdir -- "$ABI_WORKDIR"
+
+  pr-comment:
+    if: >-
+      github.event_name == 'issue_comment' &&
+      github.event.issue.pull_request &&
+      contains(github.event.comment.body, '@abi') &&
+      github.event.comment.user.login != '' &&
+      contains(format(' {0} ', vars.ABI_ALLOWED_USERS), format(' {0} ', github.event.comment.user.login))
+    runs-on: [self-hosted, linux, abi]
+    environment: abi
+    timeout-minutes: 5
+    permissions:
+      issues: read
+      pull-requests: read
+    env: *client
+    steps:
+      - *prepare
+      - name: Initialize PR task
+        id: abi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+        run: abi-cli init --bot abi --state "$ABI_WORKDIR/state.json"
+
+      - *submit
+      - *cleanup
+
+  selector:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'pull_request_review' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      number: ${{ steps.read.outputs.number }}
+      review_id: ${{ steps.read.outputs.review_id }}
+    steps:
+      - name: Download untrusted selector
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: abi-review-${{ github.event.workflow_run.run_attempt }}
+          path: ${{ runner.temp }}/abi-review
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+
+      - name: Validate selector
+        id: read
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re
+
+          path = pathlib.Path(os.environ["RUNNER_TEMP"], "abi-review", "abi-review.json")
+          with path.open("rb") as file:
+              content = file.read(257)
+          if len(content) > 256:
+              raise SystemExit("Review selector is too large")
+          selector = json.loads(content)
+          if selector == {}:
+              raise SystemExit(0)
+          if not isinstance(selector, dict) or set(selector) != {"number", "id"}:
+              raise SystemExit("Invalid review selector")
+          number, review_id = selector["number"], selector["id"]
+          if not all(isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value) for value in (number, review_id)):
+              raise SystemExit("Invalid review identifiers")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
+              file.write(f"number={number}\nreview_id={review_id}\n")
+          PY
+
+  pr-review:
+    needs: selector
+    if: >-
+      github.event_name == 'workflow_run' &&
+      needs.selector.outputs.review_id != '' &&
+      github.event.workflow_run.actor.login != '' &&
+      contains(format(' {0} ', vars.ABI_ALLOWED_USERS), format(' {0} ', github.event.workflow_run.actor.login))
+    runs-on: [self-hosted, linux, abi]
+    environment: abi
+    timeout-minutes: 5
+    permissions:
+      issues: read
+      pull-requests: read
+    env: *client
+    steps:
+      - *prepare
+      - name: Verify review and initialize task
+        id: abi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+          PR_NUMBER: ${{ needs.selector.outputs.number }}
+          REVIEW_ID: ${{ needs.selector.outputs.review_id }}
+        run: |
+          abi-cli init --bot abi --state "$ABI_WORKDIR/state.json" \
+            --review-number "$PR_NUMBER" --review-id "$REVIEW_ID"
+
+      - *submit
+      - *cleanup
+
+  finalize:
+    if: github.event_name == 'issues' || github.event_name == 'pull_request_target'
+    runs-on: [self-hosted, linux, abi]
+    environment: abi
+    timeout-minutes: 5
+    steps:
+      - name: Finalize task
+        env:
+          ABI_SERVER_URL: ${{ vars.ABI_SERVER_URL }}
+          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+        run: abi-cli finalize

@@ -1,0 +1,143 @@
+package server
+
+import (
+	"encoding/base64"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestLoadConfig(t *testing.T) {
+	dir := t.TempDir()
+	opencode := filepath.Join(dir, "opencode")
+	if err := os.Symlink("/bin/false", opencode); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("STATE_DIRECTORY", filepath.Join(t.TempDir(), "state"))
+	t.Setenv("AGENT_API_KEY", "dummy-api-key")
+	t.Setenv("GITHUB_PAT", "dummy-github-pat")
+	t.Setenv("TASK_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString(make([]byte, 32)))
+
+	cfg, err := LoadConfig(strings.NewReader(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Address() != "127.0.0.1:8765" || cfg.MaxConcurrent != 2 || cfg.Agent.TimeoutSeconds != 3600 {
+		t.Fatalf("unexpected defaults: %s, %d, %d", cfg.Address(), cfg.MaxConcurrent, cfg.Agent.TimeoutSeconds)
+	}
+	if cfg.DatabasePath == "" || cfg.RepositoriesPath == "" || cfg.WorktreesPath == "" {
+		t.Fatal("state paths were not derived")
+	}
+	if !slices.Equal(cfg.Agent.OpenCodeCommand, []string{opencode}) || !slices.Equal(cfg.Workspace.GitCommand, []string{"/usr/bin/git"}) ||
+		!slices.Equal(cfg.Hooks.Command, []string{"/bin/sh", "-s"}) || len(cfg.Cleanup.Command) != 0 {
+		t.Fatal("expected direct OpenCode, Git and shell commands and disabled cleanup")
+	}
+	cfg, err = LoadConfig(strings.NewReader(`
+agent: {opencode_command: [/bin/false, "one argument", --, opencode]}
+workspace: {git_command: [/usr/bin/env, git]}
+hooks: {command: [/bin/bash, -s]}
+cleanup: {command: [/bin/sh, -eu, -s]}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cfg.Agent.OpenCodeCommand, []string{"/bin/false", "one argument", "--", "opencode"}) ||
+		!slices.Equal(cfg.Workspace.GitCommand, []string{"/usr/bin/env", "git"}) ||
+		!slices.Equal(cfg.Hooks.Command, []string{"/bin/bash", "-s"}) ||
+		!slices.Equal(cfg.Cleanup.Command, []string{"/bin/sh", "-eu", "-s"}) {
+		t.Fatal("configured command arguments were changed")
+	}
+
+	for _, input := range []string{
+		"server: {host: 0.0.0.0}",
+		"agent: {issue_prompt: '{{'}",
+		"agent: {command: [opencode]}",
+		"agent: {opencode_command: []}",
+		"agent: {opencode_command: [tools/opencode]}",
+		"agent: {opencode_command: [missing]}",
+		`agent: {opencode_command: [opencode, "arg\0"]}`,
+		"workspace: {git_command: []}",
+		"hooks: {command: [missing]}",
+		"cleanup: {command: ['']}",
+		"cleanup: {command: []}",
+		"environment: {reserved_prefixes: ['']}",
+		"environment: {reserved_prefixes: [BOX_]}\nagent: {passthrough_environment: [BOX_CONFIG]}",
+		"max_concurrent: 0",
+		"unknown_field: true",
+		"---\n{}\n---\n{}",
+	} {
+		if _, err := LoadConfig(strings.NewReader(input)); err == nil {
+			t.Errorf("accepted invalid config %q", input)
+		}
+	}
+
+	t.Setenv("STATE_DIRECTORY", "")
+	if _, err := LoadConfig(nil); err == nil {
+		t.Fatal("accepted missing persistent root")
+	}
+	publicRoot := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(publicRoot, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STATE_DIRECTORY", publicRoot)
+	if _, err := LoadConfig(nil); !errors.Is(err, errUnsafeRoot) {
+		t.Fatalf("expected unsafe root error, got %v", err)
+	}
+	t.Setenv("STATE_DIRECTORY", filepath.Join(t.TempDir(), "state"))
+	t.Setenv("TASK_ENCRYPTION_KEY", "dummy-invalid-encryption-key")
+	if _, err := LoadConfig(nil); err == nil || strings.Contains(err.Error(), "dummy-invalid-encryption-key") {
+		t.Fatal("expected a redacted key validation error")
+	}
+}
+
+func TestSeparateWorktrees(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "controller")
+	worktrees := filepath.Join(dir, "worktrees")
+	cfg := Config{
+		RootDirectory: state,
+		Workspace: WorkspaceConfig{
+			WorktreesDirectory: worktrees,
+		},
+	}
+	if err := cfg.prepareState(); !errors.Is(err, errWorktrees) {
+		t.Fatalf("accepted missing workspace parent: %v", err)
+	}
+	if err := os.Mkdir(worktrees, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(worktrees, 0711); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.prepareState(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WorktreesPath != worktrees || cfg.DatabasePath != filepath.Join(state, "abiline.sqlite") ||
+		cfg.RepositoriesPath != filepath.Join(state, "repositories") {
+		t.Fatal("only task worktrees should be outside private state")
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(worktrees, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(cfg.RepositoriesPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{state, cfg.RepositoriesPath, link, ".", "/"} {
+		cfg.Workspace.WorktreesDirectory = path
+		if err := cfg.prepareState(); !errors.Is(err, errWorktrees) {
+			t.Errorf("accepted unsafe workspace parent %s: %v", path, err)
+		}
+	}
+	cfg.Workspace.WorktreesDirectory = worktrees
+	if err := os.Chmod(worktrees, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.prepareState(); !errors.Is(err, errWorktrees) {
+		t.Fatalf("accepted listable workspace parent: %v", err)
+	}
+}

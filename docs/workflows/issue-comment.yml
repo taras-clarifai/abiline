@@ -1,0 +1,68 @@
+# Standalone issue example with optional PostgreSQL provisioning. See "Optional setup and cleanup" in ../github-workflows.md.
+# For the standard install, copy only abiline.yml and abiline-review.yml to .github/workflows/.
+name: Abiline issue comment
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  issues: read
+
+jobs:
+  dispatch:
+    if: >-
+      !github.event.issue.pull_request &&
+      contains(github.event.comment.body, '@abi') &&
+      github.event.comment.user.login != '' &&
+      contains(format(' {0} ', vars.ABI_ALLOWED_USERS), format(' {0} ', github.event.comment.user.login))
+    runs-on: [self-hosted, linux, abi]
+    environment: abi
+    timeout-minutes: 10
+    env:
+      ABI_SERVER_URL: ${{ vars.ABI_SERVER_URL }}
+      ABI_BOT_LOGIN: ${{ vars.ABI_BOT_LOGIN }}
+    steps:
+      - name: Create private request directory
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/abi.XXXXXXXX")
+          printf 'ABI_WORKDIR=%s\n' "$dir" >> "$GITHUB_ENV"
+
+      - name: Initialize task
+        id: abi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+          SOURCE_REPOSITORY: ${{ vars.ABI_SOURCE_REPOSITORY }}
+          BASE_BRANCH: ${{ vars.ABI_BASE_BRANCH }}
+        run: |
+          abi-cli init --bot abi --state "$ABI_WORKDIR/state.json" \
+            --source "$SOURCE_REPOSITORY" --base "$BASE_BRANCH"
+
+      - name: Provision example database
+        id: provision
+        if: steps.abi.outputs.setup_required == 'true' && vars.ABI_PROVISION == 'true'
+        env:
+          TASK_ID: ${{ steps.abi.outputs.task_id }}
+        run: |
+          umask 077
+          /opt/abi/setup.sh "$TASK_ID" > "$ABI_WORKDIR/setup.json"
+
+      - name: Submit task
+        if: steps.abi.outputs.task_id != ''
+        env:
+          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+          PROVISION_OUTCOME: ${{ steps.provision.outcome }}
+        shell: bash
+        run: |
+          setup=()
+          if [[ "$PROVISION_OUTCOME" == success ]]; then
+            setup=(--env-file "$ABI_WORKDIR/setup.json" --cleanup-file /opt/abi/cleanup.sh)
+          fi
+          abi-cli submit --state "$ABI_WORKDIR/state.json" "${setup[@]}"
+
+      - name: Remove local request files
+        if: always() && env.ABI_WORKDIR != ''
+        run: |
+          rm -f -- "$ABI_WORKDIR/state.json" "$ABI_WORKDIR/setup.json"
+          rmdir -- "$ABI_WORKDIR"

@@ -1,0 +1,15 @@
+version: "2"
+sql:
+  - engine: sqlite
+    queries: queries
+    schema: migrations
+    gen:
+      go:
+        package: db
+        out: .
+    rules:
+      - explicit-columns
+rules:
+  - name: explicit-columns
+    message: Name the columns a query returns.
+    rule: "query.sql.lowerAscii().contains('select *')"

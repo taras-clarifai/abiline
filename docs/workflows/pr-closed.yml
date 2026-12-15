@@ -1,0 +1,20 @@
+# Standalone example. For a full install, copy only abiline.yml and abiline-review.yml to .github/workflows/.
+name: Finalize Abiline PR
+
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  finalize:
+    runs-on: [self-hosted, linux, abi]
+    environment: abi
+    timeout-minutes: 5
+    steps:
+      - name: Finalize task
+        env:
+          ABI_SERVER_URL: ${{ vars.ABI_SERVER_URL }}
+          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+        run: abi-cli finalize

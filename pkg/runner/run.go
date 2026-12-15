@@ -1,0 +1,143 @@
+package runner
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+var (
+	ErrAgentFailed    = errors.New("OpenCode execution failed")
+	ErrAgentLimit     = errors.New("OpenCode provider free usage limit reached")
+	ErrAgentSession   = errors.New("OpenCode returned an invalid session stream")
+	errMissingCommand = errors.New("no command configured")
+)
+
+// ResolveCommand validates argv and makes its executable absolute before changing to a task directory.
+func ResolveCommand(argv []string) bool {
+	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
+		return false
+	}
+	for _, arg := range argv {
+		if strings.ContainsRune(arg, 0) {
+			return false
+		}
+	}
+	path, err := exec.LookPath(argv[0])
+	if err != nil || !filepath.IsAbs(path) {
+		return false
+	}
+	argv[0] = path
+	return true
+}
+
+func command(ctx context.Context, dir string, variables map[string]string, prefix []string, args ...string) (*exec.Cmd, error) {
+	if len(prefix) == 0 {
+		return nil, errMissingCommand
+	}
+	environment, err := processEnvironment(variables)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, prefix[0], slices.Concat(prefix[1:], args)...)
+	cmd.Dir = dir
+	cmd.Env = environment
+	return cmd, nil
+}
+
+func (w Workspace) RunOpenCode(runCtx context.Context, prefix []string, model, session, prompt string, variables map[string]string) (string, error) {
+	ctx, cancel := context.WithCancel(runCtx)
+	defer cancel()
+	args := []string{"run", "--standalone", "--session", session, "--format", "json"}
+	if model != "" {
+		args = append(args, "--model", model)
+	}
+	cmd, err := command(ctx, w.Path, variables, prefix, args...)
+	if err != nil {
+		return "", err
+	}
+	cmd.Stdin = strings.NewReader(prompt)
+	cmd.Stderr = io.Discard
+	superviseProcess(cmd)
+	stdout, writer := io.Pipe()
+	cmd.Stdout = writer
+	exited := make(chan error, 1)
+	go func() {
+		err := cmd.Run()
+		writer.Close()
+		exited <- err
+	}()
+	summary, streamErr := readAgentEvents(stdout, session)
+	if streamErr != nil {
+		cancel()
+	}
+	stdout.CloseWithError(streamErr)
+	waitErr := <-exited
+	if err := verifyInactive(runCtx, cmd); err != nil {
+		return "", err
+	}
+	if errors.Is(runCtx.Err(), context.Canceled) {
+		return "", context.Canceled
+	}
+	if cmd.Process == nil || runCtx.Err() != nil {
+		return "", ErrAgentFailed
+	}
+	if streamErr != nil {
+		return "", streamErr
+	}
+	if waitErr != nil {
+		return "", ErrAgentFailed
+	}
+	return summary, nil
+}
+
+func readAgentEvents(stdout io.Reader, session string) (string, error) {
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 4096), 2<<20)
+	summary := boundedOutput{limit: 32 << 10}
+	seenSession := false
+	for scanner.Scan() {
+		var event struct {
+			Type      string          `json:"type"`
+			SessionID string          `json:"sessionID"`
+			Error     json.RawMessage `json:"error"`
+			Part      struct {
+				Text string `json:"text"`
+			} `json:"part"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil || event.Type == "" ||
+			event.SessionID != "" && event.SessionID != session {
+			return "", ErrAgentSession
+		}
+		if event.Type == "error" {
+			// Only surface known classifications, never provider messages or response bodies.
+			var detail struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(event.Error, &detail) == nil && detail.Type == "provider.free-limit" {
+				return "", ErrAgentLimit
+			}
+			return "", ErrAgentFailed
+		}
+		if event.SessionID != session {
+			continue
+		}
+		seenSession = true
+		if event.Type == "text" {
+			summary.Write([]byte(event.Part.Text))
+		}
+	}
+	if scanner.Err() != nil || !seenSession {
+		return "", ErrAgentSession
+	}
+	if summary.truncated {
+		return "", nil
+	}
+	return string(summary.data), nil
+}

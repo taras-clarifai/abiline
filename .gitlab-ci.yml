@@ -1,0 +1,11 @@
+image: golang:1.27
+
+variables:
+  GOTOOLCHAIN: local
+  GOPROXY: "off"
+
+check:
+  script:
+    - make build
+    - make lint
+    - make test

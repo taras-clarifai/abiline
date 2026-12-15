@@ -1,0 +1,40 @@
+CREATE TABLE tasks (
+    id TEXT NOT NULL PRIMARY KEY,
+    origin_type TEXT NOT NULL CHECK (origin_type IN ('issue', 'pull_request')),
+    origin_repository TEXT NOT NULL,
+    origin_number INTEGER NOT NULL CHECK (origin_number > 0),
+    source_repository TEXT NOT NULL,
+    base_branch TEXT NOT NULL,
+    initial_event_type TEXT NOT NULL,
+    initial_event_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    initialized_at INTEGER,
+    lifecycle TEXT NOT NULL DEFAULT 'open',
+    expires_at INTEGER,
+    finalization_reason TEXT,
+    setup_environment BLOB,
+    cleanup BLOB,
+    cleanup_attempts INTEGER NOT NULL DEFAULT 0,
+    cleanup_after INTEGER NOT NULL DEFAULT 0,
+    cleanup_running INTEGER NOT NULL DEFAULT 0,
+    branch TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    expected_sha TEXT NOT NULL DEFAULT '',
+    after_create_state TEXT NOT NULL DEFAULT 'pending',
+    pull_number INTEGER,
+    published_sha TEXT NOT NULL DEFAULT '',
+    label_delivered TEXT NOT NULL DEFAULT '',
+    label_attempted TEXT NOT NULL DEFAULT '',
+    label_attempts INTEGER NOT NULL DEFAULT 0,
+    label_after INTEGER NOT NULL DEFAULT 0,
+    hook_in_progress INTEGER NOT NULL DEFAULT 0,
+    label_pending INTEGER NOT NULL DEFAULT 1,
+    label_revision INTEGER NOT NULL DEFAULT 0,
+    cleanup_boot_id TEXT,
+    cleanup_systemd_invocation TEXT NOT NULL DEFAULT '',
+    UNIQUE (origin_repository, origin_type, origin_number)
+);
+
+CREATE INDEX tasks_expiring ON tasks (expires_at, id) WHERE lifecycle = 'open';
+CREATE INDEX tasks_pending_cleanup ON tasks (cleanup_after, id)
+WHERE lifecycle = 'finalizing' AND initialized_at IS NOT NULL AND cleanup_running = 0;
