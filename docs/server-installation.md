@@ -55,6 +55,22 @@ agent opencode models --standalone
 
 Choose a model available to that account and run the [standalone probe](testing.md#test-with-your-existing-opencode-profile) before enabling the service. A login in your host shell does not sign in the service jail. Preserve `/home/abiline/.jai/opencode.home` across upgrades. Abiline stores the session IDs, but OpenCode v2 keeps the provider login and conversations in its own database inside that home.
 
+### Optional: Install RTK inside jai
+
+[RTK](https://github.com/rtk-ai/rtk) shortens the output of supported shell commands before OpenCode reads it. Use the `agent` helper above to install RTK alongside OpenCode on the jail's `PATH` and enable its plugin for all tasks. Both tools use the private `opencode.home` and need no extra jai directory grants.
+
+```sh
+agent bash -o pipefail -ec '
+  curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/v1.3.0/install.sh |
+    RTK_VERSION=v1.3.0 RTK_INSTALL_DIR="$HOME/.opencode/bin" sh
+'
+agent rtk --version
+agent rtk init -g --opencode --hook-only --no-patch
+agent rtk hook opencode --agent build 'git status'
+```
+
+Expect `rtk 1.3.0` and `{"command":"rtk git status"}`. The last command checks the rewrite without running Git. OpenCode loads `~/.config/opencode/plugins/rtk.ts` automatically on the next run. Skip the installer's manual Claude Code step. After a task runs supported shell commands, check `agent rtk gain --history` for recent rewrites and estimated token savings.
+
 ## 3. Configure the server
 
 ```sh
@@ -131,6 +147,7 @@ Follow `sudo journalctl -fu abiline.service`. After editing YAML or credentials,
 | Startup loop or `NAMESPACE` failure | Check `sudo systemctl cat abiline.service`, the installed binary and `/home/abiline/.jai`. Credentials must be root-only (0600); YAML must be readable by `abiline`. Check the first error in the journal. |
 | `startup recovery failed for task` and `Encrypted task data could not be read` | Check that `TASK_ENCRYPTION_KEY` matches the database. Restore the original key from backup and restart. A new random key cannot decrypt existing tasks. |
 | `can't cd to /run/user/...` in `ExecStartPre` or jai `move_mount` fails there | Check `loginctl show-user abiline -p Linger -p RuntimePath` and `systemctl status "user-runtime-dir@$(id -u abiline).service"`. Restore lingering with `sudo loginctl enable-linger abiline`. Keep `ProtectHome=read-only` and `ReadWritePaths`; `ProtectHome=yes` hides the required paths. |
+| `jai: filesystem error: cannot make canonical path` for `/home/abiline/.config/opencode` or a similar path | Remove extra `dir`, `dir!` and `rdir` grants for OpenCode and RTK from the jai profile. These refer to host directories. Use the [supplied profile](opencode.conf) and run `agent true` to verify jai starts before retrying the installation. |
 | jai works manually but fails in the unit | Compare `sudo systemctl cat abiline.service` with the [example](abiline.service). `NoNewPrivileges=yes` disables jai's setuid launcher. Check for additional mount or namespace restrictions. |
 | `chdir: Permission denied` or Git/hook failure | Check `sudo namei -l /var/lib/abiline-worktrees` and [test the launchers](testing.md#test-all-four-jails). The server accepts an existing absolute, symlink-free directory owned by `abiline` (0700 or 0711). Use 0711 for the example's strict jai parent, 0700 for each task. Changing the parent does not move existing worktrees. |
 | A setup or passthrough variable is missing | jai 0.3 filters names including `DATABASE_URL`, `*_TOKEN` and `*_API_KEY` even when Abiline forwards them. `DB_NAME` passes by default. If needed, add `setenv NAME` after `conf .defaults` only in the profile that needs it. `default.conf` is shared by Git, hooks and cleanup. |
