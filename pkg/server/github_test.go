@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -40,7 +41,10 @@ func TestVerifyWritableHeadBoundsGitHubBranchRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := &Service{github: client}
+	service := &Service{
+		github: client,
+		logger: slog.New(slog.DiscardHandler),
+	}
 	head := &github.PullRequestBranch{
 		Ref: github.Ptr("topic"),
 		SHA: github.Ptr("fixture"),

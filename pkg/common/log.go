@@ -74,5 +74,9 @@ func (h contextHandler) WithGroup(name string) slog.Handler {
 }
 
 func NewLogger(output io.Writer) *slog.Logger {
-	return slog.New(contextHandler{Handler: slog.NewJSONHandler(output, nil)})
+	return NewLoggerAtLevel(output, slog.LevelInfo)
+}
+
+func NewLoggerAtLevel(output io.Writer, level slog.Level) *slog.Logger {
+	return slog.New(contextHandler{Handler: slog.NewJSONHandler(output, &slog.HandlerOptions{Level: level})})
 }

@@ -33,10 +33,13 @@ type publicationResult struct {
 }
 
 func (s *Service) stagePublication(ctx context.Context, execution db.GetExecutionByIDRow, workspace runner.Workspace, secrets []string, summary string) (bool, error) {
+	s.logger.DebugContext(ctx, "preparing and validating publication candidate", "expected_sha", workspace.Expected)
 	candidate, treeChanged, err := workspace.Candidate(ctx, execution.ID, secrets)
 	if err != nil {
+		s.logError(ctx, "candidate preparation failed", err)
 		return false, safePhaseError(err, runner.ErrUnsafeChanges)
 	}
+	s.logger.DebugContext(ctx, "publication candidate checked", "candidate_sha", candidate, "tree_changed", treeChanged)
 	if candidate == workspace.Expected {
 		return false, nil
 	}
@@ -45,6 +48,7 @@ func (s *Service) stagePublication(ctx context.Context, execution db.GetExecutio
 			ID:          execution.TaskID,
 			ExpectedSha: candidate,
 		}); err != nil {
+			s.logError(ctx, "cannot record workspace head", err)
 			return false, errExecutionState
 		}
 		return false, nil
@@ -56,7 +60,8 @@ func (s *Service) stagePublication(ctx context.Context, execution db.GetExecutio
 	if summary != "" {
 		params.Result = s.cipher.Seal("executions", execution.ID, "result", withAgentReport("Prepared a repository change.", summary))
 	}
-	if err := checkExecutionUpdate(s.store.RecordPublicationIntent(ctx, params)); err != nil {
+	rows, err := s.store.RecordPublicationIntent(ctx, params)
+	if err := s.checkExecutionUpdate(ctx, "record publication intent", rows, err); err != nil {
 		return false, err
 	}
 	s.notify()
@@ -75,6 +80,8 @@ func (s *Service) publishAttempt(ctx context.Context, execution db.ListPendingPu
 	common.LogAttrs(ctx).ExecutionID = execution.ID
 	setTaskLogAttrs(ctx, execution.TaskID, execution.OriginRepository, execution.OriginType, execution.OriginNumber,
 		execution.SourceRepository, execution.PullNumber)
+	s.logger.DebugContext(ctx, "starting publication attempt", "attempt", execution.PublishAttempts+1,
+		common.LogExecutionStatus, execution.Status, "publication_write", execution.PublicationWrite, "candidate_sha", execution.CandidateSha)
 	if err := s.store.BeginPublicationAttempt(ctx, db.BeginPublicationAttemptParams{
 		ID:                execution.ID,
 		PublishBootID:     sql.NullString{String: s.bootID, Valid: true},
@@ -89,11 +96,12 @@ func (s *Service) publishAttempt(ctx context.Context, execution db.ListPendingPu
 	attempt, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	result, err := s.publish(attempt, &execution)
 	cancel()
-	switch {
-	case err == nil:
+	if err == nil {
 		return s.recordPublicationResult(ctx, execution, result, now)
+	}
+	s.logPublicationError(ctx, "publication attempt failed", execution, err)
+	switch {
 	case errors.Is(err, runner.ErrProcessActive):
-		s.logger.ErrorContext(ctx, "publication requires reconciliation")
 		return nil
 	case ctx.Err() != nil:
 		return s.retryPublication(ctx, execution, now)
@@ -111,7 +119,7 @@ func (s *Service) publishAttempt(ctx context.Context, execution db.ListPendingPu
 	case stateErr != nil:
 		return errors.Join(stateErr, s.retryPublication(ctx, execution, now))
 	case errors.Is(err, errHeadNotWritable), errors.Is(err, runner.ErrPushRejected):
-		detail = "GitHub refused the branch update. Changes were preserved."
+		detail = err.Error() + ". Changes were preserved."
 	case errors.Is(err, errDraftRejected) && previousWrite != publicationDraft:
 		detail = "GitHub refused draft creation. Changes were preserved."
 	case execution.PublicationWrite == publicationDraft &&
@@ -127,13 +135,13 @@ func (s *Service) publishAttempt(ctx context.Context, execution db.ListPendingPu
 		}
 		detail = "Publication could not be confirmed after retries. Changes were preserved."
 	default:
-		s.logger.WarnContext(ctx, "will reconcile pending publication")
 		return s.retryPublication(ctx, execution, now)
 	}
 	return s.finish(ctx, execution.ID, execution.TaskID, status, "", detail)
 }
 
 func (s *Service) startPublicationReconciliation(ctx context.Context, execution db.ListPendingPublicationsRow, now int64) error {
+	s.logger.DebugContext(ctx, "switching to read-only publication reconciliation", "publication_write", execution.PublicationWrite)
 	record, cancel := recordContext(ctx)
 	err := s.store.StartPublicationReconciliation(record, execution.ID)
 	cancel()
@@ -149,11 +157,12 @@ func (s *Service) reconcilePublicationAttempt(ctx context.Context, execution db.
 	attempt, cancel := context.WithTimeout(ctx, requestTimeout)
 	result, err := s.reconcilePublication(attempt, execution)
 	cancel()
-	switch {
-	case err == nil:
+	if err == nil {
 		return s.recordPublicationResult(ctx, execution, result, now)
+	}
+	s.logPublicationError(ctx, "publication reconciliation failed", execution, err)
+	switch {
 	case errors.Is(err, runner.ErrProcessActive):
-		s.logger.ErrorContext(ctx, "publication requires reconciliation")
 		return nil
 	case ctx.Err() != nil:
 		return s.retryPublication(ctx, execution, now)
@@ -162,17 +171,30 @@ func (s *Service) reconcilePublicationAttempt(ctx context.Context, execution db.
 	case errors.Is(err, errPublicationInvalid), errors.Is(err, errPublicationPending) && execution.PublishAttempts+1 >= maxPublicationAttempts:
 		return s.finish(ctx, execution.ID, execution.TaskID, "failed", "", "Publication could not be confirmed. Changes were preserved.")
 	default:
-		s.logger.WarnContext(ctx, "will retry publication reconciliation")
 		return s.retryPublication(ctx, execution, now)
+	}
+}
+
+func (s *Service) logPublicationError(ctx context.Context, message string, execution db.ListPendingPublicationsRow, err error) {
+	attrs := []any{"attempt", execution.PublishAttempts + 1, "publication_write", execution.PublicationWrite, "candidate_sha", execution.CandidateSha}
+	switch {
+	case errors.Is(err, errConflict):
+		s.logger.DebugContext(ctx, "publication target closed", attrs...)
+	case errors.Is(err, errPublicationPending):
+		s.logger.DebugContext(ctx, "awaiting publication confirmation", attrs...)
+	default:
+		s.logError(ctx, message, err, attrs...)
 	}
 }
 
 func (s *Service) retryPublication(ctx context.Context, execution db.ListPendingPublicationsRow, now int64) error {
 	record, cancel := recordContext(ctx)
 	defer cancel()
+	after := max(now, time.Now().Unix()) + retrySeconds(execution.PublishAttempts)
+	s.logger.DebugContext(ctx, "scheduling publication retry", "retry_at", time.Unix(after, 0), "publication_write", execution.PublicationWrite)
 	return s.store.RetryPublication(record, db.RetryPublicationParams{
 		ID:           execution.ID,
-		PublishAfter: max(now, time.Now().Unix()) + retrySeconds(execution.PublishAttempts),
+		PublishAfter: after,
 	})
 }
 
@@ -185,6 +207,7 @@ func (s *Service) publish(ctx context.Context, execution *db.ListPendingPublicat
 		return publicationResult{}, errPublicationPending
 	}
 	candidate := execution.CandidateSha
+	s.logger.DebugContext(ctx, "checking publication target", "branch", task.Branch, "published_sha", task.PublishedSha, "candidate_sha", candidate)
 	if execution.PublicationWrite != "" {
 		pushed, err := s.confirmPush(ctx, task, candidate)
 		if err != nil {
@@ -204,6 +227,7 @@ func (s *Service) publish(ctx context.Context, execution *db.ListPendingPublicat
 	err = s.verifyPublicationHead(ctx, task, pull, candidate)
 	if errors.Is(err, errConflict) && task.PullNumber.Valid {
 		if err := s.requestFinalization(ctx, task.ID, pullClosed, sql.NullInt64{}); err != nil {
+			s.logError(ctx, "cannot finalize closed pull request", err)
 			return publicationResult{}, errExecutionState
 		}
 	}
@@ -211,6 +235,7 @@ func (s *Service) publish(ctx context.Context, execution *db.ListPendingPublicat
 		return publicationResult{}, err
 	}
 	needsPush := task.PublishedSha != candidate
+	s.logger.DebugContext(ctx, "publication target verified", "needs_push", needsPush, "needs_draft", pull == nil)
 	if needsPush {
 		if err := s.pushCandidate(ctx, task, execution); err != nil {
 			return publicationResult{}, err
@@ -223,6 +248,7 @@ func (s *Service) publish(ctx context.Context, execution *db.ListPendingPublicat
 		}
 		pull, err = s.createDraftPR(ctx, owner, repo, task)
 	} else if needsPush && pull.GetHead().GetSHA() != candidate {
+		s.logger.DebugContext(ctx, "refreshing pull request after push")
 		pull, _, err = s.github.PullRequests.Get(ctx, owner, repo, pull.GetNumber())
 	}
 	if err != nil {
@@ -242,6 +268,8 @@ func (s *Service) pushCandidate(ctx context.Context, task db.Task, execution *db
 	if err := s.authorizePublicationWrite(ctx, execution, publicationPush); err != nil {
 		return err
 	}
+	s.logger.DebugContext(ctx, "pushing validated commit", "branch", task.Branch,
+		"expected_sha", task.PublishedSha, "candidate_sha", execution.CandidateSha)
 	if err := s.workspace(task).Push(ctx, s.cfg.GitHubPAT, execution.ID, execution.CandidateSha, task.PublishedSha); err != nil {
 		return err
 	}
@@ -253,10 +281,12 @@ func (s *Service) authorizePublicationWrite(ctx context.Context, execution *db.L
 		ID:               execution.ID,
 		PublicationWrite: write,
 	}
-	if err := checkExecutionUpdate(s.store.AuthorizePublicationWrite(ctx, params)); err != nil {
+	rows, err := s.store.AuthorizePublicationWrite(ctx, params)
+	if err := s.checkExecutionUpdate(ctx, "authorize publication write", rows, err); err != nil {
 		return err
 	}
 	execution.PublicationWrite = write
+	s.logger.DebugContext(ctx, "publication write authorized", "publication_write", write, "candidate_sha", execution.CandidateSha)
 	return nil
 }
 
@@ -282,6 +312,7 @@ func (s *Service) reconcilePublication(ctx context.Context, execution db.ListPen
 	pull, err := s.findPublicationPR(ctx, task)
 	if err != nil {
 		if task.PullNumber.Valid && !retryableGitHub(err) {
+			s.logError(ctx, "cannot confirm linked pull request", err)
 			return publicationResult{}, errPublicationInvalid
 		}
 		return publicationResult{}, err
@@ -304,8 +335,10 @@ func confirmedPullResult(task db.Task, pull *github.PullRequest, candidate strin
 
 func (s *Service) confirmPush(ctx context.Context, task db.Task, candidate string) (bool, error) {
 	if task.PublishedSha == candidate {
+		s.logger.DebugContext(ctx, "push already recorded", "published_sha", task.PublishedSha)
 		return true, nil
 	}
+	s.logger.DebugContext(ctx, "checking remote for previous push", "branch", task.Branch, "candidate_sha", candidate)
 	head, err := s.workspace(task).RemoteHead(ctx, s.cfg.GitHubPAT)
 	if err != nil || head != candidate {
 		return false, err
@@ -351,13 +384,16 @@ func (s *Service) recordPushedHead(ctx context.Context, taskID, head string) err
 		ID:  taskID,
 		Sha: head,
 	}); err != nil {
+		s.logError(ctx, "cannot record pushed head", err, "published_sha", head)
 		return errExecutionState
 	}
+	s.logger.DebugContext(ctx, "pushed head recorded", "published_sha", head)
 	return nil
 }
 
 func (s *Service) createDraftPR(ctx context.Context, owner, repo string, task db.Task) (*github.PullRequest, error) {
 	issue := fmt.Sprintf("%s#%d", task.OriginRepository, task.OriginNumber)
+	s.logger.DebugContext(ctx, "creating draft pull request", "branch", task.Branch, "base_branch", task.BaseBranch)
 	pull, _, err := s.github.PullRequests.Create(ctx, owner, repo, github.CreatePullRequest{
 		Title: github.Ptr("Implement " + issue),
 		Body:  github.Ptr("Refs " + issue + "\n\n" + publicationMarker(task.ID)),
@@ -370,6 +406,7 @@ func (s *Service) createDraftPR(ctx context.Context, owner, repo string, task db
 		return pull, err
 	}
 	// A previous request may have created the pull before returning.
+	s.logError(ctx, "draft creation rejected, checking for existing pull request", err)
 	pull, err = s.findPublicationPR(ctx, task)
 	if err == nil && pull == nil {
 		return nil, errDraftRejected
@@ -379,6 +416,7 @@ func (s *Service) createDraftPR(ctx context.Context, owner, repo string, task db
 
 func (s *Service) findPublicationPR(ctx context.Context, task db.Task) (*github.PullRequest, error) {
 	owner, repo, _ := strings.Cut(task.SourceRepository, "/")
+	s.logger.DebugContext(ctx, "looking up publication pull request", "branch", task.Branch, "linked", task.PullNumber.Valid)
 	if task.PullNumber.Valid {
 		pull, _, err := s.github.PullRequests.Get(ctx, owner, repo, int(task.PullNumber.Int64))
 		return pull, err
@@ -445,7 +483,12 @@ func (s *Service) recordPublicationResult(ctx context.Context, execution db.List
 	if err != nil {
 		return errors.Join(err, s.retryPublication(ctx, execution, now))
 	}
-	s.logger.InfoContext(ctx, "publication recorded", common.LogExecutionStatus, outcome.Status)
+	if outcome.Status == "failed" {
+		s.logger.ErrorContext(ctx, "publication recorded", common.LogExecutionStatus, outcome.Status,
+			"error", "branch pushed but no pull request confirmed", "candidate_sha", execution.CandidateSha)
+	} else {
+		s.logger.InfoContext(ctx, "publication recorded", common.LogExecutionStatus, outcome.Status, "candidate_sha", execution.CandidateSha)
+	}
 	s.notify()
 	s.notifyWorker()
 	return nil

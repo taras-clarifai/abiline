@@ -28,15 +28,17 @@ func (s *Service) acknowledgeSubmission(ctx context.Context, target common.Targe
 	owner, repo, _ := strings.Cut(target.Repository, "/")
 	if event.Type == eventIssueComment {
 		id, _ := strconv.ParseInt(event.ID, 10, 64)
+		s.logger.DebugContext(ctx, "reacting to triggering comment", "comment_id", id)
 		if _, _, err := s.github.Reactions.CreateIssueCommentReaction(ctx, owner, repo, id, "eyes"); err != nil {
-			s.logger.WarnContext(ctx, "could not react to triggering comment")
+			s.logError(ctx, "could not react to triggering comment", err, "comment_id", id)
 		}
 	}
 	if target.Type == targetPull {
+		s.logger.DebugContext(ctx, "posting PR acknowledgment")
 		if _, _, err := s.github.Issues.CreateComment(ctx, owner, repo, target.Number, github.IssueCommentRequest{
 			Body: "Working on it.",
 		}); err != nil {
-			s.logger.WarnContext(ctx, "could not post PR acknowledgment")
+			s.logError(ctx, "could not post PR acknowledgment", err)
 		}
 	}
 }
@@ -54,6 +56,7 @@ func (s *Service) deliverComment(ctx context.Context, execution db.ListPendingCo
 	setTaskLogAttrs(ctx, execution.TaskID, execution.OriginRepository, execution.OriginType, execution.OriginNumber,
 		execution.SourceRepository, execution.PullNumber)
 	now = max(now, time.Now().Unix())
+	s.logger.DebugContext(ctx, "delivering result comment", "attempt", execution.CommentAttempts+1, common.LogExecutionStatus, execution.Status)
 	if err := s.store.BeginCommentAttempt(ctx, db.BeginCommentAttemptParams{
 		ID: execution.ID,
 		CommentStartedAt: sql.NullInt64{
@@ -71,20 +74,21 @@ func (s *Service) deliverComment(ctx context.Context, execution db.ListPendingCo
 		return ctx.Err()
 	}
 	if err == nil {
+		s.logger.DebugContext(ctx, "result comment confirmed", "comment_id", commentID)
 		return s.store.RecordResultComment(ctx, db.RecordResultCommentParams{
 			ID:        execution.ID,
 			CommentID: sql.NullInt64{Int64: commentID, Valid: true},
 		})
 	}
 	if errors.Is(err, errTaskData) {
-		s.logger.ErrorContext(ctx, "cannot decrypt result details")
+		s.logError(ctx, "cannot decrypt result details", err)
 		return nil
 	}
 	if retryableGitHub(err) {
-		s.logger.WarnContext(ctx, "will retry result comment")
+		s.logError(ctx, "will retry result comment", err, "attempt", execution.CommentAttempts+1)
 		return nil
 	}
-	s.logger.ErrorContext(ctx, "result comment permanently rejected")
+	s.logError(ctx, "result comment permanently rejected", err, "attempt", execution.CommentAttempts+1)
 	return s.store.FailResultComment(ctx, execution.ID)
 }
 
@@ -97,11 +101,13 @@ func (s *Service) ensureResultComment(ctx context.Context, execution db.ListPend
 	number := int(execution.TargetNumber)
 	marker := "<!-- abiline:execution:" + execution.ID + " -->"
 	if execution.CommentAttempts > 0 {
+		s.logger.DebugContext(ctx, "checking for existing result comment")
 		id, err := s.findResultComment(ctx, owner, repo, number, marker, execution.CommentStartedAt)
 		if err != nil || id != 0 {
 			return id, err
 		}
 	}
+	s.logger.DebugContext(ctx, "posting result comment")
 	comment, _, err := s.github.Issues.CreateComment(ctx, owner, repo, number, github.IssueCommentRequest{
 		Body: text + "\n\n" + marker,
 	})

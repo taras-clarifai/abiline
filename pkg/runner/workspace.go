@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +30,13 @@ type Workspace struct {
 	Expected   string
 	Published  string
 	GitCommand []string
+	Logger     *slog.Logger
+}
+
+func (w Workspace) debug(ctx context.Context, message string, attrs ...any) {
+	if w.Logger != nil {
+		w.Logger.DebugContext(ctx, message, attrs...)
+	}
 }
 
 func GitHubRemote(repository string) string {
@@ -80,6 +89,7 @@ func (w Workspace) create(ctx context.Context, pat string) (string, error) {
 		return "", err
 	}
 	base := "refs/heads/" + w.BaseBranch
+	w.debug(ctx, "fetching workspace base", "fetch_branch", w.BaseBranch)
 	if _, err := controllerGit(ctx, w.Repository, pat, "fetch", "--no-tags", "--no-recurse-submodules",
 		w.Remote, base+":refs/abiline/base"); err != nil {
 		return "", err
@@ -88,6 +98,7 @@ func (w Workspace) create(ctx context.Context, pat string) (string, error) {
 	if err != nil || !shaPattern.MatchString(sha) || w.Expected != "" && sha != w.Expected {
 		return "", errors.Join(ErrWorkspaceIdentity, err)
 	}
+	w.debug(ctx, "checking out workspace", "branch", w.Branch, "base_sha", sha)
 	if _, err := controllerGit(ctx, w.Path, "", "init", "--template="); err != nil {
 		return "", err
 	}
@@ -163,7 +174,10 @@ func (w Workspace) localGit(ctx context.Context, args ...string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	return gitOutput(ctx, cmd)
+	for len(args) > 2 && args[0] == "-c" {
+		args = args[2:]
+	}
+	return gitOutput(ctx, cmd, args[0])
 }
 
 func (w Workspace) localCommand(ctx context.Context, args ...string) (*exec.Cmd, error) {
@@ -180,7 +194,7 @@ func (w Workspace) localCommand(ctx context.Context, args ...string) (*exec.Cmd,
 func controllerGit(ctx context.Context, directory, pat string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	return gitOutput(ctx, controllerCommand(ctx, directory, pat, args...))
+	return gitOutput(ctx, controllerCommand(ctx, directory, pat, args...), args[0])
 }
 
 func controllerCommand(ctx context.Context, directory, pat string, args ...string) *exec.Cmd {
@@ -197,20 +211,20 @@ func controllerCommand(ctx context.Context, directory, pat string, args ...strin
 	return cmd
 }
 
-func gitOutput(ctx context.Context, cmd *exec.Cmd) (string, error) {
+func gitOutput(ctx context.Context, cmd *exec.Cmd, operation string) (string, error) {
 	superviseProcess(cmd)
 	output := &boundedOutput{limit: 1 << 20}
 	cmd.Stdout = output
 	err := cmd.Run()
 	if output.truncated {
-		return "", errors.Join(errGitCommand, verifyInactive(ctx, cmd))
+		return "", errors.Join(fmt.Errorf("%w: %s output exceeded limit", errGitCommand, operation), verifyInactive(ctx, cmd))
 	}
 	if err := verifyInactive(ctx, cmd); err != nil {
 		return "", err
 	}
 	value := strings.TrimSuffix(string(output.data), "\n")
 	if err != nil {
-		return value, errors.Join(errGitCommand, ctx.Err())
+		return value, errors.Join(fmt.Errorf("%w: %s: %w", errGitCommand, operation, err), ctx.Err())
 	}
 	return value, nil
 }

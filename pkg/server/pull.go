@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/google/go-github/v93/github"
@@ -11,7 +12,14 @@ import (
 	"gitlab.com/intmaker/abiline/pkg/db"
 )
 
-var errHeadNotWritable = errors.New("pull request head is not writable")
+var (
+	errHeadNotWritable = errors.New("Pull request head is not writable")
+	errRepoArchived    = fmt.Errorf("%w: repository is archived", errHeadNotWritable)
+	errRepoDisabled    = fmt.Errorf("%w: repository is disabled", errHeadNotWritable)
+	errNoPushAccess    = fmt.Errorf("%w: missing repository push permission", errHeadNotWritable)
+	errDefaultBranch   = fmt.Errorf("%w: branch is the default branch", errHeadNotWritable)
+	errProtectedBranch = fmt.Errorf("%w: branch is protected", errHeadNotWritable)
+)
 
 func (s *Service) taskForTarget(ctx context.Context, t common.Target) (db.Task, error) {
 	if t.Type == targetPull {
@@ -73,10 +81,11 @@ func matchesCurrentPull(task db.Task, pull *github.PullRequest) bool {
 }
 
 func (s *Service) getPull(ctx context.Context, repository string, number int) (*github.PullRequest, error) {
+	s.logger.DebugContext(ctx, "fetching pull request")
 	owner, repo, _ := strings.Cut(repository, "/")
 	pull, response, err := s.github.PullRequests.Get(ctx, owner, repo, number)
 	if err != nil {
-		return nil, githubValidationError(response)
+		return nil, s.githubValidationError(ctx, "get pull request", response, err)
 	}
 	if pull.GetNumber() != number || !strings.EqualFold(pull.GetBase().GetRepo().GetFullName(), repository) {
 		return nil, errNotFound
@@ -85,32 +94,43 @@ func (s *Service) getPull(ctx context.Context, repository string, number int) (*
 }
 
 func (s *Service) verifyWritableHead(ctx context.Context, repository string, head *github.PullRequestBranch) error {
+	s.logger.DebugContext(ctx, "checking repository push access", "repository", repository, "branch", head.GetRef())
 	// GetBranch calls the GitHub client's transport directly.
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	owner, name, _ := strings.Cut(repository, "/")
 	repo, response, err := s.github.Repositories.Get(ctx, owner, name)
 	if err != nil {
-		return githubValidationError(response)
+		return s.githubValidationError(ctx, "get pull request repository", response, err)
 	}
-	if !strings.EqualFold(repo.GetFullName(), repository) || repo.GetArchived() || repo.GetDisabled() ||
-		!repo.GetPermissions().GetPush() || head.GetRef() == repo.GetDefaultBranch() {
-		return errHeadNotWritable
+	switch {
+	case !strings.EqualFold(repo.GetFullName(), repository):
+		return errPublicationInvalid
+	case repo.GetArchived():
+		return errRepoArchived
+	case repo.GetDisabled():
+		return errRepoDisabled
+	case !repo.GetPermissions().GetPush():
+		return errNoPushAccess
+	case head.GetRef() == repo.GetDefaultBranch():
+		return errDefaultBranch
 	}
+	s.logger.DebugContext(ctx, "checking PR branch identity and protection", "expected_sha", head.GetSHA())
 	branch, response, err := s.github.Repositories.GetBranch(ctx, owner, name, head.GetRef(), 0)
 	if err != nil {
-		return githubValidationError(response)
+		return s.githubValidationError(ctx, "get pull request branch", response, err)
 	}
 	if branch.GetName() != head.GetRef() || branch.GetCommit().GetSHA() != head.GetSHA() {
 		return errPublicationInvalid
 	}
 	if branch.GetProtected() {
-		return errHeadNotWritable
+		return errProtectedBranch
 	}
 	return nil
 }
 
 func (s *Service) verifyTaskTarget(ctx context.Context, task db.Task) error {
+	s.logger.DebugContext(ctx, "verifying task target", "branch", task.Branch, "published_sha", task.PublishedSha)
 	if err := s.verifyOriginIssue(ctx, task); err != nil {
 		return err
 	}

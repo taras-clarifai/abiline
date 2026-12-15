@@ -32,6 +32,7 @@ func (s *Service) notifyWorker() {
 }
 
 func (s *Service) RunWorkers(ctx context.Context) {
+	s.logger.DebugContext(ctx, "starting execution workers", "max_concurrent", s.cfg.MaxConcurrent)
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	ticker := time.NewTicker(5 * time.Second)
@@ -48,14 +49,14 @@ func (s *Service) RunWorkers(ctx context.Context) {
 				fields.ExecutionID = claim.ID
 				setGitHubTarget(fields, claim.TargetRepository, claim.TargetType, claim.TargetNumber)
 				if err := s.execute(work, claim.ID); err != nil {
-					s.logger.ErrorContext(work, "execution requires reconciliation")
+					s.logError(work, "execution requires reconciliation", err)
 				}
 				s.notifyWorker()
 			})
 			continue
 		}
 		if !errors.Is(err, sql.ErrNoRows) && ctx.Err() == nil {
-			s.logger.ErrorContext(ctx, "cannot claim queued execution")
+			s.logError(ctx, "cannot claim queued execution", err)
 		}
 		select {
 		case <-ctx.Done():
@@ -67,20 +68,24 @@ func (s *Service) RunWorkers(ctx context.Context) {
 }
 
 func (s *Service) execute(ctx context.Context, id string) error {
+	ctx = common.WithLogScope(ctx)
+	common.LogAttrs(ctx).ExecutionID = id
 	execution, err := s.store.GetExecutionByID(ctx, id)
 	if err != nil {
 		return err
 	}
 	setTaskLogAttrs(ctx, execution.TaskID, execution.OriginRepository, execution.OriginType, execution.OriginNumber,
 		execution.SourceRepository, execution.PullNumber)
-	s.logger.InfoContext(ctx, "execution claimed")
+	s.logger.InfoContext(ctx, "execution claimed", "event_type", execution.EventType, "event_id", execution.EventID)
 	outcome, err := s.executeAgent(ctx, execution)
 	switch {
 	case outcome.publicationPending:
+		s.logger.DebugContext(ctx, "execution handed off for publication")
 		return nil
 	case errors.Is(err, runner.ErrProcessActive):
 		return err
 	case errors.Is(err, errConflict), ctx.Err() != nil:
+		s.logger.DebugContext(ctx, "stopping execution", "error", err, "context_error", ctx.Err())
 		return s.finish(ctx, id, execution.TaskID, "cancelled", outcome.summary, "Execution stopped before publication.")
 	case err != nil:
 		return s.finish(ctx, id, execution.TaskID, "failed", outcome.summary, err.Error())
@@ -96,10 +101,13 @@ type agentOutcome struct {
 
 func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByIDRow) (agentOutcome, error) {
 	var outcome agentOutcome
+	s.logger.DebugContext(ctx, "preparing workspace", "repository", execution.SourceRepository)
 	space, task, err := s.prepare(ctx, execution.TaskID)
 	if err != nil {
+		s.logError(ctx, "workspace preparation failed", err)
 		return outcome, safePhaseError(err, errWorkspace)
 	}
+	s.logger.DebugContext(ctx, "workspace ready", "branch", task.Branch, "expected_sha", task.ExpectedSha, "session_id", task.SessionID)
 	if err := s.verifyTaskTarget(ctx, task); err != nil {
 		return outcome, err
 	}
@@ -110,12 +118,14 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 	}, task.PublishedSha); err != nil {
 		return outcome, err
 	}
+	s.logger.DebugContext(ctx, "preparing agent prompt and environment", "target_type", execution.TargetType)
 	prompt, err := s.renderPrompt(execution)
 	if err != nil {
 		return outcome, err
 	}
 	environment, err := s.taskEnvironment(task.ID, task.SetupEnvironment)
 	if err != nil {
+		s.logError(ctx, "cannot load task environment", err)
 		return outcome, errTaskData
 	}
 	agentEnvironment := s.passthroughEnvironment()
@@ -128,18 +138,26 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 	if err := s.createHook(ctx, space, task, environment); err != nil {
 		return outcome, err
 	}
-	if err := s.hook(ctx, space, task.ID, s.cfg.Hooks.BeforeRun, environment); err != nil {
+	if err := s.hook(ctx, space, task.ID, "before_run", s.cfg.Hooks.BeforeRun, environment); err != nil {
 		return outcome, err
 	}
-	if err := checkExecutionUpdate(s.store.StartExecution(ctx, execution.ID)); err != nil {
+	rows, err := s.store.StartExecution(ctx, execution.ID)
+	if err := s.checkExecutionUpdate(ctx, "start execution", rows, err); err != nil {
 		return outcome, err
 	}
 	model := s.cfg.Agent.DefaultModel
 	if model != "" && s.cfg.Agent.DefaultReasoningLevel != "" {
 		model += "#" + s.cfg.Agent.DefaultReasoningLevel
 	}
+	s.logger.DebugContext(ctx, "starting OpenCode", "session_id", task.SessionID, "model", model, "timeout_seconds", s.cfg.Agent.TimeoutSeconds)
+	started := time.Now()
 	run, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.Agent.TimeoutSeconds)*time.Second)
 	summary, err := space.RunOpenCode(run, s.cfg.Agent.OpenCodeCommand, model, task.SessionID, prompt, agentEnvironment)
+	if err != nil {
+		s.logError(ctx, "OpenCode failed", err, "session_id", task.SessionID, "duration_ms", time.Since(started).Milliseconds(), "context_error", run.Err())
+	} else {
+		s.logger.DebugContext(ctx, "OpenCode finished", "session_id", task.SessionID, "duration_ms", time.Since(started).Milliseconds(), "has_report", summary != "")
+	}
 	cancel()
 	if errors.Is(err, runner.ErrProcessActive) {
 		return outcome, err
@@ -149,35 +167,43 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 	}
 	secrets := s.secretValues(agentEnvironment)
 	outcome.summary = strings.TrimSpace(redactValues(summary, secrets))
-	if hookErr := s.hook(ctx, space, task.ID, s.cfg.Hooks.AfterRun, environment); hookErr != nil {
+	if hookErr := s.hook(ctx, space, task.ID, "after_run", s.cfg.Hooks.AfterRun, environment); hookErr != nil {
 		return outcome, hookErr
 	}
 	if err != nil {
 		if errors.Is(err, runner.ErrAgentLimit) {
-			s.logger.WarnContext(ctx, runner.ErrAgentLimit.Error())
 			return outcome, runner.ErrAgentLimit
 		}
 		return outcome, safePhaseError(err, runner.ErrAgentFailed)
 	}
+	s.logger.DebugContext(ctx, "verifying workspace after OpenCode")
 	if err := space.Verify(ctx); err != nil {
+		s.logError(ctx, "workspace verification failed", err)
 		return outcome, safePhaseError(err, errWorkspace)
 	}
 	changed, err := space.HasChanges(ctx)
-	if err != nil || !changed {
+	if err != nil {
+		s.logError(ctx, "workspace change detection failed", err)
 		return outcome, safePhaseError(err, errWorkspace)
 	}
-	if err := s.hook(ctx, space, task.ID, s.cfg.Hooks.BeforePublish, environment); err != nil {
+	s.logger.DebugContext(ctx, "workspace checked for changes", "changed", changed)
+	if !changed {
+		return outcome, nil
+	}
+	if err := s.hook(ctx, space, task.ID, "before_publish", s.cfg.Hooks.BeforePublish, environment); err != nil {
 		return outcome, err
 	}
 	outcome.publicationPending, err = s.stagePublication(ctx, execution, space, secrets, outcome.summary)
 	return outcome, err
 }
 
-func checkExecutionUpdate(rows int64, err error) error {
+func (s *Service) checkExecutionUpdate(ctx context.Context, step string, rows int64, err error) error {
 	if err != nil {
+		s.logError(ctx, "execution state update failed", err, "step", step)
 		return errExecutionState
 	}
 	if rows == 0 {
+		s.logger.DebugContext(ctx, "execution state changed", "step", step)
 		return errConflict
 	}
 	return nil
@@ -223,33 +249,42 @@ func (s *Service) createHook(ctx context.Context, space runner.Workspace, task d
 	}
 	rows, err := s.store.BeginCreateHook(ctx, task.ID)
 	if err != nil {
+		s.logError(ctx, "cannot begin workspace creation hook", err)
 		return errExecutionState
 	}
 	if rows != 1 {
 		return errCreateHookUnresolved
 	}
-	if err := s.hook(ctx, space, task.ID, s.cfg.Hooks.AfterCreate, environment); err != nil {
+	if err := s.hook(ctx, space, task.ID, "after_create", s.cfg.Hooks.AfterCreate, environment); err != nil {
 		return err
 	}
 	if err := s.store.CompleteCreateHook(ctx, task.ID); err != nil {
+		s.logError(ctx, "cannot record workspace creation hook", err)
 		return errExecutionState
 	}
 	return nil
 }
 
-func (s *Service) hook(ctx context.Context, space runner.Workspace, taskID, path string, environment map[string]string) error {
+func (s *Service) hook(ctx context.Context, space runner.Workspace, taskID, phase, path string, environment map[string]string) error {
 	if path == "" {
 		return nil
 	}
+	s.logger.DebugContext(ctx, "starting workspace hook", "hook", phase, "timeout_seconds", s.cfg.Hooks.TimeoutSeconds)
 	if err := s.store.SetHookInProgress(ctx, db.SetHookInProgressParams{
 		ID:             taskID,
 		HookInProgress: 1,
 	}); err != nil {
+		s.logError(ctx, "cannot start workspace hook", err, "hook", phase)
 		return errExecutionState
 	}
 	hookCtx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.Hooks.TimeoutSeconds)*time.Second)
 	defer cancel()
 	err := space.Hook(hookCtx, s.cfg.Hooks.Command, path, environment)
+	if err != nil {
+		s.logError(ctx, "workspace hook failed", err, "hook", phase, "context_error", hookCtx.Err())
+	} else {
+		s.logger.DebugContext(ctx, "workspace hook completed", "hook", phase)
+	}
 	if errors.Is(err, runner.ErrProcessActive) {
 		return runner.ErrProcessActive
 	}
@@ -261,6 +296,7 @@ func (s *Service) hook(ctx context.Context, space runner.Workspace, taskID, path
 	if writeErr := s.store.SetHookInProgress(record, db.SetHookInProgressParams{
 		ID: taskID,
 	}); writeErr != nil {
+		s.logError(ctx, "cannot record workspace hook completion", writeErr, "hook", phase)
 		return errExecutionState
 	}
 	return err
@@ -288,7 +324,11 @@ func (s *Service) finish(ctx context.Context, id, taskID, status, result, detail
 		return s.recordOutcome(ctx, q, taskID, params)
 	})
 	if err == nil {
-		s.logger.InfoContext(ctx, "execution finished", common.LogExecutionStatus, status)
+		if status == "failed" {
+			s.logger.ErrorContext(ctx, "execution finished", common.LogExecutionStatus, status, "error", detail)
+		} else {
+			s.logger.InfoContext(ctx, "execution finished", common.LogExecutionStatus, status)
+		}
 		s.notify()
 		s.notifyWorker()
 	}
@@ -347,6 +387,7 @@ func (s *Service) prepare(ctx context.Context, id string) (runner.Workspace, db.
 	}
 	space := s.workspace(task)
 	if task.SessionID != "" {
+		s.logger.DebugContext(ctx, "checking existing workspace", "branch", task.Branch, "expected_sha", task.ExpectedSha)
 		if err := space.Verify(ctx); err != nil {
 			return space, task, err
 		}
@@ -356,6 +397,7 @@ func (s *Service) prepare(ctx context.Context, id string) (runner.Workspace, db.
 		}
 		return space, task, err
 	}
+	s.logger.DebugContext(ctx, "creating workspace", "fetch_branch", space.BaseBranch, "branch", task.Branch)
 	sha, err := space.Create(ctx, s.cfg.GitHubPAT)
 	if err != nil {
 		return space, task, err
@@ -387,5 +429,6 @@ func (s *Service) workspace(task db.Task) runner.Workspace {
 		Expected:   task.ExpectedSha,
 		Published:  task.PublishedSha,
 		GitCommand: s.cfg.Workspace.GitCommand,
+		Logger:     s.logger,
 	}
 }

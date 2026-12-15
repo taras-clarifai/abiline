@@ -47,6 +47,7 @@ func (s *Service) finalizeTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setStoredTaskLogAttrs(ctx, task)
+	s.logger.DebugContext(ctx, "checking task for finalization", "reason", request.Reason, "lifecycle", task.Lifecycle)
 	if task.Lifecycle == lifecycleOpen {
 		if err := s.verifyClosed(ctx, t); err != nil {
 			s.respondError(w, r, err)
@@ -76,6 +77,7 @@ func (s *Service) verifyClosed(ctx context.Context, t common.Target) error {
 }
 
 func (s *Service) requestFinalization(ctx context.Context, id, reason string, before sql.NullInt64) error {
+	s.logger.DebugContext(ctx, "requesting task finalization", "reason", reason)
 	err := s.store.Transaction(ctx, func(q *db.Queries) error {
 		return markFinalizing(ctx, q, id, reason, before)
 	})
@@ -169,6 +171,7 @@ func (s *Service) Maintain(ctx context.Context) {
 func (s *Service) maintain(ctx context.Context, job maintenanceJob) {
 	ctx = common.WithLogScope(ctx)
 	common.LogAttrs(ctx).Operation = job.name
+	s.logger.DebugContext(ctx, "starting maintenance worker")
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	for ctx.Err() == nil {
@@ -179,7 +182,7 @@ func (s *Service) maintain(ctx context.Context, job maintenanceJob) {
 		err := job.run(attempt, time.Now().Unix())
 		cancel()
 		if err != nil && ctx.Err() == nil {
-			s.logger.WarnContext(batchLogContext(ctx, err), "maintenance operation failed")
+			s.logError(batchLogContext(ctx, err), "maintenance operation failed", err)
 		}
 		select {
 		case <-ctx.Done():
@@ -243,6 +246,7 @@ func (s *Service) cleanupAttempt(ctx context.Context, task db.ListPendingCleanup
 	if err != nil || rows == 0 {
 		return err
 	}
+	s.logger.DebugContext(ctx, "starting task cleanup", "attempt", task.CleanupAttempts+1, "has_script", task.Cleanup != nil)
 	err = s.cleanup(ctx, task)
 	record, cancel := recordContext(ctx)
 	defer cancel()
@@ -254,11 +258,11 @@ func (s *Service) cleanupAttempt(ctx context.Context, task db.ListPendingCleanup
 		s.logger.InfoContext(ctx, "task cleanup completed")
 		return nil
 	case errors.Is(err, runner.ErrProcessActive):
-		s.logger.ErrorContext(ctx, "cleanup requires operator reconciliation")
+		s.logError(ctx, "cleanup requires operator reconciliation", err)
 		return err
 	default:
 		if ctx.Err() == nil {
-			s.logger.WarnContext(ctx, "will retry task cleanup")
+			s.logError(ctx, "will retry task cleanup", err, "attempt", task.CleanupAttempts+1)
 		}
 		return s.store.RetryCleanup(record, task.ID)
 	}

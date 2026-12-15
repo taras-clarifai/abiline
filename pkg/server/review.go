@@ -25,6 +25,7 @@ func (s *Service) verifyReview(ctx context.Context, repository string, number in
 	if event.Type != eventPullReview {
 		return nil
 	}
+	s.logger.DebugContext(ctx, "checking pull request review", "review_id", event.ID, "expected_sha", expected)
 	if event.HeadSHA != expected {
 		return errStaleReview
 	}
@@ -32,7 +33,7 @@ func (s *Service) verifyReview(ctx context.Context, repository string, number in
 	id, _ := strconv.ParseInt(event.ID, 10, 64)
 	review, response, err := s.github.PullRequests.GetReview(ctx, owner, repo, number, id)
 	if err != nil {
-		return githubValidationError(response)
+		return s.githubValidationError(ctx, "get pull request review", response, err)
 	}
 	if review.GetID() != id || review.GetSubmittedAt().IsZero() || review.GetCommitID() != expected {
 		return errStaleReview
@@ -60,7 +61,7 @@ func (s *Service) currentChangeRequest(ctx context.Context, owner, repo string, 
 	for {
 		items, response, err := s.github.PullRequests.ListReviews(ctx, owner, repo, number, options)
 		if err != nil {
-			return githubValidationError(response)
+			return s.githubValidationError(ctx, "list pull request reviews", response, err)
 		}
 		for _, item := range items {
 			if item.GetUser().GetID() != reviewer {

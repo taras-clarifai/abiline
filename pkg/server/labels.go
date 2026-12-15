@@ -33,6 +33,7 @@ func (s *Service) reconcileLabel(ctx context.Context, task db.ListPendingLabelsR
 		LabelRevision:  task.LabelRevision,
 	}
 	if task.Fingerprint == task.LabelDelivered {
+		s.logger.DebugContext(ctx, "progress labels already current", "progress", task.Progress)
 		return s.store.RecordLabelDelivery(ctx, delivery)
 	}
 	attempt := task.LabelAttempts
@@ -49,13 +50,15 @@ func (s *Service) reconcileLabel(ctx context.Context, task db.ListPendingLabelsR
 	if err != nil || rows == 0 {
 		return err
 	}
+	s.logger.DebugContext(ctx, "applying progress labels", "progress", task.Progress, "attempt", attempt+1)
 	if err := s.labelTask(ctx, task); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		s.logger.WarnContext(ctx, "will retry progress labels")
+		s.logError(ctx, "will retry progress labels", err, "progress", task.Progress, "attempt", attempt+1)
 		return nil
 	}
+	s.logger.DebugContext(ctx, "progress labels applied", "progress", task.Progress)
 	return s.store.RecordLabelDelivery(ctx, delivery)
 }
 

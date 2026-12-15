@@ -7,13 +7,143 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
 )
+
+func TestIntegrationWorkerLogsAgentFailure(t *testing.T) {
+	service := workerFixture(t)
+	var logs bytes.Buffer
+	service.logger = common.NewLoggerAtLevel(&logs, slog.LevelDebug)
+	setAgentScript(t, service, `printf '{"type":"text","sessionID":"wrong","part":{"text":"private output"}}\n'`)
+	execution := executeIssueWithEnvironment(t, service, "private variable")
+	if execution.Status != "failed" || strings.Contains(logs.String(), "private") || strings.Contains(logs.String(), "Update pagination") {
+		t.Fatal("expected agent failure without logging task content")
+	}
+	var started, failed bool
+	decoder := json.NewDecoder(&logs)
+	for decoder.More() {
+		var event map[string]any
+		if err := decoder.Decode(&event); err != nil {
+			t.Fatal(err)
+		}
+		if event["task_id"] != execution.TaskID || event["execution_id"] != execution.ID {
+			continue
+		}
+		started = started || event["level"] == "DEBUG" && event["msg"] == "starting OpenCode" && event["session_id"] != nil
+		failed = failed || event["level"] == "ERROR" && event["error"] == "OpenCode returned an invalid session stream"
+	}
+	if !started || !failed {
+		t.Fatalf("missing OpenCode diagnostics: started=%v failed=%v", started, failed)
+	}
+}
+
+func TestIntegrationFailedPRPublication(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		reason    string
+		rejection string
+	}{
+		{"protected after run", "branch is protected", ""},
+		{"remote rejection", "GH013", "error: GH013: Repository rule violations found for private-data"},
+		{"workflow update", "Workflows write permission", "refusing to allow a Personal Access Token to create or update workflow `.github/workflows/private.yml` without `workflows` permission"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var protected atomic.Pointer[db.Task]
+			service, draft := publishedDraftFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+				task := protected.Load()
+				if task == nil || r.URL.Path != "/repos/owner/backend/branches/"+task.Branch {
+					return false
+				}
+				fmt.Fprintf(w, `{"name":%q,"commit":{"sha":%q},"protected":true}`, task.Branch, task.PublishedSha)
+				return true
+			})
+			task := draft.Load()
+			script := "echo follow-up > README"
+			if test.name == "workflow update" {
+				script = "mkdir -p .github/workflows\necho 'name: test' > .github/workflows/private.yml\ngit add .github/workflows/private.yml"
+			}
+			setAgentScript(t, service, script)
+			var logs bytes.Buffer
+			service.logger = common.NewLoggerAtLevel(&logs, slog.LevelDebug)
+			ctx := t.Context()
+			response := post(service.Handler(), "/tasks", "key", `{"task_id":"`+task.ID+`",
+				"target":{"repository":"owner/backend","type":"pull_request","number":12},
+				"event":{"type":"issue_comment","id":"200"},"message":"private prompt"}`)
+			if response.Code != http.StatusAccepted {
+				t.Fatal(response.Body.String())
+			}
+			claim, err := service.claim(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := service.execute(ctx, claim.ID); err != nil {
+				t.Fatal(err)
+			}
+			write := ""
+			if test.rejection == "" {
+				protected.Store(task)
+			} else {
+				write = "push"
+				hook := filepath.Join(service.remoteURL(""), ".git", "hooks", "pre-receive")
+				if err := os.WriteFile(hook, []byte("#!/bin/sh\necho '"+test.rejection+"' >&2\nexit 1\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			now := time.Now().Unix()
+			if err := service.publishPending(ctx, now); err != nil {
+				t.Fatal(err)
+			}
+			execution, err := service.store.GetExecutionByID(ctx, claim.ID)
+			if err != nil || execution.Status != "failed" || execution.CandidateSha == "" {
+				t.Fatalf("expected preserved candidate, got %q: %v", execution.Status, err)
+			}
+			if head, err := service.workspace(*task).RemoteHead(ctx, ""); err != nil || head != task.PublishedSha {
+				t.Fatalf("remote changed: %q, %v", head, err)
+			}
+			if strings.Contains(logs.String(), "private") {
+				t.Fatal("logged prompt or Git output")
+			}
+			var cause, finished, workflowChanges bool
+			decoder := json.NewDecoder(&logs)
+			for decoder.More() {
+				var event map[string]any
+				if err := decoder.Decode(&event); err != nil {
+					t.Fatal(err)
+				}
+				if event["task_id"] != task.ID || event["execution_id"] != claim.ID || event["github_pr"] != "owner/backend#12" {
+					continue
+				}
+				workflowChanges = workflowChanges || event["workflow_changes"] == true
+				if event["level"] != "ERROR" || !strings.Contains(fmt.Sprint(event["error"]), test.reason) {
+					continue
+				}
+				cause = cause || event["publication_write"] == write && event["candidate_sha"] == execution.CandidateSha && event["attempt"] == float64(1)
+				finished = finished || event["execution_status"] == "failed"
+			}
+			if !cause || !finished || workflowChanges != (test.name == "workflow update") {
+				t.Errorf("unexpected diagnostics: cause=%v finished=%v workflow_changes=%v", cause, finished, workflowChanges)
+			}
+			comments, err := service.store.ListPendingComments(ctx, now)
+			if err != nil || len(comments) != 2 || comments[1].ID != claim.ID {
+				t.Fatalf("pending comments: %d, %v", len(comments), err)
+			}
+			text, err := service.resultText(comments[1])
+			if err != nil || !strings.Contains(text, test.reason) || !strings.Contains(text, "Changes were preserved.") || strings.Contains(text, "private") {
+				t.Fatalf("missing or unsafe rejection detail: %q, %v", text, err)
+			}
+		})
+	}
+}
 
 func TestIntegrationTaskRouteLogs(t *testing.T) {
 	service, store, _ := newIssueFixture(t, []string{"maintainer"}, func(w http.ResponseWriter, r *http.Request) bool {
@@ -98,7 +228,9 @@ func TestIntegrationTaskRouteLogs(t *testing.T) {
 func TestIntegrationMaintenanceLogsFollowLinkedTask(t *testing.T) {
 	service, store, _ := newIssueFixture(t, nil, func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Method == http.MethodPost && r.URL.Path == "/repos/owner/tracker/issues/42/comments" {
+			w.Header().Set("X-GitHub-Request-Id", "abc:123")
 			w.WriteHeader(http.StatusBadGateway)
+			fmt.Fprint(w, `{"message":"private response body"}`)
 			return true
 		}
 		return false
@@ -135,6 +267,9 @@ func TestIntegrationMaintenanceLogsFollowLinkedTask(t *testing.T) {
 	if err := service.reconcileLabels(ctx, now); err != nil {
 		t.Fatal(err)
 	}
+	if strings.Contains(logs.String(), "private") {
+		t.Fatal("logged GitHub response body")
+	}
 
 	decoder := json.NewDecoder(&logs)
 	for _, want := range []struct {
@@ -152,6 +287,10 @@ func TestIntegrationMaintenanceLogsFollowLinkedTask(t *testing.T) {
 		if event["msg"] != want.message || event["task_id"] != claim.TaskID || event["execution_id"] != want.executionID ||
 			event["github_issue"] != "owner/tracker#42" || event["github_pr"] != "owner/backend#12" || event["request_id"] != nil {
 			t.Fatalf("unexpected maintenance log: %v", event)
+		}
+		if want.message == "will retry result comment" && (event["level"] != "ERROR" || event["error"] == nil ||
+			event["github_status"] != float64(http.StatusBadGateway) || event["github_request_id"] != "abc:123") {
+			t.Fatalf("missing GitHub failure detail: %v", event)
 		}
 	}
 }

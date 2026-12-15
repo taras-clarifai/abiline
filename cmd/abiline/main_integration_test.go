@@ -55,13 +55,20 @@ func TestIntegrationLifecycle(t *testing.T) {
 	var event struct {
 		Message string `json:"msg"`
 		Address string `json:"address"`
+		Level   string `json:"level"`
 	}
-	if err := json.NewDecoder(logs).Decode(&event); err != nil {
-		t.Fatal(err)
+	decoder := json.NewDecoder(logs)
+	debug := false
+	for event.Message != "listening" {
+		if err := decoder.Decode(&event); err != nil {
+			t.Fatal(err)
+		}
+		debug = debug || event.Level == "DEBUG"
 	}
-	if event.Message != "listening" || event.Address == "" {
-		t.Fatalf("expected JSON startup event, got %+v", event)
+	if !debug || event.Address == "" {
+		t.Fatalf("expected debug logs and listening address, got %+v", event)
 	}
+	go io.Copy(io.Discard, logs)
 	client := &http.Client{
 		Transport: transport,
 		Timeout:   2 * time.Second,

@@ -19,10 +19,10 @@ import (
 	"gitlab.com/intmaker/abiline/pkg/db"
 )
 
-func publishedDraftFixture(t *testing.T) (*Service, *atomic.Pointer[db.Task]) {
+func publishedDraftFixture(t *testing.T, handlers ...func(http.ResponseWriter, *http.Request) bool) (*Service, *atomic.Pointer[db.Task]) {
 	t.Helper()
 	var draft atomic.Pointer[db.Task]
-	service := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+	service := workerFixture(t, append(handlers, func(w http.ResponseWriter, r *http.Request) bool {
 		task := draft.Load()
 		if task == nil {
 			return false
@@ -51,7 +51,7 @@ func publishedDraftFixture(t *testing.T) (*Service, *atomic.Pointer[db.Task]) {
 			return false
 		}
 		return true
-	})
+	})...)
 	setAgentScript(t, service, "echo changed > README")
 	execution := executeIssueFixture(t, service)
 	task, err := service.store.GetTaskByID(t.Context(), execution.TaskID)

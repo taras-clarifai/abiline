@@ -45,6 +45,7 @@ func (s *Service) submit(ctx context.Context, request common.SubmitRequest) (com
 	if request.Setup != nil && len(request.Setup.Environment) == 0 && request.Setup.Cleanup == "" {
 		request.Setup = nil
 	}
+	s.logger.DebugContext(ctx, "checking submission receipt", "event_type", request.Event.Type, "event_id", request.Event.ID, "has_setup", request.Setup != nil)
 	payload, err := json.Marshal(request)
 	if err != nil {
 		return common.ExecutionReceipt{}, err
@@ -64,8 +65,12 @@ func (s *Service) submit(ctx context.Context, request common.SubmitRequest) (com
 		task, err = acceptingTask(ctx, q, request)
 		return err
 	})
-	if err != nil || reply.ExecutionID != "" {
+	if err != nil {
 		return reply, err
+	}
+	if reply.ExecutionID != "" {
+		s.logger.DebugContext(ctx, "reusing execution receipt")
+		return reply, nil
 	}
 	validationErr := s.verifyTaskTarget(ctx, task)
 	if validationErr == nil {
@@ -117,6 +122,8 @@ func (s *Service) enqueue(ctx context.Context, request common.SubmitRequest, dig
 		return nil
 	})
 	if err == nil && reply.ExecutionID == id {
+		common.LogAttrs(ctx).ExecutionID = id
+		s.logger.DebugContext(ctx, "execution queued")
 		s.acknowledgeSubmission(ctx, request.Target, request.Event)
 	}
 	return reply, err
@@ -126,6 +133,7 @@ func (s *Service) initializeTask(ctx context.Context, q *db.Queries, task db.Tas
 	if task.InitializedAt.Valid {
 		return nil
 	}
+	s.logger.DebugContext(ctx, "initializing task", "has_setup", setup != nil)
 	params := db.CompleteInitializationParams{
 		ID:        task.ID,
 		ExpiresAt: s.expiry(),
@@ -192,6 +200,7 @@ func findReceipt(ctx context.Context, q *db.Queries, request common.SubmitReques
 	}
 	setTaskLogAttrs(ctx, execution.TaskID, execution.OriginRepository, execution.OriginType, execution.OriginNumber,
 		execution.SourceRepository, execution.PullNumber)
+	common.LogAttrs(ctx).ExecutionID = execution.ID
 	return queuedReceipt(execution.TaskID, execution.ID), nil
 }
 

@@ -58,7 +58,7 @@ func (s *Service) initTask(w http.ResponseWriter, r *http.Request) {
 		s.respondError(w, r, err)
 		return
 	}
-	s.logger.InfoContext(r.Context(), "task reservation accepted", common.LogStatus, http.StatusOK)
+	s.logger.InfoContext(r.Context(), "task reservation accepted", common.LogStatus, http.StatusOK, "setup_required", reply.SetupRequired)
 	s.notify()
 	common.WriteJSON(w, http.StatusOK, reply)
 }
@@ -68,6 +68,7 @@ func (s *Service) reserve(ctx context.Context, request common.InitRequest) (comm
 		return common.InitResponse{}, errInvalidRequest
 	}
 	t := request.Target
+	s.logger.DebugContext(ctx, "reserving task", "event_type", request.Event.Type, "event_id", request.Event.ID)
 	if t.Type == targetPull {
 		request.Source = nil
 		request.NewIssueSource = nil
@@ -140,6 +141,7 @@ func (s *Service) insertReservation(ctx context.Context, request common.InitRequ
 	}
 	if rows == 1 {
 		common.LogAttrs(ctx).TaskID = params.ID
+		s.logger.DebugContext(ctx, "new task reserved", "repository", params.SourceRepository, "base_branch", params.BaseBranch, "branch", params.Branch)
 		return common.InitResponse{
 			TaskID:        params.ID,
 			SetupRequired: new(true),
@@ -158,6 +160,7 @@ func (s *Service) existingReservation(ctx context.Context, request common.InitRe
 		return common.InitResponse{}, err
 	}
 	setStoredTaskLogAttrs(ctx, task)
+	s.logger.DebugContext(ctx, "found existing task", "lifecycle", task.Lifecycle, "initialized", task.InitializedAt.Valid)
 	if !task.InitializedAt.Valid || pull != nil && !matchesCurrentPull(task, pull) {
 		return common.InitResponse{}, errConflict
 	}
@@ -182,10 +185,11 @@ func (s *Service) verifyOriginIssue(ctx context.Context, task db.Task) error {
 }
 
 func (s *Service) verifyIssueState(ctx context.Context, repository string, number int, state string) error {
+	s.logger.DebugContext(ctx, "checking issue state", "expected_state", state)
 	owner, repo, _ := strings.Cut(repository, "/")
 	issue, response, err := s.github.Issues.Get(ctx, owner, repo, number)
 	if err != nil {
-		return githubValidationError(response)
+		return s.githubValidationError(ctx, "get issue", response, err)
 	}
 	if issue.GetNumber() != number || issue.IsPullRequest() {
 		return errNotFound
@@ -197,11 +201,12 @@ func (s *Service) verifyIssueState(ctx context.Context, repository string, numbe
 }
 
 func (s *Service) verifyComment(ctx context.Context, t common.Target, e common.TriggerEvent) error {
+	s.logger.DebugContext(ctx, "verifying triggering comment", "comment_id", e.ID)
 	owner, repo, _ := strings.Cut(t.Repository, "/")
 	id, _ := strconv.ParseInt(e.ID, 10, 64)
 	comment, response, err := s.github.Issues.GetComment(ctx, owner, repo, id)
 	if err != nil {
-		return githubValidationError(response)
+		return s.githubValidationError(ctx, "get comment", response, err)
 	}
 	wantURL := fmt.Sprintf("https://api.github.com/repos/%s/issues/%d", t.Repository, t.Number)
 	if comment.GetID() != id || !strings.EqualFold(comment.GetIssueURL(), wantURL) {
@@ -220,10 +225,11 @@ func (s *Service) authorize(login string) error {
 }
 
 func (s *Service) verifySource(ctx context.Context, source *common.IssueSource) error {
+	s.logger.DebugContext(ctx, "checking source repository", "repository", source.Repository, "base_branch", source.BaseBranch)
 	owner, repo, _ := strings.Cut(source.Repository, "/")
 	result, response, err := s.github.Repositories.Get(ctx, owner, repo)
 	if err != nil {
-		return githubValidationError(response)
+		return s.githubValidationError(ctx, "get source repository", response, err)
 	}
 	if !strings.EqualFold(result.GetFullName(), source.Repository) {
 		return errNotFound
@@ -240,7 +246,7 @@ func (s *Service) verifySource(ctx context.Context, source *common.IssueSource) 
 	ref := "refs/heads/" + source.BaseBranch
 	actual, response, err := s.github.Git.GetRef(ctx, owner, repo, ref)
 	if err != nil {
-		return githubValidationError(response)
+		return s.githubValidationError(ctx, "get source branch", response, err)
 	}
 	if actual.GetRef() != ref || !commitSHA.MatchString(actual.GetObject().GetSHA()) {
 		return errNotFound
@@ -248,9 +254,14 @@ func (s *Service) verifySource(ctx context.Context, source *common.IssueSource) 
 	return nil
 }
 
-func githubValidationError(response *github.Response) error {
-	if response != nil && response.StatusCode == http.StatusNotFound {
-		return errNotFound
+func (s *Service) githubValidationError(ctx context.Context, step string, response *github.Response, err error) error {
+	if response != nil && response.Response != nil {
+		s.logFailure(ctx, "GitHub validation failed", errGitHub.Error(), response.Response, "step", step)
+		if response.StatusCode == http.StatusNotFound {
+			return errNotFound
+		}
+	} else {
+		s.logError(ctx, "GitHub validation failed", err, "step", step)
 	}
 	return errGitHub
 }

@@ -60,7 +60,7 @@ func BearerAuth(key string, logger *slog.Logger, next http.Handler) http.Handler
 		scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 		actual := sha256.Sum256([]byte(token))
 		if !ok || !strings.EqualFold(scheme, "Bearer") || key == "" || subtle.ConstantTimeCompare(actual[:], expected[:]) != 1 {
-			logger.WarnContext(r.Context(), "request authentication failed")
+			logger.ErrorContext(r.Context(), "request authentication failed", LogStatus, http.StatusUnauthorized)
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			ErrorJSON(w, http.StatusUnauthorized, "")
 			return

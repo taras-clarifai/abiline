@@ -40,6 +40,7 @@ func (w Workspace) Candidate(ctx context.Context, execution string, secrets []st
 	if head == w.Expected {
 		return head, false, nil
 	}
+	w.debug(ctx, "importing workspace bundle", "candidate_sha", head)
 	if err := w.importBundle(ctx, head); err != nil {
 		return "", false, err
 	}
@@ -75,6 +76,7 @@ func (w Workspace) commitChanges(ctx context.Context, secrets []string) error {
 		return err
 	}
 	if len(paths) > 0 {
+		w.debug(ctx, "staging tracked changes", "path_count", len(paths))
 		if _, err := w.localGit(ctx, append([]string{"add", "-A", "--"}, paths...)...); err != nil {
 			return err
 		}
@@ -83,6 +85,7 @@ func (w Workspace) commitChanges(ctx context.Context, secrets []string) error {
 	if err != nil || staged == "" {
 		return err
 	}
+	w.debug(ctx, "committing staged changes")
 	_, err = w.localGit(ctx, "-c", "user.name=Abiline", "-c", "user.email=abiline@localhost",
 		"-c", "commit.gpgSign=false", "commit", "-m", "Apply task changes")
 	return err
@@ -188,11 +191,14 @@ func (w Workspace) checkOutgoing(ctx context.Context, head string, secrets []str
 	if err != nil {
 		return err
 	}
-	for _, name := range strings.Split(names, "\x00") {
+	workflowChanges := false
+	for name := range strings.SplitSeq(names, "\x00") {
 		if name != "" && (unsafePath(name) || containsSecret(name, secrets)) {
 			return ErrUnsafeChanges
 		}
+		workflowChanges = workflowChanges || strings.HasPrefix(name, ".github/workflows/")
 	}
+	w.debug(ctx, "scanning outgoing Git objects", "workflow_changes", workflowChanges, "candidate_sha", head)
 	objects, err := controllerGit(ctx, w.Repository, "", "rev-list", "--objects", "--no-object-names", revision)
 	if err != nil {
 		return err

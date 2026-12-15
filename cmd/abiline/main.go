@@ -28,7 +28,7 @@ func main() {
 		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 			return
 		}
-		common.NewLogger(os.Stdout).Error("controller stopped", "error", err.Error())
+		common.NewLogger(os.Stdout).ErrorContext(ctx, "controller stopped", "error", err)
 		os.Exit(1)
 	}
 }
@@ -62,12 +62,14 @@ func run(ctx context.Context, args []string, output io.Writer) (returnErr error)
 	if err != nil {
 		return err
 	}
+	logger := common.NewLoggerAtLevel(output, slog.LevelDebug)
+	logger.DebugContext(ctx, "server configuration loaded", "max_concurrent", cfg.MaxConcurrent)
 	store, err := db.Open(ctx, cfg.DatabasePath)
 	if err != nil {
 		return err
 	}
 	defer func() { returnErr = errors.Join(returnErr, store.Close()) }()
-	logger := common.NewLogger(output)
+	logger.DebugContext(ctx, "task database opened")
 	client, err := github.NewClient(github.WithTimeout(requestTimeout), github.WithAuthToken(cfg.GitHubPAT))
 	if err != nil {
 		return err
@@ -112,6 +114,7 @@ func serve(ctx context.Context, address string, service *server.Service, logger 
 	logger.InfoContext(ctx, "listening", "address", listener.Addr().String(), "version", buildRevision())
 
 	<-ctx.Done()
+	logger.DebugContext(ctx, "stopping HTTP server and workers")
 	shutdown, stop := context.WithTimeout(context.Background(), 10*time.Second)
 	defer stop()
 	if err := httpServer.Shutdown(shutdown); err != nil {

@@ -71,9 +71,12 @@ func (s *Service) canRecover(bootID, invocation string) bool {
 func (s *Service) Recover(ctx context.Context) error {
 	ctx = common.WithLogScope(ctx)
 	common.LogAttrs(ctx).Operation = "startup recovery"
+	s.logger.DebugContext(ctx, "starting task recovery")
 	err := s.recoverTasks(ctx)
-	if itemErr, ok := errors.AsType[*batchItemError](err); ok {
-		s.logger.ErrorContext(itemErr.ctx, "startup recovery failed for task")
+	if err != nil {
+		s.logError(batchLogContext(ctx, err), "startup recovery failed for task", err)
+	} else {
+		s.logger.DebugContext(ctx, "task recovery completed")
 	}
 	return err
 }
@@ -98,6 +101,7 @@ func (s *Service) recoverTasks(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.logger.DebugContext(ctx, "checking interrupted executions", "count", len(active))
 	now := time.Now().Unix()
 	if err := runBatch(ctx, now, active, s.recoverExecution); err != nil {
 		return err
@@ -106,6 +110,7 @@ func (s *Service) recoverTasks(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.logger.DebugContext(ctx, "checking interrupted cleanups", "count", len(cleanups))
 	if err := runBatch(ctx, now, cleanups, s.recoverCleanup); err != nil {
 		return err
 	}
@@ -138,6 +143,7 @@ func (s *Service) recoverCleanup(ctx context.Context, task db.ListInterruptedCle
 		s.logger.WarnContext(ctx, "cleanup requires operator reconciliation")
 		return nil
 	}
+	s.logger.DebugContext(ctx, "resuming interrupted cleanup")
 	return s.store.RetryCleanup(ctx, task.ID)
 }
 
@@ -145,6 +151,7 @@ func (s *Service) recoverExecution(ctx context.Context, execution db.ListInterru
 	common.LogAttrs(ctx).ExecutionID = execution.ID
 	setTaskLogAttrs(ctx, execution.TaskID, execution.OriginRepository, execution.OriginType, execution.OriginNumber,
 		execution.SourceRepository, execution.PullNumber)
+	s.logger.DebugContext(ctx, "checking interrupted execution", common.LogExecutionStatus, execution.Status)
 	if execution.Status == "publishing" || execution.Status == "reconciling" {
 		if !execution.PublishBootID.Valid {
 			return nil
@@ -153,6 +160,7 @@ func (s *Service) recoverExecution(ctx context.Context, execution db.ListInterru
 			s.logger.WarnContext(ctx, "interrupted publication is on hold")
 			return nil
 		}
+		s.logger.DebugContext(ctx, "resuming interrupted publication")
 		return s.store.RetryPublication(ctx, db.RetryPublicationParams{
 			ID:           execution.ID,
 			PublishAfter: execution.PublishAfter,

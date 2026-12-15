@@ -94,8 +94,14 @@ func (s *Service) Handler() http.Handler {
 }
 
 func (s *Service) protected(handler http.HandlerFunc) http.Handler {
+	logged := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		s.logger.DebugContext(r.Context(), "handling authenticated request")
+		handler(w, r)
+		s.logger.DebugContext(r.Context(), "request handled", "duration_ms", time.Since(start).Milliseconds())
+	})
 	return common.RequestID(common.Recover(s.logger, common.SoftTimeoutHandler(requestTimeout,
-		common.BearerAuth(s.cfg.APIKey, s.logger, handler))))
+		common.BearerAuth(s.cfg.APIKey, s.logger, logged))))
 }
 
 func decodeRequest(w http.ResponseWriter, r *http.Request, request any) error {
@@ -112,6 +118,7 @@ func decodeRequest(w http.ResponseWriter, r *http.Request, request any) error {
 
 func (s *Service) respondError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(r.Context().Err(), context.Canceled) {
+		s.logError(r.Context(), "request cancelled", err, common.LogStatus, http.StatusServiceUnavailable)
 		common.ErrorJSON(w, http.StatusServiceUnavailable, "")
 		return
 	}
@@ -132,6 +139,6 @@ func (s *Service) respondError(w http.ResponseWriter, r *http.Request, err error
 	case errors.Is(err, errGitHub):
 		status, message = http.StatusBadGateway, errGitHub.Error()
 	}
-	s.logger.WarnContext(r.Context(), "request rejected", common.LogStatus, status)
+	s.logError(r.Context(), "request rejected", err, common.LogStatus, status)
 	common.ErrorJSON(w, status, message)
 }

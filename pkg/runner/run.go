@@ -79,6 +79,7 @@ func (w Workspace) RunOpenCode(runCtx context.Context, prefix []string, model, s
 	}
 	stdout.CloseWithError(streamErr)
 	waitErr := <-exited
+	w.debug(ctx, "OpenCode process exited", "exit_code", cmd.ProcessState.ExitCode())
 	if err := verifyInactive(runCtx, cmd); err != nil {
 		return "", err
 	}

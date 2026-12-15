@@ -87,7 +87,9 @@ In the [annotated YAML](abiline.yaml):
 
 For hooks, install each script with `sudo install -o root -g abiline -m 0640 before-run.sh /etc/abiline/` (adjust the filename for each phase) and enable the matching YAML paths. The controller reads the files and passes them on stdin. The scripts need no executable bit or jail access to `/etc/abiline`.
 
-Create a fine-grained GitHub personal access token (PAT) for the selected repositories under one owner. Grant **Contents**, **Issues** and **Pull requests** read/write and **Metadata** read. Do not grant Actions or Workflows write access. Use a separate automation account so you can review its PRs.
+Create a fine-grained GitHub personal access token (PAT) for the selected repositories under one owner. Grant **Contents**, **Issues** and **Pull requests** read/write and **Metadata** read. Use a separate automation account so you can review its PRs.
+
+Leave **Workflows** disabled unless you want Abiline to publish changes to `.github/workflows/`. For those changes, also grant **Workflows: Read and write** on the server PAT. **Actions** write access is not required. The GitHub Actions runner token does not push commits.
 
 Generate the two independent keys **once** and fill in `GITHUB_PAT` in the editor:
 
@@ -139,6 +141,57 @@ Use a YAML list of literal arguments. The server resolves the first item on `PAT
 
 ## Troubleshoot the service
 
+### Debugging
+
+The server writes JSON logs at DEBUG level and above. Follow a task across requests, OpenCode, Git publication and result delivery, or filter by `execution_id` for a single run:
+
+```bash
+task=task_REPLACE_ME
+sudo journalctl -u abiline.service --no-pager -o cat | jq -Rc --arg task "$task" 'fromjson? | select(.task_id == $task)'
+```
+
+Look for `publication attempt failed` and `execution finished` at ERROR level. `publication_write` identifies the last authorized write (`push` or `draft`); an empty value means no write was authorized. `workflow_changes` indicates whether the outgoing history touched `.github/workflows/`. Git rejection reasons are classified without logging raw hook output. For API failures, check `github_status` and `github_request_id`.
+
+### OpenCode session
+
+Get session ID from logs or from SQLite:
+
+```bash
+sudo -u abiline sqlite3 -readonly -header -column /var/lib/abiline/abiline.sqlite '
+SELECT id AS task_id, origin_repository, origin_number,
+       pull_number, session_id
+FROM tasks
+ORDER BY created_at DESC
+LIMIT 20;
+'
+```
+
+Setup helper:
+
+```bash
+as_abiline() (
+  cd / || exit 1
+  sudo -u abiline env -i HOME=/home/abiline PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 "$@"
+)
+agent() { as_abiline jai -C opencode -mstrict -D "$@"; }
+```
+
+Session messages:
+
+```bash
+agent opencode session export --standalone "$sid" | jq '.messages' | less
+```
+
+Logs:
+
+```bash
+log=/home/abiline/.jai/opencode.home/.local/share/opencode/log/opencode.log
+
+sudo grep -F "$sid" "$log" | less
+```
+
+### Problems
+
 Follow `sudo journalctl -fu abiline.service`. After editing YAML or credentials, run `sudo systemctl restart abiline.service`. For unit changes, run `sudo systemctl daemon-reload` first.
 
 | Symptom | Check |
@@ -155,9 +208,26 @@ Follow `sudo journalctl -fu abiline.service`. After editing YAML or credentials,
 | Recovery message missing or work on hold | Use one [abiline.service](abiline.service) on cgroup v2. Check `sudo systemd-cgls --unit abiline.service`. Keep `KillMode=control-group`, `SendSIGKILL=yes`, `Delegate=no`. See [recovery](#recovery) before intervening. |
 | `hook changed repository files or the workspace could not be verified` | Keep scratch files under `.abiline/`. Hooks must leave other files and the index unchanged. A timeout can also prevent the final Git check and leave `hook_in_progress` set. Check `hooks.timeout_seconds`, verify inactivity and inspect the workspace before reconciling it. |
 | Publication blocked | Stage intended new files and exclude generated artifacts. Check for conflicting staged and unstaged changes, credential paths, private key headers and literal npm credentials. Short or common task and passthrough values can also trigger secret checks. |
+| Git push rejected | Check the rejection reason and the PR head branch's rules. For a workflow edit, check **Workflows** on the server PAT. Updating the token does not retry an already failed execution. See [recovery](#recovery) to retrieve the commit. |
 
 ## Recovery
 
 - **Missing setup or submission receipt:** [Replay the saved submission](github-workflows.md#logs-and-recovery) if available. An unresolved initialization never receives a second setup grant, even after closure or expiry. Match the task ID in the journal to the workflow's provisioning records to find resources that need manual cleanup.
 - **Interrupted execution:** After a reboot or verified restart of the same unit, the server marks interrupted runs failed, retries idempotent cleanup and resumes pending publication without rerunning OpenCode. It checks remote commits and draft PRs before repeating writes. An uncertain push can hold the branch and delay cleanup.
 - **Work on hold:** If the server cannot verify that prior processes stopped, it logs the affected IDs. Pause dispatch, verify inactivity and check GitHub for changes before intervening. Attempts without a recorded boot ID need manual reconciliation even after reboot. Preserve the database, private Git repository and worktree, including unpublished changes. Follow-ups require the expected clean branch.
+
+### Recover a rejected commit
+
+The controller pins the validated commit in its private Git repository under `refs/abiline/candidates/<execution_id>`. For a failed PR update, inspect the changes from the last published head and export a bundle for review in a trusted checkout. Use the `task_id` and `execution_id` from the journal and the original PR head SHA as `base`. The bundle requires that base commit in the receiving checkout.
+
+```bash
+task=task_REPLACE_ME
+execution=exec_REPLACE_ME
+base=REPLACE_WITH_ORIGINAL_PR_HEAD_SHA
+repo=/var/lib/abiline/repositories/$task
+ref=refs/abiline/candidates/$execution
+sudo -u abiline git -C "$repo" log --oneline --name-status "$base..$ref"
+(umask 077; sudo -u abiline git -C "$repo" bundle create - "$ref" "^$base" > "$execution.bundle")
+```
+
+In the trusted checkout, run `git fetch /path/to/exec_REPLACE_ME.bundle refs/abiline/candidates/exec_REPLACE_ME` and inspect `git show FETCH_HEAD`. Publishing manually does not update Abiline's recorded head. Keep the task on hold until the worktree, recorded head and remote have been reconciled.
