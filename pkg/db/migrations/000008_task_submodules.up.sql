@@ -1,0 +1,1 @@
+ALTER TABLE tasks ADD COLUMN submodules BOOLEAN NOT NULL DEFAULT 0 CHECK (submodules IN (0, 1));

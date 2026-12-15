@@ -785,6 +785,47 @@ func TestIntegrationLongReportPreservesErrorAndChecks(t *testing.T) {
 	}
 }
 
+func TestIntegrationPublishableSetupValues(t *testing.T) {
+	cfg, err := decodeConfig(strings.NewReader("environment: {publishable_names: [SERVICE_URL]}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name        string
+		value       string
+		passthrough string
+		want        string
+	}{
+		{"ordinary setting", "localhost", "", "publishing"},
+		{"same value as passthrough", "localhost", "localhost", "failed"},
+		{"same value as controller key", "key", "", "failed"},
+		{"literal credential", "_authToken=fixture", "", "failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service := workerFixture(t)
+			service.cfg.Environment = cfg.Environment
+			service.cfg.Agent.PassthroughEnvironment = []string{"INTERNAL_HOST"}
+			t.Setenv("INTERNAL_HOST", test.passthrough)
+			setAgentScript(t, service, `printf '%s\n' "$SERVICE_URL" > README
+printf '{"type":"text","sessionID":"%s","part":{"text":"Used %s"}}\n' "$4" "$SERVICE_URL"`)
+			execution := executeIssueWithEnvironment(t, service, test.value)
+			if execution.Status != test.want {
+				t.Fatalf("status = %q, want %q", execution.Status, test.want)
+			}
+			if test.want == "publishing" {
+				pending, err := service.store.ListPendingPublications(t.Context(), time.Now().Unix())
+				if err != nil || len(pending) != 1 {
+					t.Fatalf("pending publications: %d, %v", len(pending), err)
+				}
+				report, err := service.cipher.Open("executions", execution.ID, "result", pending[0].Result)
+				if err != nil || !strings.Contains(report, "Used [redacted]") || strings.Contains(report, test.value) {
+					t.Fatalf("setup value was not redacted in the report: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestIntegrationCommittedTaskValueBlocksPublication(t *testing.T) {
 	service := workerFixture(t)
 	setAgentScript(t, service, `printf '%s' "$SERVICE_URL" > settings.txt

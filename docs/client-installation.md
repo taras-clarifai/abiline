@@ -29,6 +29,8 @@ Set these **repository Actions variables** under **Settings > Secrets and variab
 | `ABI_SERVER_URL` | Defaults to `http://127.0.0.1:8765`. For a remote runner, use a tunnel to loopback or an HTTPS reverse proxy. |
 | `ABI_SOURCE_REPOSITORY` | Optional default [code repository](github-workflows.md#use-a-separate-code-repository) for new issue tasks. Defaults to the repository receiving the comment. |
 | `ABI_BASE_BRANCH` | Optional base branch for new issue tasks. Defaults to the selected repository's default branch. |
+| `ABI_PROJECT_INSTRUCTION` | Optional project instructions for every issue, PR comment and review, including follow-ups. |
+| `ABI_SUBMODULES` | Set to `true` to check out submodules recursively for new tasks. Empty or `false` skips them. |
 
 Match `ABI_ALLOWED_USERS` to `allowed_usernames` in the [server configuration](abiline.yaml). Both checks ignore case and match whole logins. An empty workflow list blocks all requests for work; an empty server list allows any verified author. Closure events do not require a mention or an allowed author.
 
@@ -40,6 +42,24 @@ Copy these two files into `.github/workflows/` in your repository and commit the
 - [abiline-review.yml](workflows/abiline-review.yml) lets you put a command in the body of a formal PR review. You can omit it if you only send commands in ordinary comments.
 
 The per-event examples in [workflows/](workflows/) are for [separate issue and code repositories](github-workflows.md#use-a-separate-code-repository) and [custom setup and cleanup](github-workflows.md#optional-setup-and-cleanup). Installing them alongside the standard workflows would handle the same events twice. For multiple repositories, you can [share the dispatch workflow across an organization](github-workflows.md#share-a-workflow-across-an-organization).
+
+### Project instructions
+
+To keep instructions in version control, replace the `ABI_PROJECT_INSTRUCTION` line under `env: &client` in `abiline.yml` with a YAML block:
+
+```yaml
+      ABI_PROJECT_INSTRUCTION: |-
+        Run make test before publishing.
+        Include the test results in your reply.
+```
+
+`abi-cli init` saves this text for the current request. The default server prompts place `{{ .ProjectInstruction }}` after the triggering `{{ .UserRequest }}` and before the GitHub discussion in `{{ .TaskContext }}`. An empty value adds nothing. If you customize `issue_prompt` or `pr_prompt`, include the conditional block shown in [abiline.yaml](abiline.yaml).
+
+### Git submodules
+
+Set the repository variable `ABI_SUBMODULES` to `true` or replace its line under `env: &client` with `ABI_SUBMODULES: "true"`. The server saves this choice when `abi-cli init` first reserves the task. Before running hooks, it checks out the pinned commits, including nested submodules. Follow-ups reuse the workspace.
+
+Use HTTPS or relative submodule URLs. The server also converts `git@github.com:` URLs to HTTPS. For private GitHub submodules, grant the server's `GITHUB_PAT` read access to those repositories.
 
 ### Why a PR review takes two runs
 

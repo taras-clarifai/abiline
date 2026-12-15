@@ -212,6 +212,43 @@ func TestIntegrationSubmitReplay(t *testing.T) {
 	}
 }
 
+func TestIntegrationProjectInstruction(t *testing.T) {
+	service := workerFixture(t)
+	handler := service.Handler()
+	id := reserveFixture(t, handler)
+	body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
+		"event":{"type":"issue_comment","id":"100"},"message":"Fix pagination",
+		"project_instruction":"Use make test.\nKeep {{ .UserRequest }} literal.","context":"Issue discussion"}`, id)
+	response := post(handler, "/tasks", "key", body)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("submit: %d %s", response.Code, response.Body)
+	}
+	claim, err := service.claim(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	execution, err := service.store.GetExecutionByID(t.Context(), claim.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt, err := service.renderPrompt(execution)
+	const want = "Fix pagination\n\nUse make test.\nKeep {{ .UserRequest }} literal.\n\nIssue discussion"
+	if err != nil || prompt != want {
+		t.Fatalf("prompt = %q, want %q (%v)", prompt, want, err)
+	}
+	service.cfg.IssueTemplate = template.Must(template.New("issue").Parse(
+		"Request: {{ .UserRequest }}\nProject: {{ .ProjectInstruction }}\nDiscussion: {{ .TaskContext }}"))
+	prompt, err = service.renderPrompt(execution)
+	const custom = "Request: Fix pagination\nProject: Use make test.\nKeep {{ .UserRequest }} literal.\nDiscussion: Issue discussion"
+	if err != nil || prompt != custom {
+		t.Fatalf("custom prompt = %q, want %q (%v)", prompt, custom, err)
+	}
+	changed := strings.Replace(body, "Use make test", "Run lint", 1)
+	if response := post(handler, "/tasks", "key", changed); response.Code != http.StatusConflict {
+		t.Fatalf("replayed with a different project instruction: %d", response.Code)
+	}
+}
+
 func reserveFixture(t *testing.T, handler http.Handler) string {
 	t.Helper()
 	response := post(handler, "/tasks/init", "key", initIssue)
@@ -601,6 +638,64 @@ func TestIntegrationPrepareIssueWorkspace(t *testing.T) {
 	}
 }
 
+func TestIntegrationWorkspaceSubmodules(t *testing.T) {
+	source, module, nested := localRepository(t), localRepository(t), localRepository(t)
+	for _, pair := range [][2]string{{module, nested}, {source, module}} {
+		fixtureGit(t, pair[0], "-c", "protocol.file.allow=always", "submodule", "add", pair[1], "dep")
+		fixtureGit(t, pair[0], "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Pin dependency")
+	}
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			service := workerFixture(t)
+			service.remoteURL = func(string) string { return source }
+			handler := service.Handler()
+			init := initIssue
+			if enabled {
+				init = strings.Replace(init, "{", `{"submodules":true,`, 1)
+			}
+			response := post(handler, "/tasks/init", "key", init)
+			var reservation common.InitResponse
+			if err := json.Unmarshal(response.Body.Bytes(), &reservation); err != nil || response.Code != 200 {
+				t.Fatalf("init: %d %s (%v)", response.Code, response.Body, err)
+			}
+			id := reservation.TaskID
+			body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
+				"event":{"type":"issue_comment","id":"100"},"message":"Build dependencies"}`, id)
+			if response := post(handler, "/tasks", "key", body); response.Code != 202 {
+				t.Fatal(response.Body.String())
+			}
+			reopenFixture(t, service)
+			if got := reserveFixture(t, handler); got != id {
+				t.Fatalf("follow-up reserved a different task: %s", got)
+			}
+			if enabled {
+				if _, _, err := service.prepare(t.Context(), id); err == nil {
+					t.Fatal("controller accepted a local file submodule")
+				}
+				// Allow only local fixture repositories for the successful checkout.
+				dir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\nGIT_ALLOW_PROTOCOL=file exec /usr/bin/git \"$@\"\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+			}
+			workspace, _, err := service.prepare(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"dep/README", "dep/dep/README"} {
+				data, err := os.ReadFile(filepath.Join(workspace.Path, name))
+				if enabled && (err != nil || string(data) != "base\n") || !enabled && !os.IsNotExist(err) {
+					t.Fatalf("%s = %q (%v)", name, data, err)
+				}
+			}
+			if _, _, err := service.prepare(t.Context(), id); err != nil {
+				t.Fatalf("reuse workspace: %v", err)
+			}
+		})
+	}
+}
+
 func workerFixture(t *testing.T, extraHandlers ...func(http.ResponseWriter, *http.Request) bool) *Service {
 	t.Helper()
 	service, _, _ := newIssueFixture(t, nil, extraHandlers...)
@@ -986,21 +1081,22 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 	}
 }
 
+func fixtureGit(t *testing.T, repository string, args ...string) {
+	t.Helper()
+	if output, err := exec.Command("git", append([]string{"-C", repository}, args...)...).CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %s (%v)", args, output, err)
+	}
+}
+
 func localRepository(t *testing.T) string {
 	t.Helper()
 	repository := t.TempDir()
-	git := func(args ...string) {
-		t.Helper()
-		if output, err := exec.Command("git", append([]string{"-C", repository}, args...)...).CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %s (%v)", args, output, err)
-		}
-	}
-	git("init", "--initial-branch=main")
+	fixtureGit(t, repository, "init", "--initial-branch=main")
 	if err := os.WriteFile(filepath.Join(repository, "README"), []byte("base\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	git("add", "README")
-	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Base")
+	fixtureGit(t, repository, "add", "README")
+	fixtureGit(t, repository, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Base")
 	return repository
 }
 

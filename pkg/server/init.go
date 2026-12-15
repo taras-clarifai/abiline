@@ -116,6 +116,7 @@ func (s *Service) insertReservation(ctx context.Context, request common.InitRequ
 		InitialEventType: request.Event.Type,
 		InitialEventID:   request.Event.ID,
 		ExpiresAt:        s.expiry(),
+		Submodules:       request.Submodules,
 	}
 	if pull != nil {
 		params.SourceRepository = request.Target.Repository

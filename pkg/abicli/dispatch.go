@@ -25,6 +25,7 @@ var (
 	execIDPattern     = regexp.MustCompile(`^exec_[a-zA-Z0-9_-]{1,100}$`)
 	errIssueSource    = errors.New("issue source must be a GitHub owner/repo")
 	errIssueDirective = errors.New("use a single repo: owner/repo line to select the issue source")
+	errSubmodules     = errors.New("ABI_SUBMODULES must be true or false")
 	errInvalidInit    = errors.New("server returned an invalid init receipt")
 	errInvalidSubmit  = errors.New("server returned an invalid submit receipt")
 	errSetupEnv       = errors.New("setup environment must be a JSON object of valid environment names and string values")
@@ -38,6 +39,7 @@ type initOptions struct {
 	bot          string
 	source       string
 	base         string
+	submodules   bool
 	reviewNumber int
 	reviewID     int64
 }
@@ -65,9 +67,10 @@ func initialize(ctx context.Context, args []string, log io.Writer, gh *github.Cl
 	fmt.Fprintf(log, "Preparing %s %s for %s %s#%d (author=%q)\n", dispatch.event.Type, dispatch.event.ID,
 		dispatch.target.Type, dispatch.target.Repository, dispatch.target.Number, dispatch.author.GetLogin())
 	request := common.SubmitRequest{
-		Target:  dispatch.target,
-		Event:   dispatch.event,
-		Message: dispatch.message,
+		Target:             dispatch.target,
+		Event:              dispatch.event,
+		Message:            dispatch.message,
+		ProjectInstruction: strings.TrimSpace(os.Getenv("ABI_PROJECT_INSTRUCTION")),
 	}
 	if dispatch.pull == nil {
 		request.Context, err = issueContext(ctx, dispatch.github, dispatch.trigger, event.Issue, log)
@@ -78,7 +81,7 @@ func initialize(ctx context.Context, args []string, log io.Writer, gh *github.Cl
 		return err
 	}
 	fmt.Fprintf(log, "Prepared %d bytes of context\n", len(request.Context))
-	err = client.reserve(ctx, options.statePath, request, dispatch.source)
+	err = client.reserve(ctx, options, request, dispatch.source)
 	// With no source, the server can still resolve an existing issue task.
 	var status responseError
 	if dispatch.sourceErr != nil && errors.As(err, &status) && status.status == http.StatusBadRequest {
@@ -102,6 +105,13 @@ func parseInitOptions(args []string, log io.Writer) (initOptions, error) {
 	}
 	if flags.NArg() != 0 || options.statePath == "" || !botPattern.MatchString(options.bot) {
 		return options, errUsage
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ABI_SUBMODULES"))) {
+	case "true":
+		options.submodules = true
+	case "", "false":
+	default:
+		return options, errSubmodules
 	}
 	return options, nil
 }
@@ -194,11 +204,12 @@ func sourceForIssue(targetRepository string, options initOptions, directives []s
 	}, nil
 }
 
-func (a *api) reserve(ctx context.Context, path string, request common.SubmitRequest, source *common.IssueSource) error {
+func (a *api) reserve(ctx context.Context, options initOptions, request common.SubmitRequest, source *common.IssueSource) error {
 	body, err := json.Marshal(common.InitRequest{
 		Target:         request.Target,
 		NewIssueSource: source,
 		Event:          request.Event,
+		Submodules:     options.submodules,
 	})
 	if err != nil {
 		return err
@@ -206,7 +217,7 @@ func (a *api) reserve(ctx context.Context, path string, request common.SubmitReq
 	state := dispatchState{
 		Request: request,
 	}
-	if err := state.save(path, true); err != nil {
+	if err := state.save(options.statePath, true); err != nil {
 		return fmt.Errorf("create private state: %w", err)
 	}
 	response, err := a.post(ctx, common.EndpointTasksInit, body, http.StatusOK)
@@ -219,7 +230,7 @@ func (a *api) reserve(ctx context.Context, path string, request common.SubmitReq
 	}
 	state.Request.TaskID = receipt.TaskID
 	state.SetupRequired = *receipt.SetupRequired
-	if err := state.save(path, false); err != nil {
+	if err := state.save(options.statePath, false); err != nil {
 		return fmt.Errorf("save reservation for %s: %w", receipt.TaskID, err)
 	}
 	fmt.Fprintf(a.log, "Reserved task %s (setup_required=%t)\n", receipt.TaskID, state.SetupRequired)

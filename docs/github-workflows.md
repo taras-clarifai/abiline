@@ -54,11 +54,15 @@ On closure, run only `abi-cli finalize`. It sends `POST /tasks/finalize` and exp
 
 For custom API clients, the event ID is the GitHub comment or review ID as a decimal string. Reviews also require the reviewed commit as `head_sha`. On `POST /tasks/init`, the CLI sends `new_issue_source` for issue tasks so follow-ups ignore source overrides. Its `base_branch` defaults to the repository default. Explicit `source` requires a base branch and must match any saved mapping.
 
+`POST /tasks/init` also accepts an optional `submodules` boolean for new issue and PR tasks. It defaults to `false`. See [Git submodules](client-installation.md#git-submodules).
+
+On `POST /tasks`, the optional `project_instruction` string goes before the GitHub context for that execution. See [project instructions](client-installation.md#project-instructions).
+
 ## Optional setup and cleanup
 
 On the first submission, `abi-cli submit` accepts two optional files:
 
-- `--env-file setup.json`: a JSON object of strings, for example `{"DB_NAME":"abi_task_example"}`. OpenCode, hooks and cleanup receive these variables for the lifetime of the task.
+- `--env-file setup.json`: a JSON object of strings, for example `{"DB_NAME":"abi_task_example"}`. OpenCode, hooks and cleanup receive these variables for the lifetime of the task. Values are protected from publication by default. See [non-secret CI settings](server-installation.md#non-secret-ci-settings).
 - `--cleanup-file cleanup.sh`: a self-contained, idempotent shell script. After closure or inactivity, the server passes the script on stdin to [`cleanup.command`](abiline.yaml) with the saved environment. Configure this restricted command **before** provisioning resources. Without it, the server rejects submissions containing a script with `400`.
 
 The standard workflows need no provisioning scripts. The [standalone issue example](workflows/issue-comment.yml) shows the full sequence for creating one PostgreSQL database per task and dropping it when the task ends:

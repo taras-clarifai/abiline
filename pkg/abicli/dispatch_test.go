@@ -103,6 +103,9 @@ func TestIssueDispatch(t *testing.T) {
 			t.Setenv("ABI_SERVER_URL", server.URL)
 			t.Setenv("ABI_AGENT_API_KEY", "test-key")
 			t.Setenv("ABI_BOT_LOGIN", "abiline-bot")
+			t.Setenv("ABI_SUBMODULES", "")
+			const instruction = "Use make test.\nKeep {{ .UserRequest }} literal."
+			t.Setenv("ABI_PROJECT_INSTRUCTION", instruction+"\n")
 			dir := t.TempDir()
 			statePath := filepath.Join(dir, "state.json")
 			outputPath := filepath.Join(dir, "output")
@@ -113,6 +116,7 @@ func TestIssueDispatch(t *testing.T) {
 			if err := run(t.Context(), initArgs, &log, client); err != nil {
 				t.Fatal(err)
 			}
+			t.Setenv("ABI_PROJECT_INSTRUCTION", "")
 			info, err := os.Stat(statePath)
 			if err != nil || info.Mode().Perm() != 0600 {
 				t.Fatalf("state is not private: %v, %v", info, err)
@@ -137,15 +141,19 @@ func TestIssueDispatch(t *testing.T) {
 			}
 			body := <-submissions
 			var submitted struct {
-				Message string          `json:"message"`
-				Context string          `json:"context"`
-				Setup   json.RawMessage `json:"setup"`
+				Message            string          `json:"message"`
+				ProjectInstruction string          `json:"project_instruction"`
+				Context            string          `json:"context"`
+				Setup              json.RawMessage `json:"setup"`
 			}
 			if err := json.Unmarshal(body, &submitted); err != nil {
 				t.Fatal(err)
 			}
 			if strings.Join(strings.Fields(submitted.Message), " ") != "fix pagination" {
 				t.Errorf("message = %q", submitted.Message)
+			}
+			if submitted.ProjectInstruction != instruction {
+				t.Errorf("project instruction = %q", submitted.ProjectInstruction)
 			}
 			for _, text := range []string{"Fix API", "Visible", "description", "Earlier", "discussion"} {
 				if !strings.Contains(submitted.Context, text) {
@@ -173,12 +181,20 @@ func TestIssueDispatch(t *testing.T) {
 			if !bytes.Equal(body, <-submissions) || inits.Load() != 1 {
 				t.Fatal("replay changed the submission or reserved again")
 			}
-			for _, text := range []string{"test-key", "private-resource", "delete-db", "pagination"} {
+			for _, text := range []string{"test-key", "private-resource", "delete-db", "pagination", "Use make test"} {
 				if strings.Contains(log.String(), text) {
 					t.Errorf("log exposed %q", text)
 				}
 			}
 		})
+	}
+}
+
+func TestInitRejectsInvalidSubmodules(t *testing.T) {
+	t.Setenv("ABI_SUBMODULES", "ture")
+	err := Run(t.Context(), []string{"init", "--state", filepath.Join(t.TempDir(), "state.json")}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "ABI_SUBMODULES") {
+		t.Fatalf("init error = %v; want an error naming ABI_SUBMODULES", err)
 	}
 }
 

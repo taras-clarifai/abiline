@@ -23,6 +23,7 @@ type InitRequest struct {
 	// NewIssueSource is used only when creating an issue task. An empty base uses the source repository's default.
 	NewIssueSource *IssueSource `json:"new_issue_source,omitempty"`
 	Event          TriggerEvent `json:"event"`
+	Submodules     bool         `json:"submodules,omitempty"`
 }
 
 type InitResponse struct {
@@ -37,12 +38,13 @@ type TaskSetup struct {
 }
 
 type SubmitRequest struct {
-	TaskID  string       `json:"task_id"`
-	Target  Target       `json:"target"`
-	Event   TriggerEvent `json:"event"`
-	Message string       `json:"message"`
-	Context string       `json:"context,omitempty"`
-	Setup   *TaskSetup   `json:"setup,omitempty"`
+	TaskID             string       `json:"task_id"`
+	Target             Target       `json:"target"`
+	Event              TriggerEvent `json:"event"`
+	Message            string       `json:"message"`
+	ProjectInstruction string       `json:"project_instruction,omitempty"`
+	Context            string       `json:"context,omitempty"`
+	Setup              *TaskSetup   `json:"setup,omitempty"`
 }
 
 type ExecutionReceipt struct {

@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -20,7 +21,11 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-const defaultPrompt = "{{ .UserRequest }}\n\n{{ .TaskContext }}"
+const defaultPrompt = `{{ .UserRequest }}
+{{ if .ProjectInstruction }}
+{{ .ProjectInstruction }}
+{{ end }}
+{{ .TaskContext }}`
 
 var (
 	errInvalidYAML     = errors.New("configuration must be a single YAML document with known fields")
@@ -42,6 +47,7 @@ var (
 	errInvalidLogin    = errors.New("allowed_usernames must contain only GitHub usernames")
 	errPassthrough     = errors.New("agent.passthrough_environment contains an invalid or reserved name")
 	errReservedPrefix  = errors.New("environment.reserved_prefixes contains an invalid prefix")
+	errPublishableName = errors.New("environment.publishable_names must contain only valid setup variable names")
 )
 
 type Config struct {
@@ -89,6 +95,11 @@ type WorkspaceConfig struct {
 type EnvironmentConfig struct {
 	TTLSeconds       int64    `yaml:"ttl_seconds"`
 	ReservedPrefixes []string `yaml:"reserved_prefixes"`
+	PublishableNames []string `yaml:"publishable_names"`
+}
+
+func (c *Config) validSetupName(name string) bool {
+	return common.ValidateEnvironmentName(name) && !c.Environment.reserved(name) && !slices.Contains(c.Agent.PassthroughEnvironment, name)
 }
 
 func (e EnvironmentConfig) reserved(name string) bool {
@@ -196,6 +207,11 @@ func LoadConfig(input io.Reader) (*Config, error) {
 	for _, name := range cfg.Agent.PassthroughEnvironment {
 		if !common.ValidateEnvironmentName(name) || cfg.Environment.reserved(name) {
 			return nil, errPassthrough
+		}
+	}
+	for _, name := range cfg.Environment.PublishableNames {
+		if !cfg.validSetupName(name) {
+			return nil, errPublishableName
 		}
 	}
 	cfg.IssueTemplate, err = template.New("issue").Parse(cfg.Agent.IssuePrompt)

@@ -139,6 +139,17 @@ The [example configuration](abiline.yaml) explicitly selects strict jai for each
 
 Use a YAML list of literal arguments. The server resolves the first item on `PATH` or accepts an absolute executable path. It checks executability at startup without running the command, expanding shell syntax or adding isolation flags. Wrappers must forward arguments, stdin, stdout and exit status.
 
+### Non-secret CI settings
+
+By default, any nonempty value from `abi-cli submit --env-file` blocks publication if it appears in outgoing Git content. For ordinary settings that are public across all projects on this server, list their exact variable names in `abiline.yaml`:
+
+```yaml
+environment:
+  publishable_names: [CI_DATABASE_MODE, NODE_VERSION]
+```
+
+Result comments still redact these values. Controller credentials, passthrough variables, unlisted setup variables and literal credential checks still block publication, even if a listed variable has the same value.
+
 ## Troubleshoot the service
 
 ### Debugging
@@ -207,7 +218,7 @@ Follow `sudo journalctl -fu abiline.service`. After editing YAML or credentials,
 | OpenCode fails or reaches a usage limit | Run the [standalone probe](testing.md#test-with-your-existing-opencode-profile) in the service profile. A listed model may still refuse requests. |
 | Recovery message missing or work on hold | Use one [abiline.service](abiline.service) on cgroup v2. Check `sudo systemd-cgls --unit abiline.service`. Keep `KillMode=control-group`, `SendSIGKILL=yes`, `Delegate=no`. See [recovery](#recovery) before intervening. |
 | `hook changed repository files or the workspace could not be verified` | Keep scratch files under `.abiline/`. Hooks must leave other files and the index unchanged. A timeout can also prevent the final Git check and leave `hook_in_progress` set. Check `hooks.timeout_seconds`, verify inactivity and inspect the workspace before reconciling it. |
-| Publication blocked | Stage intended new files and exclude generated artifacts. Check for conflicting staged and unstaged changes, credential paths, private key headers and literal npm credentials. Short or common task and passthrough values can also trigger secret checks. |
+| Publication blocked | Stage intended new files and exclude generated artifacts. Check for conflicting staged and unstaged changes, credential paths, private key headers and literal npm credentials. Short or common task and passthrough values can also trigger secret checks. See [non-secret CI settings](#non-secret-ci-settings). |
 | Git push rejected | Check the rejection reason and the PR head branch's rules. For a workflow edit, check **Workflows** on the server PAT. Updating the token does not retry an already failed execution. See [recovery](#recovery) to retrieve the commit. |
 
 ## Recovery

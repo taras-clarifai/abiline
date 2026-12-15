@@ -193,6 +193,9 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 	if err := s.hook(ctx, space, task.ID, "before_publish", s.cfg.Hooks.BeforePublish, environment); err != nil {
 		return outcome, err
 	}
+	if names := s.cfg.Environment.PublishableNames; len(names) != 0 {
+		secrets = s.secretValues(agentEnvironment, names...)
+	}
 	outcome.publicationPending, err = s.stagePublication(ctx, execution, space, secrets, outcome.summary)
 	return outcome, err
 }
@@ -218,14 +221,22 @@ func (s *Service) renderPrompt(execution db.GetExecutionByIDRow) (string, error)
 	if err != nil {
 		return "", errTaskData
 	}
+	var instruction string
+	if execution.ProjectInstruction != nil {
+		instruction, err = s.cipher.Open("executions", execution.ID, "project_instruction", execution.ProjectInstruction)
+		if err != nil {
+			return "", errTaskData
+		}
+	}
 	tmpl, promptErr := s.cfg.IssueTemplate, errIssuePrompt
 	if execution.TargetType == targetPull {
 		tmpl, promptErr = s.cfg.PRTemplate, errPRPrompt
 	}
 	var prompt strings.Builder
-	if err := tmpl.Execute(&prompt, struct{ UserRequest, TaskContext string }{
-		UserRequest: message,
-		TaskContext: contextText,
+	if err := tmpl.Execute(&prompt, struct{ UserRequest, ProjectInstruction, TaskContext string }{
+		UserRequest:        message,
+		ProjectInstruction: instruction,
+		TaskContext:        contextText,
 	}); err != nil {
 		return "", promptErr
 	}
@@ -428,6 +439,7 @@ func (s *Service) workspace(task db.Task) runner.Workspace {
 		BaseBranch: fetchBranch,
 		Expected:   task.ExpectedSha,
 		Published:  task.PublishedSha,
+		Submodules: task.Submodules,
 		GitCommand: s.cfg.Workspace.GitCommand,
 		Logger:     s.logger,
 	}

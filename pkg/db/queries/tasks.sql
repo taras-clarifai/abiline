@@ -2,8 +2,8 @@
 INSERT INTO tasks (
     id, origin_type, origin_repository, origin_number,
     source_repository, base_branch, initial_event_type, initial_event_id, expires_at,
-    branch, pull_number, expected_sha, published_sha
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    branch, pull_number, expected_sha, published_sha, submodules
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT DO NOTHING;
 
 -- name: GetTaskByOrigin :one
@@ -12,7 +12,7 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        lifecycle, expires_at, finalization_reason, setup_environment, cleanup,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules
 FROM tasks
 WHERE origin_repository = ? AND origin_type = ? AND origin_number = ?;
 
@@ -22,7 +22,7 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        lifecycle, expires_at, finalization_reason, setup_environment, cleanup,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules
 FROM tasks WHERE id = ?;
 
 -- name: GetTaskByPull :one
@@ -31,7 +31,7 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        lifecycle, expires_at, finalization_reason, setup_environment, cleanup,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules
 FROM tasks WHERE source_repository = ? AND pull_number = ?;
 
 -- name: CompleteInitialization :exec

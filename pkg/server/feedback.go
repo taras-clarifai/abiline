@@ -208,10 +208,12 @@ func (s *Service) redact(text string) string {
 	return redactValues(text, s.secretValues(s.passthroughEnvironment()))
 }
 
-func (s *Service) secretValues(environment map[string]string) []string {
+func (s *Service) secretValues(environment map[string]string, excludeNames ...string) []string {
 	secrets := []string{s.cfg.APIKey, s.cfg.GitHubPAT, os.Getenv("TASK_ENCRYPTION_KEY")}
-	for _, value := range environment {
-		secrets = append(secrets, value)
+	for name, value := range environment {
+		if !slices.Contains(excludeNames, name) {
+			secrets = append(secrets, value)
+		}
 	}
 	for _, value := range secrets {
 		if trimmed := strings.TrimSpace(value); trimmed != "" && trimmed != value {

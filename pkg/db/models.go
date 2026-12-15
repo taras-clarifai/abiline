@@ -9,35 +9,36 @@ import (
 )
 
 type Execution struct {
-	Sequence          int64
-	ID                string
-	TaskID            string
-	TargetRepository  string
-	TargetType        string
-	TargetNumber      int64
-	EventType         string
-	EventID           string
-	ReviewedSha       string
-	Receipt           []byte
-	Message           []byte
-	Context           []byte
-	Status            string
-	CreatedAt         int64
-	CommentState      string
-	FinishedAt        sql.NullInt64
-	CommentAttempts   int64
-	CommentStartedAt  sql.NullInt64
-	CommentAfter      int64
-	CommentID         sql.NullInt64
-	Result            []byte
-	Error             []byte
-	BootID            string
-	CandidateSha      string
-	PublishAttempts   int64
-	PublishAfter      int64
-	PublishBootID     sql.NullString
-	PublicationWrite  string
-	SystemdInvocation string
+	Sequence           int64
+	ID                 string
+	TaskID             string
+	TargetRepository   string
+	TargetType         string
+	TargetNumber       int64
+	EventType          string
+	EventID            string
+	ReviewedSha        string
+	Receipt            []byte
+	Message            []byte
+	Context            []byte
+	Status             string
+	CreatedAt          int64
+	CommentState       string
+	FinishedAt         sql.NullInt64
+	CommentAttempts    int64
+	CommentStartedAt   sql.NullInt64
+	CommentAfter       int64
+	CommentID          sql.NullInt64
+	Result             []byte
+	Error              []byte
+	BootID             string
+	CandidateSha       string
+	PublishAttempts    int64
+	PublishAfter       int64
+	PublishBootID      sql.NullString
+	PublicationWrite   string
+	SystemdInvocation  string
+	ProjectInstruction []byte
 }
 
 type Task struct {
@@ -74,4 +75,5 @@ type Task struct {
 	LabelRevision            int64
 	CleanupBootID            sql.NullString
 	CleanupSystemdInvocation string
+	Submodules               bool
 }

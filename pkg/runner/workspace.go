@@ -29,6 +29,7 @@ type Workspace struct {
 	BaseBranch string
 	Expected   string
 	Published  string
+	Submodules bool
 	GitCommand []string
 	Logger     *slog.Logger
 }
@@ -111,6 +112,13 @@ func (w Workspace) create(ctx context.Context, pat string) (string, error) {
 	}
 	if _, err := controllerGit(ctx, w.Path, "", "remote", "add", "origin", w.Remote); err != nil {
 		return "", err
+	}
+	if w.Submodules {
+		w.debug(ctx, "checking out submodules")
+		if _, err := controllerGit(ctx, w.Path, pat, "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+			"-c", "url.https://github.com/.insteadOf=git@github.com:", "submodule", "update", "--init", "--recursive", "--checkout"); err != nil {
+			return "", err
+		}
 	}
 	return sha, nil
 }

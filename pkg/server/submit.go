@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -101,6 +100,9 @@ func (s *Service) enqueue(ctx context.Context, request common.SubmitRequest, dig
 		Message:          s.cipher.Seal("executions", id, "message", request.Message),
 		Context:          s.cipher.Seal("executions", id, "context", request.Context),
 	}
+	if instruction := strings.TrimSpace(request.ProjectInstruction); instruction != "" {
+		execution.ProjectInstruction = s.cipher.Seal("executions", id, "project_instruction", instruction)
+	}
 	var reply common.ExecutionReceipt
 	err := s.store.Transaction(ctx, func(q *db.Queries) error {
 		var err error
@@ -178,8 +180,7 @@ func (s *Service) validSetup(setup *common.TaskSetup) bool {
 		return false
 	}
 	for name, value := range setup.Environment {
-		if !common.ValidateEnvironmentName(name) || len(value) > 32<<10 || strings.ContainsRune(value, 0) ||
-			s.cfg.Environment.reserved(name) || slices.Contains(s.cfg.Agent.PassthroughEnvironment, name) {
+		if !s.cfg.validSetupName(name) || len(value) > 32<<10 || strings.ContainsRune(value, 0) {
 			return false
 		}
 	}

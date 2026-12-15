@@ -26,15 +26,20 @@ agent:
   timeout_seconds: 3600
   # Forward only these service environment names to OpenCode, never to hooks or cleanup.
   # passthrough_environment: [MY_SERVICE_URL]
-  # Optional Go template for issue requests. The two fields below are the default prompt.
+  # Optional Go templates. Both defaults place the workflow's ABI_PROJECT_INSTRUCTION
+  # between the triggering request and GitHub context when set.
   # issue_prompt: |-
   #   {{ .UserRequest }}
-  #
+  #   {{ if .ProjectInstruction }}
+  #   {{ .ProjectInstruction }}
+  #   {{ end }}
   #   {{ .TaskContext }}
   # Optional replacement for PR comments and reviews, including PRs created from issues.
   # pr_prompt: |-
   #   {{ .UserRequest }}
-  #
+  #   {{ if .ProjectInstruction }}
+  #   {{ .ProjectInstruction }}
+  #   {{ end }}
   #   {{ .TaskContext }}
 
 # Keep task checkouts separate from controller Git and SQLite.
@@ -51,6 +56,8 @@ environment:
   ttl_seconds: 172800
   # Reject these prefixes in setup and passthrough so tasks cannot reconfigure jai.
   reserved_prefixes: [JAI_]
+  # Allow these non-secret setup values in Git across all projects. Reports still redact them.
+  # publishable_names: [CI_DATABASE_MODE, NODE_VERSION]
 
 # Optional operator scripts. Use absolute paths readable by the controller.
 hooks:

@@ -118,7 +118,7 @@ func TestPullDispatch(t *testing.T) {
 					if tt.event != "issue_comment" {
 						wantEvent = `{"type":"pull_request_review","id":"456","head_sha":"` + sha + `"}`
 					}
-					want := `{"target":{"repository":"owner/repo","type":"pull_request","number":12},"event":` + wantEvent + `}`
+					want := `{"target":{"repository":"owner/repo","type":"pull_request","number":12},"event":` + wantEvent + `,"submodules":true}`
 					if string(body) != want {
 						t.Errorf("init = %s; want %s", body, want)
 					}
@@ -150,6 +150,7 @@ func TestPullDispatch(t *testing.T) {
 			setEvent(t, tt.event, tt.payload)
 			t.Setenv("ABI_SERVER_URL", server.URL)
 			t.Setenv("ABI_AGENT_API_KEY", "test-key")
+			t.Setenv("ABI_SUBMODULES", "true")
 			t.Setenv("GITHUB_OUTPUT", "")
 			path := filepath.Join(t.TempDir(), "state.json")
 			args := []string{"init", "--state", path}

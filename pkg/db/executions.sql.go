@@ -127,22 +127,23 @@ func (q *Queries) ClaimExecution(ctx context.Context, arg ClaimExecutionParams) 
 const enqueueExecution = `-- name: EnqueueExecution :exec
 INSERT INTO executions (
     id, task_id, target_repository, target_type, target_number, event_type,
-    event_id, reviewed_sha, receipt, message, context
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    event_id, reviewed_sha, receipt, message, context, project_instruction
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type EnqueueExecutionParams struct {
-	ID               string
-	TaskID           string
-	TargetRepository string
-	TargetType       string
-	TargetNumber     int64
-	EventType        string
-	EventID          string
-	ReviewedSha      string
-	Receipt          []byte
-	Message          []byte
-	Context          []byte
+	ID                 string
+	TaskID             string
+	TargetRepository   string
+	TargetType         string
+	TargetNumber       int64
+	EventType          string
+	EventID            string
+	ReviewedSha        string
+	Receipt            []byte
+	Message            []byte
+	Context            []byte
+	ProjectInstruction []byte
 }
 
 func (q *Queries) EnqueueExecution(ctx context.Context, arg EnqueueExecutionParams) error {
@@ -158,6 +159,7 @@ func (q *Queries) EnqueueExecution(ctx context.Context, arg EnqueueExecutionPara
 		arg.Receipt,
 		arg.Message,
 		arg.Context,
+		arg.ProjectInstruction,
 	)
 	return err
 }
@@ -243,29 +245,30 @@ func (q *Queries) GetExecutionByEvent(ctx context.Context, arg GetExecutionByEve
 
 const getExecutionByID = `-- name: GetExecutionByID :one
 SELECT e.id, e.task_id, e.target_repository, e.target_type, e.target_number, e.event_type, e.event_id,
-       e.reviewed_sha, e.message, e.context, e.status, e.candidate_sha,
+       e.reviewed_sha, e.message, e.context, e.project_instruction, e.status, e.candidate_sha,
        t.origin_repository, t.origin_type, t.origin_number, t.source_repository, t.pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id WHERE e.id = ?
 `
 
 type GetExecutionByIDRow struct {
-	ID               string
-	TaskID           string
-	TargetRepository string
-	TargetType       string
-	TargetNumber     int64
-	EventType        string
-	EventID          string
-	ReviewedSha      string
-	Message          []byte
-	Context          []byte
-	Status           string
-	CandidateSha     string
-	OriginRepository string
-	OriginType       string
-	OriginNumber     int64
-	SourceRepository string
-	PullNumber       sql.NullInt64
+	ID                 string
+	TaskID             string
+	TargetRepository   string
+	TargetType         string
+	TargetNumber       int64
+	EventType          string
+	EventID            string
+	ReviewedSha        string
+	Message            []byte
+	Context            []byte
+	ProjectInstruction []byte
+	Status             string
+	CandidateSha       string
+	OriginRepository   string
+	OriginType         string
+	OriginNumber       int64
+	SourceRepository   string
+	PullNumber         sql.NullInt64
 }
 
 func (q *Queries) GetExecutionByID(ctx context.Context, id string) (GetExecutionByIDRow, error) {
@@ -282,6 +285,7 @@ func (q *Queries) GetExecutionByID(ctx context.Context, id string) (GetExecution
 		&i.ReviewedSha,
 		&i.Message,
 		&i.Context,
+		&i.ProjectInstruction,
 		&i.Status,
 		&i.CandidateSha,
 		&i.OriginRepository,

@@ -39,6 +39,7 @@ func TestLoadConfig(t *testing.T) {
 	cfg, err = LoadConfig(strings.NewReader(`
 agent: {opencode_command: [/bin/false, "one argument", --, opencode]}
 workspace: {git_command: [/usr/bin/env, git]}
+environment: {publishable_names: [CI_DATABASE_MODE, NODE_VERSION]}
 hooks: {command: [/bin/bash, -s]}
 cleanup: {command: [/bin/sh, -eu, -s]}
 `))
@@ -65,6 +66,10 @@ cleanup: {command: [/bin/sh, -eu, -s]}
 		"cleanup: {command: ['']}",
 		"cleanup: {command: []}",
 		"environment: {reserved_prefixes: ['']}",
+		"environment: {publishable_names: ['CI_*']}",
+		"environment: {publishable_names: [GITHUB_PAT]}",
+		"environment: {reserved_prefixes: [BOX_], publishable_names: [BOX_CONFIG]}",
+		"environment: {publishable_names: [SERVICE_URL]}\nagent: {passthrough_environment: [SERVICE_URL]}",
 		"environment: {reserved_prefixes: [BOX_]}\nagent: {passthrough_environment: [BOX_CONFIG]}",
 		"agent: {passthrough_environment: [ABI_AGENT_API_KEY]}",
 		"max_concurrent: 0",
