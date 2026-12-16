@@ -63,7 +63,7 @@ On `POST /tasks`, the optional `project_instruction` string goes before the GitH
 On the first submission, `abi-cli submit` accepts two optional files:
 
 - `--env-file setup.json`: a JSON object of strings, for example `{"DB_NAME":"abi_task_example"}`. OpenCode, hooks and cleanup receive these variables for the lifetime of the task. Values are protected from publication by default. See [non-secret CI settings](server-installation.md#non-secret-ci-settings).
-- `--cleanup-file cleanup.sh`: a self-contained, idempotent shell script. After closure or inactivity, the server passes the script on stdin to [`cleanup.command`](abiline.yaml) with the saved environment. Configure this restricted command **before** provisioning resources. Without it, the server rejects submissions containing a script with `400`.
+- `--cleanup-file cleanup.sh`: text passed on stdin to [`cleanup.command`](abiline.yaml) after closure or inactivity, with the saved environment. The example `/bin/sh -s` command expects a self-contained, idempotent shell script. A dedicated cleanup program can instead accept a receipt, such as a task ID and nonce, validate it against the provisioned resources and use credentials stored only in its jail. The command is server-wide: every pending and new cleanup file must match its input format. Configure it **before** provisioning resources. Without it, the server rejects submissions containing a cleanup file with `400`.
 
 The standard workflows need no provisioning scripts. The [standalone issue example](workflows/issue-comment.yml) shows the full sequence for creating one PostgreSQL database per task and dropping it when the task ends:
 

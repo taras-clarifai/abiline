@@ -28,6 +28,19 @@ func TestAgentEventReport(t *testing.T) {
 	}
 }
 
+func TestAgentReportAfterBackgroundTask(t *testing.T) {
+	stream := `{"type":"step_start","sessionID":"ses_test"}
+{"type":"text","sessionID":"ses_test","part":{"text":"Checks: pending."}}
+{"type":"step_finish","sessionID":"ses_test","part":{"reason":"stop"}}
+{"type":"step_start","sessionID":"ses_test"}
+{"type":"text","sessionID":"ses_test","part":{"text":"Checks: passed."}}
+{"type":"step_finish","sessionID":"ses_test","part":{"reason":"stop"}}`
+	report, err := readAgentEvents(strings.NewReader(stream), "ses_test")
+	if err != nil || report != "Checks: passed." {
+		t.Fatalf("unexpected report %q: %v", report, err)
+	}
+}
+
 func TestAgentEventRejectsReportedFailure(t *testing.T) {
 	stream := `{"type":"step_start","sessionID":"ses_test"}
 {"type":"error","sessionID":"ses_test","error":{"message":"provider failed"}}`

@@ -130,7 +130,12 @@ func readAgentEvents(stdout io.Reader, session string) (string, error) {
 			continue
 		}
 		seenSession = true
-		if event.Type == "text" {
+		switch event.Type {
+		case "step_start":
+			// A background command can resume OpenCode after a provisional answer.
+			summary.data = summary.data[:0]
+			summary.truncated = false
+		case "text":
 			summary.Write([]byte(event.Part.Text))
 		}
 	}
