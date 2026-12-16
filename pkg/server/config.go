@@ -21,11 +21,7 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-const defaultPrompt = `{{ .UserRequest }}
-{{ if .ProjectInstruction }}
-{{ .ProjectInstruction }}
-{{ end }}
-{{ .TaskContext }}`
+const defaultPrompt = "{{ .UserRequest }}\n\n{{ .TaskContext }}"
 
 var (
 	errInvalidYAML     = errors.New("configuration must be a single YAML document with known fields")

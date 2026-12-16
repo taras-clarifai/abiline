@@ -35,12 +35,11 @@ type InitResponse struct {
 }
 
 type SubmitRequest struct {
-	TaskID             string       `json:"task_id"`
-	Target             Target       `json:"target"`
-	Event              TriggerEvent `json:"event"`
-	Message            string       `json:"message"`
-	ProjectInstruction string       `json:"project_instruction,omitempty"`
-	Context            string       `json:"context,omitempty"`
+	TaskID  string       `json:"task_id"`
+	Target  Target       `json:"target"`
+	Event   TriggerEvent `json:"event"`
+	Message string       `json:"message"`
+	Context string       `json:"context,omitempty"`
 }
 
 type ExecutionReceipt struct {

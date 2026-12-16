@@ -68,10 +68,9 @@ func initialize(ctx context.Context, args []string, log io.Writer, gh *github.Cl
 	fmt.Fprintf(log, "Preparing %s %s for %s %s#%d (author=%q)\n", dispatch.event.Type, dispatch.event.ID,
 		dispatch.target.Type, dispatch.target.Repository, dispatch.target.Number, dispatch.author.GetLogin())
 	request := common.SubmitRequest{
-		Target:             dispatch.target,
-		Event:              dispatch.event,
-		Message:            dispatch.message,
-		ProjectInstruction: strings.TrimSpace(os.Getenv("ABI_PROJECT_INSTRUCTION")),
+		Target:  dispatch.target,
+		Event:   dispatch.event,
+		Message: dispatch.message,
 	}
 	var source *common.IssueSource
 	var issueErr error

@@ -38,6 +38,8 @@ repo: my-org/backend
 
 The CLI removes the `repo:` line from the prompt. The server verifies the repository and base branch and saves them on the task. The result goes to the original issue and the draft PR goes to `my-org/backend`. The server token needs access to both repositories.
 
+In this example, commit `AGENTS.md` to the root of `my-org/backend`. OpenCode reads the same [project instructions](client-installation.md#project-instructions) for issue requests and PR follow-ups.
+
 Invalid or repeated `repo:` lines block new tasks. Follow-ups use the saved repository and base branch. PR comments and reviews use the PR's own repository and branch. To request server setup or cleanup, add a [`tag:` line](#server-managed-task-tags).
 
 ## Dispatch a command
@@ -54,8 +56,6 @@ On closure, run only `abi-cli finalize`. It sends `POST /tasks/finalize` and exp
 For custom API clients, the event ID is the GitHub comment or review ID as a decimal string. Reviews also require the reviewed commit as `head_sha`. On `POST /tasks/init`, the CLI sends `new_issue_source` for issue tasks so follow-ups ignore source overrides. Its `base_branch` defaults to the repository default. Explicit `source` requires a base branch and must match any saved mapping.
 
 `POST /tasks/init` also accepts an optional `submodules` boolean for new issue and PR tasks. It defaults to `false`. See [Git submodules](client-installation.md#git-submodules).
-
-On `POST /tasks`, the optional `project_instruction` string goes before the GitHub context for that execution. See [project instructions](client-installation.md#project-instructions).
 
 ## Server-managed task tags
 

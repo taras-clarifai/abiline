@@ -29,7 +29,6 @@ Set these **repository Actions variables** under **Settings > Secrets and variab
 | `ABI_SERVER_URL` | Defaults to `http://127.0.0.1:8765`. For a remote runner, use a tunnel to loopback or an HTTPS reverse proxy. |
 | `ABI_SOURCE_REPOSITORY` | Optional default [code repository](github-workflows.md#use-a-separate-code-repository) for new issue tasks. Defaults to the repository receiving the comment. |
 | `ABI_BASE_BRANCH` | Optional base branch for new issue tasks. Defaults to the selected repository's default branch. |
-| `ABI_PROJECT_INSTRUCTION` | Optional project instructions for every issue, PR comment and review, including follow-ups. |
 | `ABI_SUBMODULES` | Set to `true` to check out submodules recursively for new tasks. Empty or `false` skips them. |
 | `ABI_TASK_TAG` | Optional default [server setup and cleanup tag](github-workflows.md#server-managed-task-tags), for example `postgres`. An issue comment can override it with a `tag:` line. |
 
@@ -46,15 +45,9 @@ The per-event examples in [workflows/](workflows/) are for [separate issue and c
 
 ### Project instructions
 
-To keep instructions in version control, replace the `ABI_PROJECT_INSTRUCTION` line under `env: &client` in `abiline.yml` with a YAML block:
+Commit an [`AGENTS.md`](https://opencode.ai/docs/rules) at the root of the code repository for standing instructions such as build commands and testing requirements. OpenCode reads it from the task worktree, even when the issue lives in a separate repository.
 
-```yaml
-      ABI_PROJECT_INSTRUCTION: |-
-        Run make test before publishing.
-        Include the test results in your reply.
-```
-
-`abi-cli init` saves this text for the current request. The default server prompts place `{{ .ProjectInstruction }}` after the triggering `{{ .UserRequest }}` and before the GitHub discussion in `{{ .TaskContext }}`. An empty value adds nothing. If you customize `issue_prompt` or `pr_prompt`, include the conditional block shown in [abiline.yaml](abiline.yaml).
+Put instructions for a single request in the triggering command, for example `@abi Add pagination and include the test results in your reply.`
 
 ### Git submodules
 

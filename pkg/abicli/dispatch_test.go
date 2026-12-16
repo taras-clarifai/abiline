@@ -165,8 +165,6 @@ func TestIssueDispatch(t *testing.T) {
 			t.Setenv("ABI_BOT_LOGIN", "abiline-bot")
 			t.Setenv("ABI_SUBMODULES", "")
 			t.Setenv("ABI_TASK_TAG", "")
-			const instruction = "Use make test.\nKeep {{ .UserRequest }} literal."
-			t.Setenv("ABI_PROJECT_INSTRUCTION", instruction+"\n")
 			dir := t.TempDir()
 			statePath := filepath.Join(dir, "state.json")
 			outputPath := filepath.Join(dir, "output")
@@ -177,7 +175,6 @@ func TestIssueDispatch(t *testing.T) {
 			if err := run(t.Context(), initArgs, &log, client); err != nil {
 				t.Fatal(err)
 			}
-			t.Setenv("ABI_PROJECT_INSTRUCTION", "")
 			info, err := os.Stat(statePath)
 			if err != nil || info.Mode().Perm() != 0600 {
 				t.Fatalf("state is not private: %v, %v", info, err)
@@ -196,19 +193,15 @@ func TestIssueDispatch(t *testing.T) {
 			}
 			body := <-submissions
 			var submitted struct {
-				Message            string          `json:"message"`
-				ProjectInstruction string          `json:"project_instruction"`
-				Context            string          `json:"context"`
-				Setup              json.RawMessage `json:"setup"`
+				Message string          `json:"message"`
+				Context string          `json:"context"`
+				Setup   json.RawMessage `json:"setup"`
 			}
 			if err := json.Unmarshal(body, &submitted); err != nil {
 				t.Fatal(err)
 			}
 			if strings.Join(strings.Fields(submitted.Message), " ") != "fix pagination" {
 				t.Errorf("message = %q", submitted.Message)
-			}
-			if submitted.ProjectInstruction != instruction {
-				t.Errorf("project instruction = %q", submitted.ProjectInstruction)
 			}
 			for _, text := range []string{"Fix API", "Visible", "description", "Earlier", "discussion"} {
 				if !strings.Contains(submitted.Context, text) {
@@ -232,7 +225,7 @@ func TestIssueDispatch(t *testing.T) {
 			if !bytes.Equal(body, <-submissions) || inits.Load() != 1 {
 				t.Fatal("replay changed the submission or reserved again")
 			}
-			for _, text := range []string{"test-key", "pagination", "Use make test"} {
+			for _, text := range []string{"test-key", "pagination", "Fix API"} {
 				if strings.Contains(log.String(), text) {
 					t.Errorf("log exposed %q", text)
 				}

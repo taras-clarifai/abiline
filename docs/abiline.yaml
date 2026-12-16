@@ -26,20 +26,15 @@ agent:
   timeout_seconds: 3600
   # Optional service variables for OpenCode only, read on each run.
   # passthrough_environment: [MY_SERVICE_URL]
-  # Optional Go templates. Both defaults place the workflow's ABI_PROJECT_INSTRUCTION
-  # between the triggering request and GitHub context when set.
+  # Optional Go templates. Both default to the triggering request followed by GitHub context.
   # issue_prompt: |-
   #   {{ .UserRequest }}
-  #   {{ if .ProjectInstruction }}
-  #   {{ .ProjectInstruction }}
-  #   {{ end }}
+  #
   #   {{ .TaskContext }}
   # Optional replacement for PR comments and reviews, including PRs created from issues.
   # pr_prompt: |-
   #   {{ .UserRequest }}
-  #   {{ if .ProjectInstruction }}
-  #   {{ .ProjectInstruction }}
-  #   {{ end }}
+  #
   #   {{ .TaskContext }}
 
 # Keep task checkouts separate from controller Git and SQLite.

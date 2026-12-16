@@ -213,22 +213,14 @@ func (s *Service) renderPrompt(execution db.GetExecutionByIDRow) (string, error)
 	if err != nil {
 		return "", errTaskData
 	}
-	var instruction string
-	if execution.ProjectInstruction != nil {
-		instruction, err = s.cipher.Open("executions", execution.ID, "project_instruction", execution.ProjectInstruction)
-		if err != nil {
-			return "", errTaskData
-		}
-	}
 	tmpl, promptErr := s.cfg.IssueTemplate, errIssuePrompt
 	if execution.TargetType == targetPull {
 		tmpl, promptErr = s.cfg.PRTemplate, errPRPrompt
 	}
 	var prompt strings.Builder
-	if err := tmpl.Execute(&prompt, struct{ UserRequest, ProjectInstruction, TaskContext string }{
-		UserRequest:        message,
-		ProjectInstruction: instruction,
-		TaskContext:        contextText,
+	if err := tmpl.Execute(&prompt, struct{ UserRequest, TaskContext string }{
+		UserRequest: message,
+		TaskContext: contextText,
 	}); err != nil {
 		return "", promptErr
 	}

@@ -211,13 +211,16 @@ func TestIntegrationSubmitReplay(t *testing.T) {
 	}
 }
 
-func TestIntegrationProjectInstruction(t *testing.T) {
+func TestIntegrationIssuePrompt(t *testing.T) {
 	service := workerFixture(t)
 	handler := service.Handler()
 	id := reserveFixture(t, handler)
 	body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
-		"event":{"type":"issue_comment","id":"100"},"message":"Fix pagination",
-		"project_instruction":"Use make test.\nKeep {{ .UserRequest }} literal.","context":"Issue discussion"}`, id)
+		"event":{"type":"issue_comment","id":"100"},"message":"Fix pagination.\nRun make test.","context":"Issue discussion"}`, id)
+	legacy := strings.Replace(body, `"context":`, `"project_instruction":"Run lint","context":`, 1)
+	if response := post(handler, "/tasks", "key", legacy); response.Code != http.StatusBadRequest {
+		t.Fatalf("unexpected status for removed field: %d", response.Code)
+	}
 	response := post(handler, "/tasks", "key", body)
 	if response.Code != http.StatusAccepted {
 		t.Fatalf("submit: %d %s", response.Code, response.Body)
@@ -231,20 +234,16 @@ func TestIntegrationProjectInstruction(t *testing.T) {
 		t.Fatal(err)
 	}
 	prompt, err := service.renderPrompt(execution)
-	const want = "Fix pagination\n\nUse make test.\nKeep {{ .UserRequest }} literal.\n\nIssue discussion"
+	const want = "Fix pagination.\nRun make test.\n\nIssue discussion"
 	if err != nil || prompt != want {
 		t.Fatalf("prompt = %q, want %q (%v)", prompt, want, err)
 	}
 	service.cfg.IssueTemplate = template.Must(template.New("issue").Parse(
-		"Request: {{ .UserRequest }}\nProject: {{ .ProjectInstruction }}\nDiscussion: {{ .TaskContext }}"))
+		"Request: {{ .UserRequest }}\nDiscussion: {{ .TaskContext }}"))
 	prompt, err = service.renderPrompt(execution)
-	const custom = "Request: Fix pagination\nProject: Use make test.\nKeep {{ .UserRequest }} literal.\nDiscussion: Issue discussion"
+	const custom = "Request: Fix pagination.\nRun make test.\nDiscussion: Issue discussion"
 	if err != nil || prompt != custom {
 		t.Fatalf("custom prompt = %q, want %q (%v)", prompt, custom, err)
-	}
-	changed := strings.Replace(body, "Use make test", "Run lint", 1)
-	if response := post(handler, "/tasks", "key", changed); response.Code != http.StatusConflict {
-		t.Fatalf("replayed with a different project instruction: %d", response.Code)
 	}
 }
 
