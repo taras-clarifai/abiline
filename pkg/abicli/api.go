@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -92,12 +94,24 @@ func (a *api) finalize(ctx context.Context, t common.Target, reason string) erro
 }
 
 type responseError struct {
-	path   string
-	status int
+	path       string
+	status     int
+	retryAfter string
 }
 
 func (e responseError) Error() string {
 	return fmt.Sprintf("POST %s: HTTP %d %s", e.path, e.status, http.StatusText(e.status))
+}
+
+func retryAfter(value string) time.Duration {
+	seconds, err := strconv.ParseUint(value, 10, 32)
+	if err == nil || errors.Is(err, strconv.ErrRange) {
+		return time.Duration(seconds) * time.Second
+	}
+	if date, err := http.ParseTime(value); err == nil {
+		return time.Until(date)
+	}
+	return 0
 }
 
 func (a *api) post(ctx context.Context, path string, body []byte, accepted ...int) ([]byte, error) {
@@ -112,10 +126,14 @@ func (a *api) post(ctx context.Context, path string, body []byte, accepted ...in
 		if !ok || status.status != http.StatusTooManyRequests || attempt == maxRetries {
 			return reply, err
 		}
+		delay := max(delays.Duration(), retryAfter(status.retryAfter))
+		if delay > time.Minute {
+			return reply, err
+		}
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("POST %s: %w", path, ctx.Err())
-		case <-time.After(delays.Duration()):
+		case <-time.After(delay + rand.N(time.Second)):
 		}
 	}
 }
@@ -140,8 +158,9 @@ func (a *api) postOnce(ctx context.Context, path string, body []byte, accepted [
 		http.StatusText(reply.StatusCode), time.Since(start).Round(time.Millisecond), reply.Header.Get("X-Request-ID"))
 	if !slices.Contains(accepted, reply.StatusCode) {
 		return nil, responseError{
-			path:   path,
-			status: reply.StatusCode,
+			path:       path,
+			status:     reply.StatusCode,
+			retryAfter: reply.Header.Get("Retry-After"),
 		}
 	}
 	const responseLimit = 4 << 10

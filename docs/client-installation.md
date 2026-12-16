@@ -2,7 +2,7 @@
 
 The client uses `abi-cli` and GitHub Actions to send requests to the [Abiline server](server-installation.md). The job ends once the server accepts the request. The runner needs neither OpenCode nor a model provider key.
 
-If the Abiline server returns HTTP 429, `abi-cli` retries the request up to five times, waiting 1, 2, 4, 8 and 16 seconds between attempts. When the task queue is full, the server returns HTTP 409 and `abi-cli` reports the failure without retrying.
+If the Abiline server returns HTTP 429, `abi-cli` retries up to five times. Each retry waits for the longer of the exponential delay (1, 2, 4, 8 or 16 seconds) and `Retry-After`, plus up to one second of random jitter. If `Retry-After` exceeds one minute, the CLI reports the failure instead of retrying. When the task queue is full, the server returns HTTP 409 and `abi-cli` reports the failure without retrying.
 
 ## 1. Install `abi-cli`
 
