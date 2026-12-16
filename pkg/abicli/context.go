@@ -26,7 +26,11 @@ var errGitHubToken = errors.New("ABI_GH_TOKEN is required to collect GitHub cont
 func issueContext(ctx context.Context, gh *github.Client, t trigger, issue *github.Issue, log io.Writer) (string, error) {
 	var text strings.Builder
 	writeHeader(&text, "Issue", t.target, issue.GetTitle(), issue.GetHTMLURL(), issue.GetUser(), issue.Labels)
-	fmt.Fprintf(&text, "\nDescription:\n%s\n", contextField(issue.GetBody()))
+	if t.event.Type == common.EventIssueOpened {
+		return strings.TrimSpace(text.String()), nil
+	}
+	description, _, _ := mention.ParseIssueBody(issue.GetBody(), t.bot)
+	fmt.Fprintf(&text, "\nDescription:\n%s\n", clipText(description, fieldLimit))
 	discussion, err := discussionContext(ctx, gh, t)
 	if err != nil {
 		return "", err

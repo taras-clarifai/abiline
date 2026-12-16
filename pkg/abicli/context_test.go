@@ -15,6 +15,32 @@ import (
 	"gitlab.com/intmaker/abiline/pkg/common"
 )
 
+func TestIssueStartFollowupContext(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "[]")
+	}))
+	defer server.Close()
+	tr := trigger{
+		bot: "abi",
+		target: common.Target{
+			Repository: "owner/repo",
+			Type:       targetIssue,
+			Number:     42,
+		},
+	}
+	for _, description := range []string{"", "Fix pagination"} {
+		issue := &github.Issue{
+			Title: new("Fix API"),
+			Body:  new("@abi task-start\nabi-tag: db\n" + description),
+		}
+		content, err := issueContext(t.Context(), githubTestClient(t, server.URL), tr, issue, io.Discard)
+		if err != nil || strings.Contains(content, "task-start") || strings.Contains(content, "abi-tag:") ||
+			!strings.Contains(content, description) || strings.Count(content, "Fix API") != 1 {
+			t.Errorf("unexpected follow-up context: %q (%v)", content, err)
+		}
+	}
+}
+
 func TestDiscussionUsesRecentPagesBeforeTrigger(t *testing.T) {
 	start := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	var requests atomic.Int32

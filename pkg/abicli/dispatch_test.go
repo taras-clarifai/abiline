@@ -209,6 +209,65 @@ func TestRestartDispatch(t *testing.T) {
 	}
 }
 
+func TestIssueOpenedDispatch(t *testing.T) {
+	for _, tt := range []struct {
+		body    string
+		message string
+	}{
+		{"@helper task-start", "Fix API"},
+		{"  @helper task-start  ", "Fix API"},
+		{"@helper task-start\nFix pagination", "Fix pagination"},
+		{"Fix pagination\r\n@HELPER\tTASK-START  \r\nAdd tests", "Fix pagination\r\nAdd tests"},
+		{"Fix pagination\n@helper task-start", "Fix pagination"},
+		{"@helper task-start now", ""},
+		{"Example: @helper task-start", ""},
+		{"@helper task-stop", ""},
+		{"@abi task-start", ""},
+		{"@helper task-start\n@helper task-start", ""},
+		{"> @helper task-start", ""},
+		{"```\n@helper task-start\n```", ""},
+		{"    @helper task-start", ""},
+		{"<!--\n@helper task-start\n-->", ""},
+		{"<details>\n\n@helper task-start\n\n</details>", ""},
+		{"<details>\n\nabi-tag: db\n\n</details>\n\n@helper task-start", "Fix API"},
+		{"@helper task-start <!-- example -->", ""},
+	} {
+		t.Run(tt.body, func(t *testing.T) {
+			setEvent(t, "issues", fmt.Sprintf(`{"action":"opened","repository":{"full_name":"a/b"},
+				"issue":{"id":123,"number":42,"title":"Fix API","body":%q,"user":{"login":"alice"}}}`, tt.body))
+			event, err := readEvent()
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, err := resolveDispatch(t.Context(), event, initOptions{bot: "helper"}, nil, io.Discard)
+			if err != nil || d.message != tt.message || d.control != "" || (d.event.ID == "") != (tt.message == "") || len(d.directives.Tags) != 0 {
+				t.Fatalf("message=%q control=%q event=%+v tags=%v err=%v", d.message, d.control, d.event, d.directives.Tags, err)
+			}
+		})
+	}
+}
+
+func TestIssueOpenedEligibility(t *testing.T) {
+	for _, tt := range []struct {
+		action  string
+		fields  string
+		wantErr error
+	}{
+		{"edited", `"id":123`, errInvalidEvent},
+		{"reopened", `"id":123`, errInvalidEvent},
+		{"opened", `"id":123,"pull_request":{}`, errInvalidEvent},
+		{"opened", `"id":0`, errInvalidEvent},
+		{"opened", `"id":123`, nil},
+	} {
+		setEvent(t, "issues", fmt.Sprintf(`{"action":%q,"repository":{"full_name":"a/b"},
+			"issue":{%s,"number":42,"title":"Fix API","body":"@abi task-start","user":{"login":"robot","type":"Bot"}}}`, tt.action, tt.fields))
+		err := Run(t.Context(), []string{"init", "--state", filepath.Join(t.TempDir(), "state")}, io.Discard)
+		if !errors.Is(err, tt.wantErr) {
+			t.Errorf("%s %s: got %v, want %v", tt.action, tt.fields, err, tt.wantErr)
+		}
+	}
+}
+
 func TestIssueDispatch(t *testing.T) {
 	const eventFormat = `{
 	  "action":"created","repository":{"full_name":"owner/repo","default_branch":"main"},
@@ -519,6 +578,7 @@ func TestIssueDirectivesRequireStandalonePlainText(t *testing.T) {
 func TestIssueDispatchSkipsWithoutCredentials(t *testing.T) {
 	tests := []struct{ author, body string }{
 		{"alice", "thanks @abi"},
+		{"alice", "abi-repo: org/code\n@abi do work\nabi-tag: postgres"},
 		{"alice", "@abigail do work"},
 		{"alice", "<details>@abi hidden</details>"},
 		{"alice", "@abi <!-- empty -->"},

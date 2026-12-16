@@ -21,10 +21,18 @@ type Directives struct {
 	Tags  []string
 }
 
-func splitIssueDirectives(body string) (string, Directives) {
+func splitIssueLines(body, bot string) (string, Directives, int) {
 	var directives Directives
-	if !strings.Contains(body, "\nabi-repo:") && !strings.Contains(body, "\nabi-tag:") {
-		return body, directives
+	var starts int
+	// Markdown paragraphs can occur inside HTML elements after a blank line.
+	var visible []bool
+	if bot != "" && strings.Contains(body, "<") {
+		visible = make([]bool, len(body))
+		for start, end := range visibleText(body) {
+			for i := start; i < end; i++ {
+				visible[i] = true
+			}
+		}
 	}
 	document := markdownParser.Parse(text.NewReader([]byte(body)))
 	var message strings.Builder
@@ -39,19 +47,25 @@ func splitIssueDirectives(body string) (string, Directives) {
 				continue
 			}
 			start := line.Segment.Start
-			if start == 0 || body[start-1] != '\n' {
+			if start < keptFrom || start >= len(body) || visible != nil && !visible[start] {
+				continue
+			}
+			// Up to three leading spaces are Markdown paragraph indentation.
+			for start > 0 && body[start-1] == ' ' && line.Segment.Start-start < 3 {
+				start--
+			}
+			if start == 0 && bot == "" || start > 0 && body[start-1] != '\n' {
 				continue
 			}
 			raw, rest, _ := strings.Cut(body[start:], "\n")
 			key, value, ok := strings.Cut(raw, ":")
-			if !ok {
-				continue
-			}
-			switch key {
-			case "abi-repo":
+			switch {
+			case ok && key == "abi-repo":
 				directives.Repos = append(directives.Repos, strings.TrimSpace(value))
-			case "abi-tag":
+			case ok && key == "abi-tag":
 				directives.Tags = append(directives.Tags, strings.TrimSpace(value))
+			case bot != "" && taskCommand(raw, bot) == "start":
+				starts++
 			default:
 				continue
 			}
@@ -60,7 +74,7 @@ func splitIssueDirectives(body string) (string, Directives) {
 		}
 	}
 	message.WriteString(body[keptFrom:])
-	return message.String(), directives
+	return message.String(), directives, starts
 }
 
 // Mask literal angle brackets for the HTML tokenizer while keeping the original byte offsets.

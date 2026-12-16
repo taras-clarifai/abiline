@@ -8,6 +8,22 @@ Start a new issue comment, PR comment or formal review body with `@abi` followed
 
 To follow up, post a new command on the issue or its linked PR. For example, submit a review with inline comments and the review body `@abi Address my inline comments and run the API tests.`
 
+## Start a task when opening an issue
+
+Put `@abi task-start` on a line by itself anywhere in the new issue description. For example:
+
+```text
+Add pagination to the users endpoint and test the last page.
+
+@abi task-start
+abi-repo: my-org/backend
+abi-tag: postgres
+```
+
+The CLI uses the description as the request after removing the trigger and optional `abi-repo:` and `abi-tag:` lines. If no request text remains, it uses the issue title. Include exactly one trigger line. Matching ignores case and surrounding whitespace. Quotes, code examples, hidden HTML and lines with extra text do not trigger work.
+
+Only opening the issue triggers this command. To start work on an existing issue, post a new `@abi` comment. Update the server, `abi-cli` and the issue workflow together. If you customize the mention, match `--bot` to the server's `control_bot` and update the workflow filter.
+
 ## Control a task
 
 Task controls require the `task-` prefix. Unprefixed mentions such as `@abi finish` are ordinary work requests.
@@ -36,13 +52,14 @@ The standard workflows handle all the events below. The per-event examples are f
 
 | Standalone example | GitHub event | Behavior |
 |---|---|---|
+| [issue-comment.yml](workflows/issue-comment.yml) | `issues.opened` | Starts a task for an allowed issue author with a standalone `@abi task-start` line. |
 | [issue-comment.yml](workflows/issue-comment.yml) | `issue_comment.created` on an issue | Starts or continues an issue task. |
 | [pr-comment.yml](workflows/pr-comment.yml) | `issue_comment.created` on a PR | Continues the linked task or starts one on a writable branch in the same repository. |
 | [pr-review.yml](workflows/pr-review.yml) + [pr-review-dispatch.yml](workflows/pr-review-dispatch.yml) | `pull_request_review.submitted` then `workflow_run.completed` | Accepts `COMMENTED` and current `CHANGES_REQUESTED` reviews of the current head. Dismissed and superseded reviews cannot trigger an update. |
 | [issue-closed.yml](workflows/issue-closed.yml) | `issues.closed` | Finalizes the task without a mention. |
 | [pr-closed.yml](workflows/pr-closed.yml) | `pull_request_target.closed` | Finalizes the task on closure or merge without a mention. |
 
-Opening or assigning an issue or PR, editing a comment, posting an inline comment alone or approving a PR does not start work. Fork PRs are unsupported.
+Editing or reopening an issue, opening a PR, assigning an issue or PR, editing a comment, posting an inline comment alone or approving a PR does not start work. Fork PRs are unsupported.
 
 See [why a PR review takes two runs](client-installation.md#why-a-pr-review-takes-two-runs) for the handoff between the GitHub-hosted and trusted runners.
 
@@ -50,7 +67,7 @@ See [why a PR review takes two runs](client-installation.md#why-a-pr-review-take
 
 If issues and code live in different repositories, configure the `abi` environment, runner access and variables in both. Use the [standalone examples](#supported-events) instead of the standard pair: install `issue-comment.yml` and `issue-closed.yml` in the issue repository, and `pr-comment.yml`, `pr-review.yml`, `pr-review-dispatch.yml` and `pr-closed.yml` in the code repository.
 
-To override `ABI_SOURCE_REPOSITORY`, put `abi-repo: owner/repo` on its own unindented line in the issue comment that starts the task:
+To override `ABI_SOURCE_REPOSITORY`, put `abi-repo: owner/repo` on its own unindented line in the issue description or comment that starts the task:
 
 ```text
 @abi Add pagination to the users endpoint
@@ -66,7 +83,7 @@ Invalid or repeated `abi-repo:` lines block new tasks. Follow-ups use the saved 
 
 ## Dispatch a command
 
-`abi-cli` takes the text after `@abi` as the request. It collects the description, prior discussion and, for PRs, reviews, inline comments and changed file names. This context excludes the triggering body but includes its inline comments. The CLI strips HTML comments and elements with their contents, preserving Markdown code and autolinks. Use backticks or code blocks around code containing angle brackets.
+For comments and reviews, `abi-cli` takes the text after `@abi` as the request. It collects the description, prior discussion and, for PRs, reviews, inline comments and changed file names. This context excludes the triggering body but includes its inline comments. The CLI strips HTML comments and elements with their contents, preserving Markdown code and autolinks. Use backticks or code blocks around code containing angle brackets.
 
 When adapting the examples, keep these steps in the same job and use a private temporary directory for `ABI_WORKDIR`. Pass the protected `ABI_AGENT_API_KEY` secret to each `abi-cli` step, including finalization:
 
@@ -75,7 +92,7 @@ When adapting the examples, keep these steps in the same job and use a private t
 
 On closure, run only `abi-cli finalize`. It sends `POST /tasks/finalize` and expects `202` for tracked tasks, including duplicate closures, or `204` for untracked targets. It also accepts `pull_request.closed` from a trusted caller.
 
-For custom API clients, the event ID is the GitHub comment or review ID as a decimal string. Reviews also require the reviewed commit as `head_sha`. On `POST /tasks/init`, the CLI sends `new_issue_source` for issue tasks so follow-ups ignore source overrides. Its `base_branch` defaults to the repository default. Explicit `source` requires a base branch and must match any saved mapping.
+For custom API clients, the event ID is the GitHub issue, comment or review ID as a decimal string. For `issues.opened`, use event type `issue_opened` with `issue.id` as the event ID and `issue.number` as the target number. Reviews also require the reviewed commit as `head_sha`. On `POST /tasks/init`, the CLI sends `new_issue_source` for issue tasks so follow-ups ignore source overrides. Its `base_branch` defaults to the repository default. Explicit `source` requires a base branch and must match any saved mapping.
 
 `POST /tasks/init` also accepts an optional `submodules` boolean for new issue and PR tasks. It defaults to `false`. See [Git submodules](client-installation.md#git-submodules).
 

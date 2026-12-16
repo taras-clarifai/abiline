@@ -34,7 +34,15 @@ func (s *Service) acknowledgeSubmission(ctx context.Context, target common.Targe
 	if target.Type == targetPull {
 		s.postFeedback(ctx, target, workingReply)
 	}
-	if event.Type == eventIssueComment {
+	switch event.Type {
+	case common.EventIssueOpened:
+		owner, repo, _ := strings.Cut(target.Repository, "/")
+		ctx, cancel := context.WithTimeout(ctx, feedbackTimeout)
+		defer cancel()
+		if _, _, err := s.reactions.Reactions.CreateIssueReaction(ctx, owner, repo, target.Number, "eyes"); err != nil {
+			s.logError(ctx, "could not react to triggering issue", err)
+		}
+	case eventIssueComment:
 		s.reactToComment(ctx, target.Repository, event.ID)
 	}
 }

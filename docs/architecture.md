@@ -28,15 +28,15 @@ flowchart TB
         Local --> Work
         Hooks --> Work
     end
-    GH -->|"Comments, reviews and closures"| CI
+    GH -->|"New issues, comments, reviews and closures"| CI
     Server -->|"Verify events and publish results"| GH
     Git <-->|"Fetch and push"| GH
     Agent -->|"Authenticated requests"| Provider["Model provider"]
 ```
 
-## From comment to queue
+## From request to queue
 
-The [GitHub workflow](github-workflows.md) filters comments and reviews by author and mention. `abi-cli` collects the request and discussion context, then calls `POST /tasks/init`. The shared API key authenticates the client. The controller independently fetches the GitHub comment or review to verify the target and author.
+The [GitHub workflow](github-workflows.md) filters new issues, comments and reviews by author and mention. `abi-cli` collects the request and discussion context, then calls `POST /tasks/init`. The shared API key authenticates the client. The controller independently fetches the GitHub issue, comment or review to verify the target and author.
 
 The controller checks the optional [task tag](server-installation.md#task-tags) against the resolved source repository. The first reservation records the tag and whether it requires setup and cleanup. The commands live only in server configuration. The workflow submits the request and context to `POST /tasks`. The controller encrypts sensitive fields and queues the execution in SQLite before returning `202 Accepted`. An identical retry returns the original execution ID.
 

@@ -29,10 +29,10 @@ Set these **repository Actions variables** under **Settings > Secrets and variab
 | `ABI_ALLOWED_USERS` | Required. Space-separated GitHub logins, for example `alice bob`. Set this at repository level so GitHub can check it before assigning a runner. |
 | `ABI_BOT_LOGIN` | Login of the account that posts results, if different from `abi`. The CLI ignores this account and GitHub `Bot` users to prevent reply loops. |
 | `ABI_SERVER_URL` | Defaults to `http://127.0.0.1:8765`. For a remote runner, use a tunnel to loopback or an HTTPS reverse proxy. |
-| `ABI_SOURCE_REPOSITORY` | Optional default [code repository](github-workflows.md#use-a-separate-code-repository) for new issue tasks. Defaults to the repository receiving the comment. |
+| `ABI_SOURCE_REPOSITORY` | Optional default [code repository](github-workflows.md#use-a-separate-code-repository) for new issue tasks. Defaults to the repository containing the issue. |
 | `ABI_BASE_BRANCH` | Optional base branch for new issue tasks. Defaults to the selected repository's default branch. |
 | `ABI_SUBMODULES` | Set to `true` to check out submodules recursively for new tasks. Empty or `false` skips them. |
-| `ABI_TASK_TAG` | Optional default [server setup and cleanup tag](github-workflows.md#server-managed-task-tags), for example `postgres`. An issue comment can override it with an `abi-tag:` line. |
+| `ABI_TASK_TAG` | Optional default [server setup and cleanup tag](github-workflows.md#server-managed-task-tags), for example `postgres`. An issue description or comment can override it with an `abi-tag:` line. |
 
 Match `ABI_ALLOWED_USERS` to `allowed_usernames` in the [server configuration](abiline.yaml). Both checks ignore case and match whole logins. An empty workflow list blocks all requests for work; an empty server list allows any verified author. Closure events do not require a mention or an allowed author.
 
@@ -40,7 +40,7 @@ Match `ABI_ALLOWED_USERS` to `allowed_usernames` in the [server configuration](a
 
 Copy these two files into `.github/workflows/` in your repository and commit them to the default branch. With the runner, environment and variables above, neither file needs editing.
 
-- [abiline.yml](workflows/abiline.yml) handles issue and PR comments, dispatches captured reviews and finalizes tasks when issues or PRs close.
+- [abiline.yml](workflows/abiline.yml) handles [new issues](github-workflows.md#start-a-task-when-opening-an-issue), issue and PR comments, dispatches captured reviews and finalizes tasks when issues or PRs close.
 - [abiline-review.yml](workflows/abiline-review.yml) lets you put a command in the body of a formal PR review. You can omit it if you only send commands in ordinary comments.
 
 The per-event examples in [workflows/](workflows/) are for [separate issue and code repositories](github-workflows.md#use-a-separate-code-repository). Installing them alongside the standard workflows would handle the same events twice. For multiple repositories, you can [share the dispatch workflow across an organization](github-workflows.md#share-a-workflow-across-an-organization).

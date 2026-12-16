@@ -134,6 +134,10 @@ func (s *Service) verifyTaskTarget(ctx context.Context, task db.Task) error {
 	if err := s.verifyOriginIssue(ctx, task); err != nil {
 		return err
 	}
+	return s.verifyTaskPull(ctx, task)
+}
+
+func (s *Service) verifyTaskPull(ctx context.Context, task db.Task) error {
 	if !task.PullNumber.Valid {
 		return nil
 	}

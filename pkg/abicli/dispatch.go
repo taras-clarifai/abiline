@@ -184,15 +184,15 @@ func resolveDispatch(ctx context.Context, event githubEvent, options initOptions
 		fmt.Fprintln(log, "Skipped:", reason)
 		return resolvedDispatch{}, nil
 	}
-	if resolved.message == "" && resolved.event.Type == issueCommentEvent {
+	if len(resolved.message) > common.MaxGitHubMessageBytes {
+		return resolved, errCommandSize
+	}
+	if resolved.event.Type == common.EventIssueOpened || resolved.message == "" && resolved.event.Type == issueCommentEvent {
 		return resolved, nil
 	}
 	resolved.github, err = githubClient(gh)
 	if err != nil {
 		return resolved, err
-	}
-	if len(resolved.message) > common.MaxGitHubMessageBytes {
-		return resolved, errCommandSize
 	}
 	if resolved.target.Type == targetIssue {
 		return resolved, nil

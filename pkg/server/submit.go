@@ -61,10 +61,7 @@ func (s *Service) submit(ctx context.Context, request common.SubmitRequest) (com
 		s.logger.DebugContext(ctx, "reusing execution receipt")
 		return reply, nil
 	}
-	validationErr := s.verifyTaskTarget(ctx, task)
-	if validationErr == nil {
-		validationErr = s.verifyTrigger(ctx, request.Target, request.Event, task.PublishedSha)
-	}
+	validationErr := s.verifySubmission(ctx, task, request)
 	if validationErr != nil {
 		reply, err = findReceipt(ctx, s.store.Queries, request, digest)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -86,6 +83,19 @@ func (s *Service) submit(ctx context.Context, request common.SubmitRequest) (com
 		s.acknowledgeSubmission(ctx, request.Target, request.Event)
 	}
 	return reply, err
+}
+
+func (s *Service) verifySubmission(ctx context.Context, task db.Task, request common.SubmitRequest) error {
+	if request.Target.Type == targetIssue {
+		if err := s.verifyIssueTrigger(ctx, request.Target, request.Event, request.Message); err != nil {
+			return err
+		}
+		return s.verifyTaskPull(ctx, task)
+	}
+	if err := s.verifyTaskTarget(ctx, task); err != nil {
+		return err
+	}
+	return s.verifyTrigger(ctx, request.Target, request.Event, task.PublishedSha)
 }
 
 func (s *Service) submissionDigest(request common.SubmitRequest) ([]byte, error) {
@@ -167,7 +177,8 @@ func (s *Service) acceptingTask(ctx context.Context, q *db.Queries, request comm
 	if err := s.checkTaskAdmission(ctx, q, task); err != nil {
 		return task, err
 	}
-	if !task.InitializedAt.Valid && (task.InitialEventType != request.Event.Type || task.InitialEventID != request.Event.ID) {
+	if (!task.InitializedAt.Valid || request.Event.Type == common.EventIssueOpened) &&
+		(task.InitialEventType != request.Event.Type || task.InitialEventID != request.Event.ID) {
 		return task, errConflict
 	}
 	return task, nil

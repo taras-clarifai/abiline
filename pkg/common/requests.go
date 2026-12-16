@@ -6,6 +6,8 @@ type Target struct {
 	Number     int    `json:"number"`
 }
 
+const EventIssueOpened = "issue_opened"
+
 type TriggerEvent struct {
 	Type    string `json:"type"`
 	ID      string `json:"id"`

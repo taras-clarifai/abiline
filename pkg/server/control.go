@@ -82,6 +82,9 @@ func (s *Service) controlTarget(ctx context.Context, request common.ControlReque
 }
 
 func validControl(request common.ControlRequest) bool {
+	if request.Event.Type == common.EventIssueOpened {
+		return false
+	}
 	switch request.Command {
 	case common.ControlStatus, common.ControlStop, common.ControlFinish:
 		return request.Message == "" && request.Context == ""

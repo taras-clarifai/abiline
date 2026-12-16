@@ -59,6 +59,8 @@ type trigger struct {
 
 func (e githubEvent) trigger(name, bot string) (trigger, error) {
 	switch name {
+	case "issues":
+		return e.issueOpened(bot)
 	case issueCommentEvent:
 		return e.issueComment(bot)
 	case pullReviewEvent:
@@ -67,6 +69,30 @@ func (e githubEvent) trigger(name, bot string) (trigger, error) {
 		}
 	}
 	return trigger{}, errInvalidEvent
+}
+
+func (e githubEvent) issueOpened(bot string) (trigger, error) {
+	t := common.Target{
+		Repository: e.Repository.GetFullName(),
+		Type:       targetIssue,
+		Number:     e.Issue.GetNumber(),
+	}
+	if e.Action != "opened" || !validTarget(t) || e.Issue.IsPullRequest() ||
+		e.Issue.GetID() <= 0 || e.Issue.GetUser().GetLogin() == "" {
+		return trigger{}, errInvalidEvent
+	}
+	message, directives := mention.ParseIssueStart(e.Issue.GetBody(), e.Issue.GetTitle(), bot)
+	return trigger{
+		bot:    bot,
+		target: t,
+		event: common.TriggerEvent{
+			Type: common.EventIssueOpened,
+			ID:   strconv.FormatInt(e.Issue.GetID(), 10),
+		},
+		author:     e.Issue.GetUser(),
+		message:    message,
+		directives: directives,
+	}, nil
 }
 
 func (e githubEvent) issueComment(bot string) (trigger, error) {

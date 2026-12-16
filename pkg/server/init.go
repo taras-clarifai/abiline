@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
+	"gitlab.com/intmaker/abiline/pkg/mention"
 )
 
 const (
@@ -45,6 +46,7 @@ func validTriggerEvent(e common.TriggerEvent, t common.Target) bool {
 	id, err := strconv.ParseInt(e.ID, 10, 64)
 	return err == nil && id > 0 && strconv.FormatInt(id, 10) == e.ID &&
 		(e.Type == eventIssueComment && e.HeadSHA == "" ||
+			e.Type == common.EventIssueOpened && t.Type == targetIssue && e.HeadSHA == "" ||
 			e.Type == eventPullReview && t.Type == targetPull && commitSHA.MatchString(e.HeadSHA))
 }
 
@@ -100,10 +102,7 @@ func (s *Service) reserve(ctx context.Context, request common.InitRequest) (comm
 	if source != nil && (request.NewIssueSource != nil || !validateIssueSource(source, false)) {
 		return common.InitResponse{}, errInvalidRequest
 	}
-	if err := s.verifyIssueState(ctx, t.Repository, t.Number, "open"); err != nil {
-		return common.InitResponse{}, err
-	}
-	if _, err := s.verifiedComment(ctx, t, request.Event); err != nil {
+	if err := s.verifyIssueTrigger(ctx, t, request.Event, ""); err != nil {
 		return common.InitResponse{}, err
 	}
 
@@ -203,6 +202,10 @@ func (s *Service) existingReservation(ctx context.Context, request common.InitRe
 	if !task.InitializedAt.Valid || pull != nil && !matchesCurrentPull(task, pull) {
 		return common.InitResponse{}, errConflict
 	}
+	if request.Event.Type == common.EventIssueOpened &&
+		(task.InitialEventType != request.Event.Type || task.InitialEventID != request.Event.ID) {
+		return common.InitResponse{}, errConflict
+	}
 	source := request.Source
 	if source != nil && (source.Repository != task.SourceRepository || source.BaseBranch != task.BaseBranch) {
 		return common.InitResponse{}, errConflict
@@ -225,17 +228,44 @@ func (s *Service) verifyOriginIssue(ctx context.Context, task db.Task) error {
 }
 
 func (s *Service) verifyIssueState(ctx context.Context, repository string, number int, state string) error {
+	_, err := s.verifiedIssue(ctx, repository, number, state)
+	return err
+}
+
+func (s *Service) verifiedIssue(ctx context.Context, repository string, number int, state string) (*github.Issue, error) {
 	s.logger.DebugContext(ctx, "checking issue state", "expected_state", state)
 	owner, repo, _ := strings.Cut(repository, "/")
 	issue, response, err := s.github.Issues.Get(ctx, owner, repo, number)
 	if err != nil {
-		return s.githubValidationError(ctx, "get issue", response, err)
+		return nil, s.githubValidationError(ctx, "get issue", response, err)
 	}
 	if issue.GetNumber() != number || issue.IsPullRequest() {
-		return errNotFound
+		return nil, errNotFound
 	}
 	if issue.GetState() != state {
-		return errConflict
+		return nil, errConflict
+	}
+	return issue, nil
+}
+
+func (s *Service) verifyIssueTrigger(ctx context.Context, t common.Target, event common.TriggerEvent, message string) error {
+	issue, err := s.verifiedIssue(ctx, t.Repository, t.Number, "open")
+	if err != nil {
+		return err
+	}
+	if event.Type == eventIssueComment {
+		_, err := s.verifiedComment(ctx, t, event)
+		return err
+	}
+	if strconv.FormatInt(issue.GetID(), 10) != event.ID {
+		return errInvalidRequest
+	}
+	if err := s.authorize(issue.GetUser().GetLogin()); err != nil {
+		return err
+	}
+	request, _ := mention.ParseIssueStart(issue.GetBody(), issue.GetTitle(), s.cfg.ControlBot)
+	if request == "" || message != "" && message != request {
+		return errInvalidRequest
 	}
 	return nil
 }

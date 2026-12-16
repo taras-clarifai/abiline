@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/google/go-github/v93/github"
+	"gitlab.com/intmaker/abiline/pkg/abicli"
 	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
 	"gitlab.com/intmaker/abiline/pkg/runner"
@@ -93,6 +94,111 @@ func TestIntegrationReserveIssue(t *testing.T) {
 	response := post(openHandler, "/tasks/init", "key", strings.Replace(initIssue, `"100"`, `"101"`, 1))
 	if response.Code != 200 {
 		t.Fatalf("empty allowlist rejected a verified author: %s", response.Body)
+	}
+}
+
+func TestIntegrationIssueOpened(t *testing.T) {
+	const issue = `{"id":9007199254740993,"number":42,"state":"open","user":{"login":"Maintainer"},
+		"title":"Fix API","body":"abi-repo: owner/backend\nFix pagination\n@abi task-start\nAdd tests\nabi-tag: db"}`
+	var reactions atomic.Int32
+	service, store, _ := newIssueFixture(t, []string{"maintainer"}, func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/repos/owner/tracker/issues/42":
+			fmt.Fprint(w, issue)
+		case "/repos/owner/tracker/issues/42/reactions":
+			reactions.Add(1)
+			fmt.Fprint(w, `{}`)
+		default:
+			return false
+		}
+		return true
+	})
+	service.cfg.MaxConcurrent = 1
+	service.cfg.IssueTemplate = template.Must(template.New("issue").Parse(defaultPrompt))
+	service.cfg.TaskTags = map[string]TaskTagConfig{
+		"db": {Setup: []string{"/bin/true"}},
+	}
+	server := httptest.NewServer(service.Handler())
+	defer server.Close()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "event.json")
+	payload := `{"action":"opened","repository":{"full_name":"owner/tracker"},"issue":` + issue + `}`
+	if err := os.WriteFile(path, []byte(payload), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GITHUB_EVENT_NAME", "issues")
+	t.Setenv("GITHUB_EVENT_PATH", path)
+	t.Setenv("GITHUB_OUTPUT", filepath.Join(dir, "output"))
+	t.Setenv("ABI_SERVER_URL", server.URL)
+	t.Setenv("ABI_AGENT_API_KEY", "key")
+	t.Setenv("ABI_GH_TOKEN", "")
+	state := filepath.Join(dir, "state.json")
+	if err := abicli.Run(t.Context(), []string{"init", "--state", state, "--base", "main"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := store.ListUnresolvedReservations(t.Context())
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("got %d pending reservations (%v)", len(pending), err)
+	}
+	const target = `"target":{"repository":"owner/tracker","type":"issue","number":42},"event":{"type":"issue_opened","id":"9007199254740993"}`
+	changed := fmt.Sprintf(`{"task_id":%q,%s,"message":"different request"}`, pending[0].ID, target)
+	if got := post(service.Handler(), "/tasks", "key", changed); got.Code != http.StatusBadRequest {
+		t.Fatalf("changed issue request: %d %s", got.Code, got.Body)
+	}
+	if got := post(service.Handler(), "/tasks/control", "key", `{`+target+`,"command":"stop"}`); got.Code != http.StatusBadRequest {
+		t.Fatalf("issue origin as control: %d %s", got.Code, got.Body)
+	}
+	for range 2 {
+		if err := abicli.Run(t.Context(), []string{"submit", "--state", state}, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if reactions.Load() != 1 {
+		t.Fatalf("got %d reactions for one issue", reactions.Load())
+	}
+	claim, err := service.claim(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := store.GetTaskByID(t.Context(), claim.TaskID)
+	if err != nil || task.SourceRepository != "owner/backend" || task.Tag != "db" ||
+		task.InitialEventType != "issue_opened" || task.InitialEventID != "9007199254740993" {
+		t.Fatalf("unexpected issue reservation: %s %s %s %s (%v)", task.SourceRepository, task.Tag, task.InitialEventType, task.InitialEventID, err)
+	}
+	execution, err := store.GetExecutionByID(t.Context(), claim.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt, err := service.renderPrompt(execution)
+	if err != nil || !strings.HasPrefix(prompt, "Fix pagination\nAdd tests\n\nIssue: owner/tracker#42\nTitle: Fix API") ||
+		strings.Count(prompt, "Fix pagination") != 1 || strings.Contains(prompt, "task-start") || strings.Contains(prompt, "abi-") {
+		t.Fatalf("prompt = %q (%v)", prompt, err)
+	}
+}
+
+func TestIntegrationIssueOpenedVerification(t *testing.T) {
+	const init = `{"target":{"repository":"owner/tracker","type":"issue","number":42},
+		"source":{"repository":"owner/backend","base_branch":"main"},"event":{"type":"issue_opened","id":"500"}}`
+	for _, tt := range []struct {
+		author string
+		body   string
+		id     int
+		status int
+	}{
+		{"other", "@abi task-start", 500, 403},
+		{"maintainer", "Example: @abi task-start", 500, 400},
+		{"maintainer", "@abi task-start", 501, 400},
+	} {
+		service, _, _ := newIssueFixture(t, []string{"maintainer"}, func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != "/repos/owner/tracker/issues/42" {
+				return false
+			}
+			fmt.Fprintf(w, `{"id":%d,"number":42,"state":"open","user":{"login":%q},"title":"Fix API","body":%q}`, tt.id, tt.author, tt.body)
+			return true
+		})
+		if got := post(service.Handler(), "/tasks/init", "key", init); got.Code != tt.status {
+			t.Errorf("%+v: got %d %s", tt, got.Code, got.Body)
+		}
 	}
 }
 
