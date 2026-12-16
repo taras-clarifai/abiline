@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/go-github/v93/github"
 	"gitlab.com/intmaker/abiline/pkg/common"
+	"gitlab.com/intmaker/abiline/pkg/mention"
 )
 
 func TestSubmitRejectsWorkflowSetup(t *testing.T) {
@@ -44,6 +45,167 @@ func TestNewReservationRejectsMismatchedTag(t *testing.T) {
 	}
 	if err := client.reserve(t.Context(), options, common.SubmitRequest{}, nil); !errors.Is(err, errInvalidInit) {
 		t.Fatalf("mismatched tag on new task: %v", err)
+	}
+}
+
+func TestStatusDispatch(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var body struct {
+			Target  common.Target
+			Event   common.TriggerEvent
+			Command string
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil ||
+			r.URL.Path != "/tasks/control" || r.Header.Get("Authorization") != "Bearer test-key" ||
+			body.Command != "status" || body.Target.Repository != "owner/repo" || body.Target.Number != 42 ||
+			body.Target.Type != "issue" || body.Event.ID != "123" || body.Event.Type != issueCommentEvent {
+			t.Errorf("unexpected request %s: %+v (%v)", r.URL, body, err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	setEvent(t, "issue_comment", `{"action":"created","repository":{"full_name":"owner/repo"},
+		"issue":{"number":42},"comment":{"id":123,"body":" \t@HELPER\n Task-Status \r\n","user":{"login":"alice"}}}`)
+	t.Setenv("ABI_SERVER_URL", server.URL)
+	t.Setenv("ABI_AGENT_API_KEY", "test-key")
+	t.Setenv("GITHUB_OUTPUT", filepath.Join(t.TempDir(), "output"))
+	path := filepath.Join(t.TempDir(), "state.json")
+	err := run(t.Context(), []string{"init", "--state", path, "--bot", "helper"}, io.Discard, githubTestClient(t, server.URL))
+	if err != nil || calls.Load() != 1 {
+		t.Fatalf("status: %d requests, %v", calls.Load(), err)
+	}
+	for _, file := range []string{path, os.Getenv("GITHUB_OUTPUT")} {
+		if _, err := os.Stat(file); !os.IsNotExist(err) {
+			t.Fatalf("unexpected workflow state %s: %v", file, err)
+		}
+	}
+}
+
+func TestStopDispatch(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var body struct{ Command string }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || r.URL.Path != "/tasks/control" || body.Command != "stop" {
+			t.Errorf("unexpected request %s: %+v (%v)", r.URL, body, err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	t.Setenv("ABI_SERVER_URL", server.URL)
+	t.Setenv("ABI_AGENT_API_KEY", "test-key")
+	t.Setenv("ABI_GH_TOKEN", "")
+	for _, command := range []string{"task-stop", "TASK-CANCEL", "Task-Abort"} {
+		setEvent(t, "issue_comment", fmt.Sprintf(`{"action":"created","repository":{"full_name":"owner/repo"},
+			"issue":{"number":42,"pull_request":{}},"comment":{"id":123,"body":" @abi\t%s\n","user":{"login":"alice"}}}`, command))
+		if err := Run(t.Context(), []string{"init", "--state", filepath.Join(t.TempDir(), "state")}, io.Discard); err != nil {
+			t.Errorf("%s: %v", command, err)
+		}
+	}
+	if calls.Load() != 3 {
+		t.Errorf("got %d commands", calls.Load())
+	}
+}
+
+func TestFinishDispatch(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var body common.ControlRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || r.URL.Path != "/tasks/control" ||
+			body.Command != "finish" || body.Event.ID != "123" || body.Message != "" || body.Context != "" {
+			t.Errorf("unexpected request %s: %+v (%v)", r.URL, body, err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	t.Setenv("ABI_SERVER_URL", server.URL)
+	t.Setenv("ABI_AGENT_API_KEY", "test-key")
+	t.Setenv("ABI_GH_TOKEN", "")
+	setEvent(t, "issue_comment", `{"action":"created","repository":{"full_name":"owner/repo"},
+		"issue":{"number":42},"comment":{"id":123,"body":" \t@helper\n TaSk-FiNiSh  \r\n","user":{"login":"alice"}}}`)
+	args := []string{"init", "--bot", "helper", "--state", filepath.Join(t.TempDir(), "state")}
+	if err := Run(t.Context(), args, io.Discard); err != nil || calls.Load() != 1 {
+		t.Fatalf("finish: %d requests, %v", calls.Load(), err)
+	}
+}
+
+func TestControlsRequirePrefixAndWholeBody(t *testing.T) {
+	t.Setenv("GITHUB_EVENT_NAME", issueCommentEvent)
+	gh := githubTestClient(t, "http://localhost")
+	for _, body := range []string{
+		"@abi status", "@abi stop", "@abi cancel", "@abi abort", "@abi finish", "@abi restart", "@abi restart work",
+		"@abi task-finish <xyz>", "@abi task-finish <LoginForm />", "@abi task-finish <b>the migration</b>",
+		"@abi task-stop <worker>", "@abi task-cancel <!-- note -->", "@abi task-abort\ntag: db",
+		"@abi task-status\nrepo: a/b", "<!-- prefix --> @abi task-finish", "@abi <!-- note --> task-restart work",
+		"@abi task- finish", "@abi task-task-stop", "@abi task-restartable work",
+	} {
+		t.Run(body, func(t *testing.T) {
+			var event githubEvent
+			payload := fmt.Sprintf(`{"action":"created","repository":{"full_name":"a/b"},"issue":{"number":42},
+				"comment":{"id":123,"body":%q,"user":{"login":"alice"}}}`, body)
+			if err := json.Unmarshal([]byte(payload), &event); err != nil {
+				t.Fatal(err)
+			}
+			d, err := resolveDispatch(t.Context(), event, initOptions{bot: "abi"}, gh, io.Discard)
+			if err != nil || d.control != "" || d.message == "" {
+				t.Errorf("expected work, got control=%q message=%q err=%v", d.control, d.message, err)
+			}
+			if got := d.commentBody(body); got == "" {
+				t.Errorf("ordinary comment dropped from context: %q", body)
+			}
+		})
+	}
+}
+
+func TestRestartDispatch(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/owner/repo/issues/42/comments":
+			fmt.Fprint(w, `[{"id":100,"body":"@helper task-stop retrying uploads"},
+				{"id":101,"body":"@helper TASK-RESTART\tprevious request"},{"id":102,"body":"@helper task-restart"},
+				{"id":103,"body":"@helper task-cancel"},{"id":104,"body":"trigger duplicate"}]`)
+		case "/tasks/control":
+			calls.Add(1)
+			var body struct {
+				Command, Message, Context string
+				Event                     common.TriggerEvent
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Command != "restart" ||
+				body.Message != "Use `Map<T>`\nKeep  spaces." || body.Event.ID != "104" {
+				t.Errorf("restart request: %+v %v", body, err)
+			}
+			if !strings.Contains(body.Context, "Issue details") || !strings.Contains(body.Context, "@helper task-stop retrying uploads") ||
+				strings.Contains(strings.ToLower(body.Context), "restart") || strings.Contains(body.Context, "cancel") ||
+				strings.Contains(body.Context, "trigger duplicate") {
+				t.Errorf("unexpected restart context: %q", body.Context)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("ABI_SERVER_URL", server.URL)
+	t.Setenv("ABI_AGENT_API_KEY", "test-key")
+	for _, message := range []string{" \t@helper task-ReSTART\n  Use `Map<T>`\nKeep  spaces.\ntag: test\nrepo: a/b", "@helper task-restart \t"} {
+		setEvent(t, "issue_comment", fmt.Sprintf(`{"action":"created","repository":{"full_name":"owner/repo"},
+			"issue":{"number":42,"body":"Issue details"},"comment":{"id":104,"body":%q,"user":{"login":"alice"}}}`, message))
+		path := filepath.Join(t.TempDir(), "state")
+		args := []string{"init", "--state", path, "--bot", "helper"}
+		if err := run(t.Context(), args, io.Discard, githubTestClient(t, server.URL)); err != nil {
+			t.Error(err)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("unexpected workflow state: %v", err)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Errorf("got %d restart requests", calls.Load())
 	}
 }
 
@@ -124,6 +286,8 @@ func TestIssueDispatch(t *testing.T) {
 						t.Error("Abiline key sent to GitHub")
 					}
 					fmt.Fprint(w, `[{"id":123,"body":"Earlier <!-- hidden --> discussion","user":{"login":"bob"}},
+						{"id":124,"body":"@abi task-stop"},{"id":125,"body":"@ABI task-cancel "},{"id":126,"body":"  @abi\ntask-abort"},
+						{"id":127,"body":" @abi\ttask-finish "},{"id":128,"body":"@abi task-finish the docs"},
 						{"id":9007199254740993,"body":"trigger duplicate","user":{"login":"alice"}}]`)
 				case "/tasks/init":
 					inits.Add(1)
@@ -203,12 +367,12 @@ func TestIssueDispatch(t *testing.T) {
 			if strings.Join(strings.Fields(submitted.Message), " ") != "fix pagination" {
 				t.Errorf("message = %q", submitted.Message)
 			}
-			for _, text := range []string{"Fix API", "Visible", "description", "Earlier", "discussion"} {
+			for _, text := range []string{"Fix API", "Visible", "description", "Earlier", "discussion", "@abi task-finish the docs"} {
 				if !strings.Contains(submitted.Context, text) {
 					t.Errorf("missing %q in context %q", text, submitted.Context)
 				}
 			}
-			for _, text := range []string{"secret", "<", "hidden", "trigger duplicate"} {
+			for _, text := range []string{"secret", "<", "hidden", "trigger duplicate", "task-stop", "task-cancel", "task-abort", "@abi\ttask-finish"} {
 				if strings.Contains(submitted.Context, text) {
 					t.Errorf("found %q in context %q", text, submitted.Context)
 				}
@@ -332,14 +496,14 @@ func TestIssueDirectivesRequireStandalonePlainText(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.body, func(t *testing.T) {
-			body, directives := splitIssueDirectives(plainText(tt.body))
-			if got := commandText(body, "abi"); got != tt.message {
+			_, got, directives := mention.Parse(tt.body, "abi", true)
+			if got != tt.message {
 				t.Errorf("message = %q; want %q", got, tt.message)
 			}
-			if len(directives.tags) != 0 {
-				t.Errorf("unexpected tag directives: %q", directives.tags)
+			if len(directives.Tags) != 0 {
+				t.Errorf("unexpected tag directives: %q", directives.Tags)
 			}
-			sources := directives.repos
+			sources := directives.Repos
 			if tt.source == "" && len(sources) != 0 ||
 				tt.source != "" && (len(sources) != 1 || sources[0] != tt.source) {
 				t.Errorf("sources = %q; want %q", sources, tt.source)
@@ -410,7 +574,7 @@ func TestPlainTextDropsHTMLSubtrees(t *testing.T) {
 		{`2 < 5 &lt;literal&gt;`, `2 < 5 &lt;literal&gt;`},
 		{"A <span>`<Example />` <https://example.test></span> B", "A  B"},
 	} {
-		if got := plainText(tt.input); got != tt.want {
+		if got := mention.PlainText(tt.input); got != tt.want {
 			t.Errorf("plainText(%q) = %q; want %q", tt.input, got, tt.want)
 		}
 	}
@@ -427,7 +591,7 @@ func TestCommandPreservesMarkdown(t *testing.T) {
 		{"@abi update\n\n> ~~~jsx\n> <Widget />\n> ~~~\n\nKeep the styles.", "update\n\n> ~~~jsx\n> <Widget />\n> ~~~\n\nKeep the styles."},
 		{"@abi update\n\n    <Widget />\n\nKeep the styles.", "update\n\n    <Widget />\n\nKeep the styles."},
 	} {
-		if got := command(tt.input, "abi"); got != tt.want {
+		if _, got, _ := mention.Parse(tt.input, "abi", false); got != tt.want {
 			t.Errorf("command(%q) = %q; want %q", tt.input, got, tt.want)
 		}
 	}

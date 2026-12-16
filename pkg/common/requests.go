@@ -34,6 +34,11 @@ type InitResponse struct {
 	Created *bool `json:"created"`
 }
 
+const (
+	MaxGitHubMessageBytes = 8 << 10
+	MaxGitHubContextBytes = 32 << 10
+)
+
 type SubmitRequest struct {
 	TaskID  string       `json:"task_id"`
 	Target  Target       `json:"target"`
@@ -46,6 +51,22 @@ type ExecutionReceipt struct {
 	TaskID      string `json:"task_id"`
 	ExecutionID string `json:"execution_id"`
 	Status      string `json:"status"`
+}
+
+const (
+	ControlStatus  = "status"
+	ControlStop    = "stop"
+	ControlRestart = "restart"
+	ControlFinish  = "finish"
+	StatusMarker   = "<!-- abiline:status -->"
+)
+
+type ControlRequest struct {
+	Target  Target       `json:"target"`
+	Event   TriggerEvent `json:"event"`
+	Command string       `json:"command"`
+	Message string       `json:"message,omitempty"`
+	Context string       `json:"context,omitempty"`
 }
 
 type FinalizeRequest struct {

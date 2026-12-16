@@ -29,6 +29,9 @@ func TestLoadConfig(t *testing.T) {
 	if cfg.Address() != "127.0.0.1:8765" || cfg.MaxConcurrent != 2 || cfg.Agent.TimeoutSeconds != 3600 {
 		t.Fatalf("unexpected defaults: %s, %d, %d", cfg.Address(), cfg.MaxConcurrent, cfg.Agent.TimeoutSeconds)
 	}
+	if cfg.ControlBot != "abi" {
+		t.Fatalf("default control bot: %q", cfg.ControlBot)
+	}
 	if cfg.DatabasePath == "" || cfg.RepositoriesPath == "" || cfg.WorktreesPath == "" {
 		t.Fatal("state paths were not derived")
 	}
@@ -37,6 +40,7 @@ func TestLoadConfig(t *testing.T) {
 		t.Fatal("expected direct OpenCode, Git and shell commands and no task tags")
 	}
 	cfg, err = LoadConfig(strings.NewReader(`
+control_bot: project-assistant
 agent: {opencode_command: [/bin/false, "one argument", --, opencode]}
 workspace: {git_command: [/usr/bin/env, git]}
 environment: {publishable_names: [CI_DATABASE_MODE, NODE_VERSION]}
@@ -47,6 +51,9 @@ task_tags:
 `))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.ControlBot != "project-assistant" {
+		t.Fatalf("configured control bot: %q", cfg.ControlBot)
 	}
 	if !slices.Equal(cfg.Agent.OpenCodeCommand, []string{"/bin/false", "one argument", "--", "opencode"}) ||
 		!slices.Equal(cfg.Workspace.GitCommand, []string{"/usr/bin/env", "git"}) ||
@@ -60,6 +67,7 @@ task_tags:
 
 	for _, input := range []string{
 		"server: {host: 0.0.0.0}",
+		"control_bot: '@abi'",
 		"agent: {issue_prompt: '{{'}",
 		"agent: {command: [opencode]}",
 		"agent: {opencode_command: []}",

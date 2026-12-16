@@ -33,10 +33,7 @@ func (s *Service) finalizeTask(w http.ResponseWriter, r *http.Request) {
 		s.respondError(w, r, errInvalidRequest)
 		return
 	}
-	lock := s.admissionLock(t)
-	lock.Lock()
-	task, err := s.taskForTarget(ctx, t)
-	lock.Unlock()
+	task, err := s.admittedTask(ctx, t)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.logger.InfoContext(ctx, "no task to finalize", common.LogStatus, http.StatusNoContent)
 		w.WriteHeader(http.StatusNoContent)
@@ -60,6 +57,13 @@ func (s *Service) finalizeTask(w http.ResponseWriter, r *http.Request) {
 	}
 	s.logger.InfoContext(ctx, "task finalization accepted", common.LogStatus, http.StatusAccepted)
 	w.WriteHeader(http.StatusAccepted)
+}
+
+func (s *Service) admittedTask(ctx context.Context, target common.Target) (db.Task, error) {
+	lock := s.admissionLock(target)
+	lock.Lock()
+	defer lock.Unlock()
+	return taskForTarget(ctx, s.store.Queries, target)
 }
 
 func (s *Service) verifyClosed(ctx context.Context, t common.Target) error {

@@ -85,6 +85,16 @@ func (s *Service) execute(ctx context.Context, id string) error {
 		return nil
 	case errors.Is(err, runner.ErrProcessActive):
 		return err
+	case outcome.blockedRestart != "":
+		record, cancel := recordContext(ctx)
+		defer cancel()
+		if err := s.store.CancelQueuedRestart(record, db.CancelQueuedRestartParams{
+			ID:    outcome.blockedRestart,
+			Error: s.cipher.Seal("executions", outcome.blockedRestart, "error", errUnpublishedWorkspace.Error()),
+		}); err != nil {
+			return err
+		}
+		return s.finish(ctx, id, execution.TaskID, "failed", "", errUnpublishedWorkspace.Error())
 	case errors.Is(err, errConflict), ctx.Err() != nil:
 		s.logger.DebugContext(ctx, "stopping execution", "error", err, "context_error", ctx.Err())
 		return s.finish(ctx, id, execution.TaskID, "cancelled", outcome.summary, "Execution stopped before publication.")
@@ -98,6 +108,53 @@ func (s *Service) execute(ctx context.Context, id string) error {
 type agentOutcome struct {
 	summary            string
 	publicationPending bool
+	blockedRestart     string
+}
+
+type activeRun struct {
+	executionID   string
+	replacementID string
+	started       time.Time
+	ctx           context.Context
+	cancel        context.CancelFunc
+}
+
+func (s *Service) startRun(ctx context.Context, taskID, executionID string) (*activeRun, error) {
+	s.runsMu.Lock()
+	defer s.runsMu.Unlock()
+	rows, err := s.store.StartExecution(ctx, executionID)
+	if err := s.checkExecutionUpdate(ctx, "start execution", rows, err); err != nil {
+		return nil, err
+	}
+	started := time.Now()
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.Agent.TimeoutSeconds)*time.Second)
+	run := &activeRun{
+		executionID: executionID,
+		started:     started,
+		ctx:         runCtx,
+		cancel:      cancel,
+	}
+	s.runs[taskID] = run
+	return run, nil
+}
+
+func (s *Service) endRun(ctx context.Context, task db.Task, run *activeRun, summary string, err error) (stopped bool) {
+	s.runsMu.Lock()
+	stopped = s.runs[task.ID] == nil
+	delete(s.runs, task.ID)
+	s.runsMu.Unlock()
+
+	duration := time.Since(run.started).Milliseconds()
+	switch {
+	case stopped:
+		s.logger.InfoContext(ctx, "OpenCode stopped by request", "duration_ms", duration)
+	case err != nil:
+		s.logError(ctx, "OpenCode failed", err, "session_id", task.SessionID, "duration_ms", duration, "context_error", run.ctx.Err())
+	default:
+		s.logger.DebugContext(ctx, "OpenCode finished", "session_id", task.SessionID, "duration_ms", duration, "has_report", summary != "")
+	}
+	run.cancel()
+	return stopped
 }
 
 func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByIDRow) (agentOutcome, error) {
@@ -112,7 +169,7 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 	if err := s.verifyTaskTarget(ctx, task); err != nil {
 		return outcome, err
 	}
-	if err := s.verifyReview(ctx, execution.TargetRepository, int(execution.TargetNumber), common.TriggerEvent{
+	if _, err := s.verifiedReview(ctx, execution.TargetRepository, int(execution.TargetNumber), common.TriggerEvent{
 		Type:    execution.EventType,
 		ID:      execution.EventID,
 		HeadSHA: execution.ReviewedSha,
@@ -133,29 +190,30 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 	if err := s.hook(ctx, space, task.ID, "before_run", s.cfg.Hooks.BeforeRun, environment); err != nil {
 		return outcome, err
 	}
-	rows, err := s.store.StartExecution(ctx, execution.ID)
-	if err := s.checkExecutionUpdate(ctx, "start execution", rows, err); err != nil {
-		return outcome, err
-	}
 	model := s.cfg.Agent.DefaultModel
 	if model != "" && s.cfg.Agent.DefaultReasoningLevel != "" {
 		model += "#" + s.cfg.Agent.DefaultReasoningLevel
 	}
-	s.logger.DebugContext(ctx, "starting OpenCode", "session_id", task.SessionID, "model", model, "timeout_seconds", s.cfg.Agent.TimeoutSeconds)
-	started := time.Now()
-	run, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.Agent.TimeoutSeconds)*time.Second)
-	summary, err := space.RunOpenCode(run, s.cfg.Agent.OpenCodeCommand, model, task.SessionID, prompt, agentEnvironment)
+	run, err := s.startRun(ctx, task.ID, execution.ID)
 	if err != nil {
-		s.logError(ctx, "OpenCode failed", err, "session_id", task.SessionID, "duration_ms", time.Since(started).Milliseconds(), "context_error", run.Err())
-	} else {
-		s.logger.DebugContext(ctx, "OpenCode finished", "session_id", task.SessionID, "duration_ms", time.Since(started).Milliseconds(), "has_report", summary != "")
+		return outcome, err
 	}
-	cancel()
+	s.logger.DebugContext(ctx, "starting OpenCode", "session_id", task.SessionID, "model", model, "timeout_seconds", s.cfg.Agent.TimeoutSeconds)
+	summary, err := space.RunOpenCode(run.ctx, s.cfg.Agent.OpenCodeCommand, model, task.SessionID, prompt, agentEnvironment)
+	stopped := s.endRun(ctx, task, run, summary, err)
 	if errors.Is(err, runner.ErrProcessActive) {
 		return outcome, err
 	}
 	if ctx.Err() != nil {
 		return outcome, ctx.Err()
+	}
+	if stopped {
+		if err := space.ShelveChanges(ctx, execution.ID); err != nil {
+			s.logError(ctx, "could not preserve interrupted workspace", err)
+			outcome.blockedRestart = run.replacementID
+			return outcome, safePhaseError(err, errUnpublishedWorkspace)
+		}
+		return outcome, errConflict
 	}
 	secrets := s.secretValues(agentEnvironment)
 	outcome.summary = strings.TrimSpace(redactValues(summary, secrets))

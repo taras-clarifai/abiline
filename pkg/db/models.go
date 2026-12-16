@@ -8,6 +8,12 @@ import (
 	"database/sql"
 )
 
+type ControlEvent struct {
+	TargetRepository string
+	EventType        string
+	EventID          string
+}
+
 type Execution struct {
 	Sequence          int64
 	ID                string

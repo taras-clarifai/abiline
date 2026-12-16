@@ -103,7 +103,7 @@ func (s *Service) reserve(ctx context.Context, request common.InitRequest) (comm
 	if err := s.verifyIssueState(ctx, t.Repository, t.Number, "open"); err != nil {
 		return common.InitResponse{}, err
 	}
-	if err := s.verifyComment(ctx, t, request.Event); err != nil {
+	if _, err := s.verifiedComment(ctx, t, request.Event); err != nil {
 		return common.InitResponse{}, err
 	}
 
@@ -186,7 +186,7 @@ func (s *Service) insertReservation(ctx context.Context, request common.InitRequ
 }
 
 func (s *Service) existingReservation(ctx context.Context, request common.InitRequest, pull *github.PullRequest) (common.InitResponse, error) {
-	task, err := s.taskForTarget(ctx, request.Target)
+	task, err := taskForTarget(ctx, s.store.Queries, request.Target)
 	if err != nil {
 		return common.InitResponse{}, err
 	}
@@ -232,19 +232,19 @@ func (s *Service) verifyIssueState(ctx context.Context, repository string, numbe
 	return nil
 }
 
-func (s *Service) verifyComment(ctx context.Context, t common.Target, e common.TriggerEvent) error {
+func (s *Service) verifiedComment(ctx context.Context, t common.Target, e common.TriggerEvent) (*github.IssueComment, error) {
 	s.logger.DebugContext(ctx, "verifying triggering comment", "comment_id", e.ID)
 	owner, repo, _ := strings.Cut(t.Repository, "/")
 	id, _ := strconv.ParseInt(e.ID, 10, 64)
 	comment, response, err := s.github.Issues.GetComment(ctx, owner, repo, id)
 	if err != nil {
-		return s.githubValidationError(ctx, "get comment", response, err)
+		return nil, s.githubValidationError(ctx, "get comment", response, err)
 	}
 	wantURL := fmt.Sprintf("https://api.github.com/repos/%s/issues/%d", t.Repository, t.Number)
 	if comment.GetID() != id || !strings.EqualFold(comment.GetIssueURL(), wantURL) {
-		return errInvalidRequest
+		return nil, errInvalidRequest
 	}
-	return s.authorize(comment.GetUser().GetLogin())
+	return comment, s.authorize(comment.GetUser().GetLogin())
 }
 
 func (s *Service) authorize(login string) error {

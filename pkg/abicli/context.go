@@ -8,16 +8,17 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/go-github/v93/github"
 	"gitlab.com/intmaker/abiline/pkg/common"
+	"gitlab.com/intmaker/abiline/pkg/mention"
 )
 
 const (
-	contextLimit = 32 << 10
-	fieldLimit   = 4 << 10
-	maxPages     = 10
-	maxEntries   = 20
+	fieldLimit = 4 << 10
+	maxPages   = 10
+	maxEntries = 20
 )
 
 var errGitHubToken = errors.New("ABI_GH_TOKEN is required to collect GitHub context")
@@ -33,7 +34,7 @@ func issueContext(ctx context.Context, gh *github.Client, t trigger, issue *gith
 	fmt.Fprintf(log, "Collected %d discussion comments\n", len(discussion))
 	text.WriteString("\nDiscussion:\n")
 	text.WriteString(strings.Join(discussion, ""))
-	return strings.TrimSpace(clipText(text.String(), contextLimit)), nil
+	return strings.TrimSpace(clipText(text.String(), common.MaxGitHubContextBytes)), nil
 }
 
 func writeHeader(text *strings.Builder, kind string, t common.Target, title, url string, author *github.User, labels []*github.Label) {
@@ -67,6 +68,13 @@ func (t trigger) contextBody(eventType string, id int64, at time.Time, body stri
 		return ""
 	}
 	if !t.at.IsZero() && at.After(t.at) {
+		return ""
+	}
+	return t.commentBody(body)
+}
+
+func (t trigger) commentBody(body string) string {
+	if strings.HasSuffix(strings.TrimSpace(body), common.StatusMarker) || mention.Control(body, t.bot) != "" {
 		return ""
 	}
 	return contextField(body)
@@ -131,7 +139,19 @@ func contextEntry(author *github.User, at time.Time, body string) string {
 }
 
 func contextField(text string) string {
-	return clipText(plainText(text), fieldLimit)
+	return clipText(mention.PlainText(text), fieldLimit)
+}
+
+func clipText(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	const marker = "\n[truncated]"
+	end := limit - len(marker)
+	for !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return text[:end] + marker
 }
 
 func githubError(operation string, reply *github.Response) error {

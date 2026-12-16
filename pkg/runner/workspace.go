@@ -17,6 +17,7 @@ import (
 
 var (
 	ErrWorkspaceIdentity = errors.New("workspace identity changed")
+	errDirtyWorkspace    = errors.New("interrupted workspace is still dirty")
 	errGitCommand        = errors.New("Git command failed")
 	shaPattern           = regexp.MustCompile(`^[0-9a-f]{40}$`)
 )
@@ -157,13 +158,89 @@ func (w Workspace) HasChanges(ctx context.Context) (bool, error) {
 	if head != w.Expected {
 		return true, nil
 	}
-	files, err := w.status(ctx, "--untracked-files=normal")
+	files, err := w.status(ctx, "--untracked-files=normal", "--ignore-submodules=none")
 	for _, line := range files {
 		if line != "" && !untrackedScratch(line) {
 			return true, nil
 		}
 	}
 	return false, err
+}
+
+func (w Workspace) verifiedChanges(ctx context.Context) (bool, error) {
+	if err := w.Verify(ctx); err != nil {
+		return false, err
+	}
+	return w.HasChanges(ctx)
+}
+
+// ShelveChanges keeps interrupted work local and restores the head expected by the next execution.
+func (w Workspace) ShelveChanges(ctx context.Context, executionID string) error {
+	changed, err := w.verifiedChanges(ctx)
+	if err != nil || !changed {
+		return err
+	}
+	if _, err := w.localGit(ctx, "update-ref", "refs/abiline/cancelled/"+executionID, "HEAD"); err != nil {
+		return err
+	}
+	if err := w.stageIntentToAdd(ctx); err != nil {
+		return err
+	}
+	if w.Submodules {
+		if _, err := w.localGit(ctx, "-c", "user.name=Abiline", "-c", "user.email=abiline@localhost",
+			"--no-literal-pathspecs", "submodule", "foreach", "--recursive", "git", "stash", "push",
+			"--include-untracked", "-m", "Cancelled "+executionID, "--", "."); err != nil {
+			return err
+		}
+	}
+	if err := w.stash(ctx, executionID); err != nil {
+		return err
+	}
+	if _, err := w.localGit(ctx, "reset", "--keep", w.Expected); err != nil {
+		return err
+	}
+	// Restoring .gitignore can expose previously ignored files.
+	changed, err = w.verifiedChanges(ctx)
+	if err != nil || !changed {
+		return err
+	}
+	if err := w.stash(ctx, executionID); err != nil {
+		return err
+	}
+	changed, err = w.HasChanges(ctx)
+	if err != nil {
+		return err
+	}
+	if changed {
+		return errDirtyWorkspace
+	}
+	return nil
+}
+
+// Git stash cannot write a tree containing intent-to-add entries.
+func (w Workspace) stageIntentToAdd(ctx context.Context) error {
+	files, err := w.status(ctx, "--untracked-files=no")
+	if err != nil {
+		return err
+	}
+	var paths []string
+	for _, file := range files {
+		if name, ok := strings.CutPrefix(file, " A "); ok && !scratchPath(name) {
+			paths = append(paths, name)
+		}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	_, err = w.localGit(ctx, append([]string{"add", "--"}, paths...)...)
+	return err
+}
+
+func (w Workspace) stash(ctx context.Context, executionID string) error {
+	_, err := w.localGit(ctx, "-c", "user.name=Abiline", "-c", "user.email=abiline@localhost",
+		"--no-literal-pathspecs", "stash", "push", "--include-untracked", "-m", "Cancelled "+executionID,
+		"--", ".", ":(exclude).abiline")
+	return err
 }
 
 func (w Workspace) status(ctx context.Context, options ...string) ([]string, error) {

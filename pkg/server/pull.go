@@ -21,9 +21,9 @@ var (
 	errProtectedBranch = fmt.Errorf("%w: branch is protected", errHeadNotWritable)
 )
 
-func (s *Service) taskForTarget(ctx context.Context, t common.Target) (db.Task, error) {
+func taskForTarget(ctx context.Context, q *db.Queries, t common.Target) (db.Task, error) {
 	if t.Type == targetPull {
-		return s.store.GetTaskByPull(ctx, db.GetTaskByPullParams{
+		return q.GetTaskByPull(ctx, db.GetTaskByPullParams{
 			SourceRepository: t.Repository,
 			PullNumber: sql.NullInt64{
 				Int64: int64(t.Number),
@@ -31,7 +31,7 @@ func (s *Service) taskForTarget(ctx context.Context, t common.Target) (db.Task, 
 			},
 		})
 	}
-	return s.store.GetTaskByOrigin(ctx, db.GetTaskByOriginParams{
+	return q.GetTaskByOrigin(ctx, db.GetTaskByOriginParams{
 		OriginRepository: t.Repository,
 		OriginType:       t.Type,
 		OriginNumber:     int64(t.Number),

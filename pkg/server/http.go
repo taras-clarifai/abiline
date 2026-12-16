@@ -37,6 +37,8 @@ type Service struct {
 	store             *db.Store
 	cipher            *db.Cipher
 	github            *github.Client
+	feedback          *github.Client
+	reactions         *github.Client
 	logger            *slog.Logger
 	maintenance       []maintenanceJob
 	remoteURL         func(string) string
@@ -44,6 +46,8 @@ type Service struct {
 	bootID            string
 	systemdInvocation string
 	admissionLocks    [64]sync.Mutex
+	runsMu            sync.Mutex
+	runs              map[string]*activeRun
 	commentAuthorID   atomic.Int64
 }
 
@@ -61,14 +65,26 @@ func NewService(cfg *Config, store *db.Store, github *github.Client, logger *slo
 	if err != nil {
 		return nil, err
 	}
+	// Keep reaction, comment and task API rate-limit caches independent.
+	feedback, err := github.Clone()
+	if err != nil {
+		return nil, err
+	}
+	reactions, err := github.Clone()
+	if err != nil {
+		return nil, err
+	}
 	service := &Service{
 		cfg:               cfg,
 		store:             store,
 		cipher:            cipher,
 		github:            github,
+		feedback:          feedback,
+		reactions:         reactions,
 		logger:            logger,
 		remoteURL:         runner.GitHubRemote,
 		workReady:         make(chan struct{}, 1),
+		runs:              make(map[string]*activeRun),
 		bootID:            strings.TrimSpace(string(boot)),
 		systemdInvocation: currentSystemdInvocation(),
 	}
@@ -89,6 +105,7 @@ func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("POST "+common.EndpointTasksInit, s.protected(s.initTask))
 	mux.Handle("POST "+common.EndpointTasks, s.protected(s.submitTask))
+	mux.Handle("POST "+common.EndpointTasksControl, s.protected(s.controlTask))
 	mux.Handle("POST "+common.EndpointTasksFinalize, s.protected(s.finalizeTask))
 	return mux
 }

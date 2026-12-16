@@ -14,6 +14,8 @@ Abiline runs OpenCode on your server, posts a result on the issue and opens a dr
 
 OpenCode picks up the same conversation, workspace and branch. You decide when to merge.
 
+Use `@abi task-status` to check progress, `@abi task-stop` to cancel the current run or `@abi task-restart Use cursor pagination instead.` to replace the request. To end the task and run cleanup while keeping the issue or PR open, post `@abi task-finish`. See [task controls](docs/github-workflows.md#control-a-task).
+
 ## What you run
 
 - **Client:** GitHub Actions workflows use `abi-cli` to send requests, discussion context and closure events to the server. The job finishes as soon as the server accepts the request.
@@ -25,7 +27,7 @@ OpenCode picks up the same conversation, workspace and branch. You decide when t
 
 - Start work from issue comments, PR comments or reviews. Continue on an existing PR, including one you opened yourself.
 - Limit who can request work and how many tasks can run at once. Requests for the same task or branch run in order.
-- Use a [task tag](docs/server-installation.md#task-tags) to provision a test database or other resources on the server and clean up on closure or inactivity.
+- Use a [task tag](docs/server-installation.md#task-tags) to provision a test database or other resources on the server and clean up on `@abi task-finish`, closure or inactivity.
 - Run hooks when a workspace is created, before and after OpenCode runs, and before publishing changes.
 - Keep tasks in a durable SQLite queue so a server restart does not lose pending requests.
 

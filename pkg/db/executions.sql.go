@@ -72,6 +72,21 @@ func (q *Queries) CancelQueuedExecutions(ctx context.Context, taskID string) err
 	return err
 }
 
+const cancelQueuedRestart = `-- name: CancelQueuedRestart :exec
+UPDATE executions SET status = 'cancelled', finished_at = unixepoch(), comment_state = 'pending', error = ?
+WHERE id = ? AND status = 'queued'
+`
+
+type CancelQueuedRestartParams struct {
+	Error []byte
+	ID    string
+}
+
+func (q *Queries) CancelQueuedRestart(ctx context.Context, arg CancelQueuedRestartParams) error {
+	_, err := q.db.ExecContext(ctx, cancelQueuedRestart, arg.Error, arg.ID)
+	return err
+}
+
 const claimExecution = `-- name: ClaimExecution :one
 UPDATE executions SET status = 'preparing', boot_id = ?1, systemd_invocation = ?2
 WHERE sequence = (
@@ -326,6 +341,36 @@ func (q *Queries) GetLatestEncryptedMessage(ctx context.Context) (GetLatestEncry
 	return i, err
 }
 
+const getTaskExecutionStatus = `-- name: GetTaskExecutionStatus :one
+SELECT id, status, created_at, finished_at
+FROM executions WHERE sequence = coalesce(
+    (SELECT active.sequence FROM executions AS active
+     WHERE active.task_id = ?1 AND active.status IN ('preparing', 'running', 'publishing', 'reconciling')
+     ORDER BY active.sequence DESC LIMIT 1),
+    (SELECT latest.sequence FROM executions AS latest
+     WHERE latest.task_id = ?1 ORDER BY latest.sequence DESC LIMIT 1)
+)
+`
+
+type GetTaskExecutionStatusRow struct {
+	ID         string
+	Status     string
+	CreatedAt  int64
+	FinishedAt sql.NullInt64
+}
+
+func (q *Queries) GetTaskExecutionStatus(ctx context.Context, taskID string) (GetTaskExecutionStatusRow, error) {
+	row := q.db.QueryRowContext(ctx, getTaskExecutionStatus, taskID)
+	var i GetTaskExecutionStatusRow
+	err := row.Scan(
+		&i.ID,
+		&i.Status,
+		&i.CreatedAt,
+		&i.FinishedAt,
+	)
+	return i, err
+}
+
 const listInterruptedExecutions = `-- name: ListInterruptedExecutions :many
 SELECT e.id, e.task_id, e.boot_id, e.status, e.publish_boot_id, e.publish_after, e.systemd_invocation,
        t.origin_repository, t.origin_type, t.origin_number, t.source_repository, t.pull_number
@@ -515,6 +560,25 @@ func (q *Queries) ListPendingPublications(ctx context.Context, publishAfter int6
 		return nil, err
 	}
 	return items, nil
+}
+
+const recordControlEvent = `-- name: RecordControlEvent :execrows
+INSERT INTO control_events (target_repository, event_type, event_id)
+VALUES (?, ?, ?) ON CONFLICT DO NOTHING
+`
+
+type RecordControlEventParams struct {
+	TargetRepository string
+	EventType        string
+	EventID          string
+}
+
+func (q *Queries) RecordControlEvent(ctx context.Context, arg RecordControlEventParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, recordControlEvent, arg.TargetRepository, arg.EventType, arg.EventID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const recordPublicationIntent = `-- name: RecordPublicationIntent :execrows

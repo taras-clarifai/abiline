@@ -27,8 +27,6 @@ func (s *Service) submitTask(w http.ResponseWriter, r *http.Request) {
 	}
 	common.LogAttrs(r.Context()).ExecutionID = receipt.ExecutionID
 	s.logger.InfoContext(r.Context(), "execution submission accepted", common.LogStatus, http.StatusAccepted)
-	s.notifyWorker()
-	s.notify()
 	common.WriteJSON(w, http.StatusAccepted, receipt)
 }
 
@@ -41,11 +39,10 @@ func (s *Service) submit(ctx context.Context, request common.SubmitRequest) (com
 		return common.ExecutionReceipt{}, errInvalidRequest
 	}
 	s.logger.DebugContext(ctx, "checking submission receipt", "event_type", request.Event.Type, "event_id", request.Event.ID)
-	payload, err := json.Marshal(request)
+	digest, err := s.submissionDigest(request)
 	if err != nil {
 		return common.ExecutionReceipt{}, err
 	}
-	digest := s.cipher.Receipt(payload)
 	var reply common.ExecutionReceipt
 	var task db.Task
 	err = s.store.Transaction(ctx, func(q *db.Queries) error {
@@ -75,10 +72,47 @@ func (s *Service) submit(ctx context.Context, request common.SubmitRequest) (com
 		}
 		return reply, err
 	}
-	return s.enqueue(ctx, request, digest)
+	var queued bool
+	err = s.store.Transaction(ctx, func(q *db.Queries) error {
+		var err error
+		reply, queued, err = s.enqueue(ctx, q, request, digest)
+		return err
+	})
+	if err == nil && queued {
+		common.LogAttrs(ctx).ExecutionID = reply.ExecutionID
+		s.logger.DebugContext(ctx, "execution queued")
+		s.notifyWorker()
+		s.notify()
+		s.acknowledgeSubmission(ctx, request.Target, request.Event)
+	}
+	return reply, err
 }
 
-func (s *Service) enqueue(ctx context.Context, request common.SubmitRequest, digest []byte) (common.ExecutionReceipt, error) {
+func (s *Service) submissionDigest(request common.SubmitRequest) ([]byte, error) {
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return nil, err
+	}
+	return s.cipher.Receipt(payload), nil
+}
+
+func (s *Service) enqueue(ctx context.Context, q *db.Queries, request common.SubmitRequest, digest []byte) (common.ExecutionReceipt, bool, error) {
+	reply, err := findReceipt(ctx, q, request, digest)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return reply, false, err
+	}
+	task, err := s.acceptingTask(ctx, q, request)
+	if err != nil {
+		return reply, false, err
+	}
+	if !task.InitializedAt.Valid {
+		if err := q.CompleteInitialization(ctx, db.CompleteInitializationParams{
+			ID:        task.ID,
+			ExpiresAt: s.expiry(),
+		}); err != nil {
+			return reply, false, err
+		}
+	}
 	id := "exec_" + uuid.NewString()
 	execution := db.EnqueueExecutionParams{
 		ID:               id,
@@ -93,37 +127,10 @@ func (s *Service) enqueue(ctx context.Context, request common.SubmitRequest, dig
 		Message:          s.cipher.Seal("executions", id, "message", request.Message),
 		Context:          s.cipher.Seal("executions", id, "context", request.Context),
 	}
-	var reply common.ExecutionReceipt
-	err := s.store.Transaction(ctx, func(q *db.Queries) error {
-		var err error
-		reply, err = findReceipt(ctx, q, request, digest)
-		if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		task, err := s.acceptingTask(ctx, q, request)
-		if err != nil {
-			return err
-		}
-		if !task.InitializedAt.Valid {
-			if err := q.CompleteInitialization(ctx, db.CompleteInitializationParams{
-				ID:        task.ID,
-				ExpiresAt: s.expiry(),
-			}); err != nil {
-				return err
-			}
-		}
-		if err := q.EnqueueExecution(ctx, execution); err != nil {
-			return err
-		}
-		reply = queuedReceipt(task.ID, id)
-		return nil
-	})
-	if err == nil && reply.ExecutionID == id {
-		common.LogAttrs(ctx).ExecutionID = id
-		s.logger.DebugContext(ctx, "execution queued")
-		s.acknowledgeSubmission(ctx, request.Target, request.Event)
+	if err := q.EnqueueExecution(ctx, execution); err != nil {
+		return reply, false, err
 	}
-	return reply, err
+	return queuedReceipt(task.ID, id), true, nil
 }
 
 func (s *Service) acceptingTask(ctx context.Context, q *db.Queries, request common.SubmitRequest) (db.Task, error) {

@@ -70,6 +70,6 @@ From an allowed GitHub account, post a new comment on an open test issue:
 
 > @abi Explain how to run this project's tests without changing any files.
 
-Expect `POST /tasks/init -> 200` and `POST /tasks -> 202` in the Actions log. The job can finish while OpenCode is still working. Check the issue for the result comment and progress label. Post a second `@abi` comment to continue the task, then close the issue and check that `POST /tasks/finalize` returns `202`.
+Expect `POST /tasks/init -> 200` and `POST /tasks -> 202` in the Actions log. The job can finish while OpenCode is still working. Post `@abi task-status` to check progress. For this and other [task controls](github-workflows.md#control-a-task), expect `POST /tasks/control -> 204` and a skipped submit step. Check the issue for the result comment and progress label. Post a second work request to continue the task, then close the issue and check that `POST /tasks/finalize` returns `202`. To run the same cleanup and keep the issue open, post `@abi task-finish` instead.
 
 For PR reviews, task tags and failed submissions, see [GitHub workflows](github-workflows.md).

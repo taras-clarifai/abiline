@@ -14,6 +14,32 @@ import (
 	"gitlab.com/intmaker/abiline/pkg/db"
 )
 
+func TestIntegrationReactionFailureDoesNotBlockWork(t *testing.T) {
+	var ready <-chan struct{}
+	var reacted atomic.Bool
+	service := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/repos/owner/tracker/issues/comments/100/reactions" {
+			return false
+		}
+		reacted.Store(true)
+		select {
+		case <-ready:
+		default:
+			t.Error("worker still waiting for the reaction")
+		}
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", fmt.Sprint(time.Now().Add(time.Minute).Unix()))
+		w.WriteHeader(http.StatusForbidden)
+		return true
+	})
+	ready = service.workReady
+	setAgentScript(t, service, "echo changed > README")
+	execution := executeIssueFixture(t, service)
+	if !reacted.Load() || execution.Status != "publishing" {
+		t.Fatalf("reaction attempted: %t, execution status: %s", reacted.Load(), execution.Status)
+	}
+}
+
 func TestIntegrationBlockedCredentialNotInResultComment(t *testing.T) {
 	service := workerFixture(t)
 	setAgentScript(t, service, `printf '%s\n' '//example.invalid/:_authToken=synthetic-fixture' > .npmrc

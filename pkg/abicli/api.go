@@ -68,6 +68,15 @@ func validServerURL(u *url.URL) bool {
 	return u.Scheme == "http" && (strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback())
 }
 
+func (a *api) control(ctx context.Context, request common.ControlRequest) error {
+	body, err := json.Marshal(request)
+	if err != nil {
+		return err
+	}
+	_, err = a.post(ctx, common.EndpointTasksControl, body, http.StatusNoContent)
+	return err
+}
+
 func (a *api) finalize(ctx context.Context, t common.Target, reason string) error {
 	body, err := json.Marshal(common.FinalizeRequest{
 		Target: t,

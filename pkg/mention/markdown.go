@@ -1,4 +1,4 @@
-package abicli
+package mention
 
 import (
 	"bytes"
@@ -16,13 +16,13 @@ var markdownParser = parser.NewParser(
 	parser.WithParagraphTransformers(parser.DefaultParagraphTransformers()...),
 )
 
-type issueDirectives struct {
-	repos []string
-	tags  []string
+type Directives struct {
+	Repos []string
+	Tags  []string
 }
 
-func splitIssueDirectives(body string) (string, issueDirectives) {
-	var directives issueDirectives
+func splitIssueDirectives(body string) (string, Directives) {
+	var directives Directives
 	if !strings.Contains(body, "\nrepo:") && !strings.Contains(body, "\ntag:") {
 		return body, directives
 	}
@@ -49,9 +49,9 @@ func splitIssueDirectives(body string) (string, issueDirectives) {
 			}
 			switch key {
 			case "repo":
-				directives.repos = append(directives.repos, strings.TrimSpace(value))
+				directives.Repos = append(directives.Repos, strings.TrimSpace(value))
 			case "tag":
-				directives.tags = append(directives.tags, strings.TrimSpace(value))
+				directives.Tags = append(directives.Tags, strings.TrimSpace(value))
 			default:
 				continue
 			}

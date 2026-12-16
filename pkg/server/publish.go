@@ -115,7 +115,7 @@ func (s *Service) publishAttempt(ctx context.Context, execution db.ListPendingPu
 		if execution.PublicationWrite != "" {
 			return s.startPublicationReconciliation(ctx, execution, now)
 		}
-		status, detail = "cancelled", "Target closed before publication."
+		status, detail = "cancelled", "Execution stopped before publication."
 	case stateErr != nil:
 		return errors.Join(stateErr, s.retryPublication(ctx, execution, now))
 	case errors.Is(err, errHeadNotWritable), errors.Is(err, runner.ErrPushRejected):
@@ -167,7 +167,7 @@ func (s *Service) reconcilePublicationAttempt(ctx context.Context, execution db.
 	case ctx.Err() != nil:
 		return s.retryPublication(ctx, execution, now)
 	case errors.Is(err, errConflict):
-		return s.finish(ctx, execution.ID, execution.TaskID, "cancelled", "", "Target closed before publication was confirmed.")
+		return s.finish(ctx, execution.ID, execution.TaskID, "cancelled", "", "Execution stopped before publication was confirmed.")
 	case errors.Is(err, errPublicationInvalid), errors.Is(err, errPublicationPending) && execution.PublishAttempts+1 >= maxPublicationAttempts:
 		return s.finish(ctx, execution.ID, execution.TaskID, "failed", "", "Publication could not be confirmed. Changes were preserved.")
 	default:
@@ -179,7 +179,7 @@ func (s *Service) logPublicationError(ctx context.Context, message string, execu
 	attrs := []any{"attempt", execution.PublishAttempts + 1, "publication_write", execution.PublicationWrite, "candidate_sha", execution.CandidateSha}
 	switch {
 	case errors.Is(err, errConflict):
-		s.logger.DebugContext(ctx, "publication target closed", attrs...)
+		s.logger.DebugContext(ctx, "publication stopped", attrs...)
 	case errors.Is(err, errPublicationPending):
 		s.logger.DebugContext(ctx, "awaiting publication confirmation", attrs...)
 	default:
@@ -258,7 +258,7 @@ func (s *Service) publish(ctx context.Context, execution *db.ListPendingPublicat
 }
 
 func (s *Service) pushCandidate(ctx context.Context, task db.Task, execution *db.ListPendingPublicationsRow) error {
-	if err := s.verifyReview(ctx, execution.TargetRepository, int(execution.TargetNumber), common.TriggerEvent{
+	if _, err := s.verifiedReview(ctx, execution.TargetRepository, int(execution.TargetNumber), common.TriggerEvent{
 		Type:    execution.EventType,
 		ID:      execution.EventID,
 		HeadSHA: execution.ReviewedSha,

@@ -15,12 +15,12 @@ import (
 
 	"github.com/google/go-github/v93/github"
 	"gitlab.com/intmaker/abiline/pkg/common"
+	"gitlab.com/intmaker/abiline/pkg/mention"
 )
 
 const requestLimit = 256 << 10
 
 var (
-	botPattern        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$`)
 	taskIDPattern     = regexp.MustCompile(`^task_[a-zA-Z0-9_-]{1,100}$`)
 	execIDPattern     = regexp.MustCompile(`^exec_[a-zA-Z0-9_-]{1,100}$`)
 	errIssueSource    = errors.New("issue source must be a GitHub owner/repo")
@@ -57,7 +57,7 @@ func initialize(ctx context.Context, args []string, log io.Writer, gh *github.Cl
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	dispatch, err := resolveDispatch(ctx, event, options, gh, log)
-	if err != nil || dispatch.message == "" {
+	if err != nil || dispatch.event.ID == "" {
 		return err
 	}
 
@@ -67,23 +67,30 @@ func initialize(ctx context.Context, args []string, log io.Writer, gh *github.Cl
 	}
 	fmt.Fprintf(log, "Preparing %s %s for %s %s#%d (author=%q)\n", dispatch.event.Type, dispatch.event.ID,
 		dispatch.target.Type, dispatch.target.Repository, dispatch.target.Number, dispatch.author.GetLogin())
+	discussion, err := dispatch.prepareContext(ctx, event.Issue, log)
+	if err != nil {
+		return err
+	}
+	if dispatch.control != "" {
+		return client.control(ctx, common.ControlRequest{
+			Target:  dispatch.target,
+			Event:   dispatch.event,
+			Command: dispatch.control,
+			Message: dispatch.message,
+			Context: discussion,
+		})
+	}
 	request := common.SubmitRequest{
 		Target:  dispatch.target,
 		Event:   dispatch.event,
 		Message: dispatch.message,
+		Context: discussion,
 	}
 	var source *common.IssueSource
 	var issueErr error
 	if dispatch.pull == nil {
 		source, options.tag, issueErr = newIssueSettings(dispatch.target.Repository, options, dispatch.directives)
-		request.Context, err = issueContext(ctx, dispatch.github, dispatch.trigger, event.Issue, log)
-	} else {
-		request.Context, err = pullContext(ctx, dispatch.github, dispatch.trigger, dispatch.pull, log)
 	}
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(log, "Prepared %d bytes of context\n", len(request.Context))
 	err = client.reserve(ctx, options, request, source)
 	// With no source, the server can still resolve an existing issue task.
 	var status responseError
@@ -98,7 +105,7 @@ func parseInitOptions(args []string, log io.Writer) (initOptions, error) {
 	flags := flag.NewFlagSet("abi-cli init", flag.ContinueOnError)
 	flags.SetOutput(log)
 	flags.StringVar(&options.statePath, "state", "", "private state file to create")
-	flags.StringVar(&options.bot, "bot", "abi", "bot mention name without @")
+	flags.StringVar(&options.bot, "bot", mention.DefaultBot, "bot mention name without @")
 	flags.StringVar(&options.source, "source", "", "initial issue source repository (overridden by a repo: line)")
 	flags.StringVar(&options.base, "base", "", "initial issue source base branch (defaults to the source repository's default branch)")
 	options.tag = os.Getenv("ABI_TASK_TAG")
@@ -115,7 +122,7 @@ func parseInitOptions(args []string, log io.Writer) (initOptions, error) {
 	if err := flags.Parse(args); err != nil {
 		return options, err
 	}
-	if flags.NArg() != 0 || options.statePath == "" || !botPattern.MatchString(options.bot) {
+	if flags.NArg() != 0 || options.statePath == "" || !mention.ValidBot(options.bot) {
 		return options, errUsage
 	}
 	if options.tag != "" && !common.ValidateTaskTag(options.tag) {
@@ -137,6 +144,24 @@ type resolvedDispatch struct {
 	pull   *github.PullRequest
 }
 
+func (d resolvedDispatch) prepareContext(ctx context.Context, issue *github.Issue, log io.Writer) (string, error) {
+	if d.message == "" {
+		return "", nil
+	}
+	var discussion string
+	var err error
+	if d.pull == nil {
+		discussion, err = issueContext(ctx, d.github, d.trigger, issue, log)
+	} else {
+		discussion, err = pullContext(ctx, d.github, d.trigger, d.pull, log)
+	}
+	if err != nil {
+		return "", err
+	}
+	fmt.Fprintf(log, "Prepared %d bytes of context\n", len(discussion))
+	return discussion, nil
+}
+
 func resolveDispatch(ctx context.Context, event githubEvent, options initOptions, gh *github.Client, log io.Writer) (resolvedDispatch, error) {
 	var resolved resolvedDispatch
 	var err error
@@ -155,15 +180,18 @@ func resolveDispatch(ctx context.Context, event githubEvent, options initOptions
 	if err != nil {
 		return resolved, err
 	}
-	if resolved.ignored(options.bot) {
-		fmt.Fprintln(log, "Skipped: no actionable bot command")
+	if reason := resolved.skipReason(); reason != "" {
+		fmt.Fprintln(log, "Skipped:", reason)
 		return resolvedDispatch{}, nil
+	}
+	if resolved.message == "" && resolved.event.Type == issueCommentEvent {
+		return resolved, nil
 	}
 	resolved.github, err = githubClient(gh)
 	if err != nil {
 		return resolved, err
 	}
-	if len(resolved.message) > 8<<10 {
+	if len(resolved.message) > common.MaxGitHubMessageBytes {
 		return resolved, errCommandSize
 	}
 	if resolved.target.Type == targetIssue {
@@ -193,24 +221,24 @@ func githubClient(client *github.Client) (*github.Client, error) {
 	return github.NewClient(github.WithTimeout(15*time.Second), github.WithAuthToken(token))
 }
 
-func newIssueSettings(targetRepository string, options initOptions, directives issueDirectives) (*common.IssueSource, string, error) {
+func newIssueSettings(targetRepository string, options initOptions, directives mention.Directives) (*common.IssueSource, string, error) {
 	source := options.source
-	if len(directives.repos) != 0 {
-		if len(directives.repos) != 1 || !common.ValidateGitHubRepository(directives.repos[0]) {
+	if len(directives.Repos) != 0 {
+		if len(directives.Repos) != 1 || !common.ValidateGitHubRepository(directives.Repos[0]) {
 			return nil, "", errIssueDirective
 		}
-		source = directives.repos[0]
+		source = directives.Repos[0]
 	} else if source == "" {
 		source = targetRepository
 	} else if !common.ValidateGitHubRepository(source) {
 		return nil, "", errIssueSource
 	}
 	tag := options.tag
-	if len(directives.tags) != 0 {
-		if len(directives.tags) != 1 || !common.ValidateTaskTag(directives.tags[0]) {
+	if len(directives.Tags) != 0 {
+		if len(directives.Tags) != 1 || !common.ValidateTaskTag(directives.Tags[0]) {
 			return nil, "", errTagDirective
 		}
-		tag = directives.tags[0]
+		tag = directives.Tags[0]
 	}
 	return &common.IssueSource{
 		Repository: source,

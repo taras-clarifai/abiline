@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"gitlab.com/intmaker/abiline/pkg/common"
+	"gitlab.com/intmaker/abiline/pkg/mention"
 	"gitlab.com/intmaker/abiline/pkg/runner"
 	"go.yaml.in/yaml/v3"
 )
@@ -28,6 +29,7 @@ var (
 	errInvalidAddress  = errors.New("server requires a loopback host and a valid port")
 	errInvalidLimit    = errors.New("concurrency, timeouts and TTL must be positive and within range")
 	errInvalidAgent    = errors.New("agent.name is required")
+	errInvalidBot      = errors.New("control_bot must be a bot mention name without @")
 	errOpenCodeCommand = errors.New("invalid or unavailable agent.opencode_command")
 	errGitCommand      = errors.New("invalid or unavailable workspace.git_command")
 	errHookCommand     = errors.New("invalid or unavailable hooks.command")
@@ -59,6 +61,7 @@ type Config struct {
 	Hooks         HooksConfig              `yaml:"hooks"`
 	TaskTags      map[string]TaskTagConfig `yaml:"task_tags"`
 	AllowedUsers  []string                 `yaml:"allowed_usernames"`
+	ControlBot    string                   `yaml:"control_bot"`
 
 	APIKey           string             `yaml:"-"`
 	GitHubPAT        string             `yaml:"-"`
@@ -177,6 +180,7 @@ func decodeConfig(input io.Reader) (*Config, error) {
 			Port: 8765,
 		},
 		MaxConcurrent: 2,
+		ControlBot:    mention.DefaultBot,
 		Agent: AgentConfig{
 			Name:            "abiline",
 			OpenCodeCommand: []string{"opencode"},
@@ -227,6 +231,9 @@ func LoadConfig(input io.Reader) (*Config, error) {
 	}
 	if strings.TrimSpace(cfg.Agent.Name) == "" {
 		return nil, errInvalidAgent
+	}
+	if !mention.ValidBot(cfg.ControlBot) {
+		return nil, errInvalidBot
 	}
 	if !runner.ResolveCommand(cfg.Agent.OpenCodeCommand) {
 		return nil, errOpenCodeCommand

@@ -10,10 +10,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/google/go-github/v93/github"
 	"gitlab.com/intmaker/abiline/pkg/common"
+	"gitlab.com/intmaker/abiline/pkg/mention"
 )
 
 const (
@@ -47,11 +47,13 @@ type githubEvent struct {
 }
 
 type trigger struct {
+	bot        string
 	target     common.Target
 	event      common.TriggerEvent
 	author     *github.User
+	control    string
 	message    string
-	directives issueDirectives
+	directives mention.Directives
 	at         time.Time
 }
 
@@ -82,19 +84,17 @@ func (e githubEvent) issueComment(bot string) (trigger, error) {
 	if !validTarget(t) || e.Comment.GetID() <= 0 || e.Comment.GetUser().GetLogin() == "" {
 		return trigger{}, errInvalidEvent
 	}
-	body := plainText(e.Comment.GetBody())
-	var directives issueDirectives
-	if t.Type == targetIssue {
-		body, directives = splitIssueDirectives(body)
-	}
+	control, message, directives := mention.Parse(e.Comment.GetBody(), bot, t.Type == targetIssue)
 	return trigger{
+		bot:    bot,
 		target: t,
 		event: common.TriggerEvent{
 			Type: issueCommentEvent,
 			ID:   strconv.FormatInt(e.Comment.GetID(), 10),
 		},
 		author:     e.Comment.GetUser(),
-		message:    commandText(body, bot),
+		control:    control,
+		message:    message,
 		directives: directives,
 		at:         e.Comment.GetCreatedAt().Time,
 	}, nil
@@ -117,7 +117,9 @@ func reviewTrigger(repo string, number int, review *github.PullRequestReview, bo
 	if !shaPattern.MatchString(review.GetCommitID()) || review.GetSubmittedAt().IsZero() {
 		return trigger{}, errInvalidEvent
 	}
+	control, message, _ := mention.Parse(review.GetBody(), bot, false)
 	return trigger{
+		bot:    bot,
 		target: t,
 		event: common.TriggerEvent{
 			Type:    pullReviewEvent,
@@ -125,30 +127,25 @@ func reviewTrigger(repo string, number int, review *github.PullRequestReview, bo
 			HeadSHA: review.GetCommitID(),
 		},
 		author:  review.GetUser(),
-		message: command(review.GetBody(), bot),
+		control: control,
+		message: message,
 		at:      review.GetSubmittedAt().Time,
 	}, nil
 }
 
-func command(body, bot string) string {
-	return commandText(plainText(body), bot)
-}
-
-func commandText(text, bot string) string {
-	end := strings.IndexFunc(text, unicode.IsSpace)
-	if end < 0 || !strings.EqualFold(text[:end], "@"+bot) {
-		return ""
-	}
-	return strings.TrimSpace(text[end:])
-}
-
-func (t trigger) ignored(bot string) bool {
+func (t trigger) skipReason() string {
 	login := os.Getenv("ABI_BOT_LOGIN")
 	if login == "" {
-		login = bot
+		login = t.bot
 	}
-	return t.message == "" || strings.EqualFold(t.author.GetType(), "Bot") ||
-		strings.EqualFold(t.author.GetLogin(), login)
+	if t.message == "" && t.control == "" || strings.EqualFold(t.author.GetType(), "Bot") ||
+		strings.EqualFold(t.author.GetLogin(), login) {
+		return "no actionable bot command"
+	}
+	if t.control == common.ControlRestart && t.message == "" {
+		return "task-restart requires a replacement request"
+	}
+	return ""
 }
 
 func readEvent() (githubEvent, error) {

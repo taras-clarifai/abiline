@@ -1,4 +1,4 @@
-package abicli
+package mention
 
 import (
 	"bytes"
@@ -9,7 +9,7 @@ import (
 	"golang.org/x/net/html"
 )
 
-func plainText(input string) string {
+func PlainText(input string) string {
 	if !strings.Contains(input, "<") {
 		return strings.TrimSpace(input)
 	}
@@ -52,16 +52,4 @@ func plainText(input string) string {
 		}
 		afterHTML = token != html.TextToken
 	}
-}
-
-func clipText(text string, limit int) string {
-	if len(text) <= limit {
-		return text
-	}
-	const marker = "\n[truncated]"
-	end := limit - len(marker)
-	for !utf8.RuneStart(text[end]) {
-		end--
-	}
-	return text[:end] + marker
 }

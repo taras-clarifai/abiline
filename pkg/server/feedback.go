@@ -21,25 +21,90 @@ import (
 	"gitlab.com/intmaker/abiline/pkg/runner"
 )
 
+const (
+	feedbackTimeout = 3 * time.Second
+	workingReply    = "Working on it."
+)
+
 var errInvalidCommentResponse = errors.New("GitHub did not return a result comment ID")
+var errReviewReaction = errors.New("GitHub did not confirm the review reaction")
 var checksLine = regexp.MustCompile(`(?i)checks:[ \t]*([^\r\n]+)`)
 
 func (s *Service) acknowledgeSubmission(ctx context.Context, target common.Target, event common.TriggerEvent) {
-	owner, repo, _ := strings.Cut(target.Repository, "/")
+	if target.Type == targetPull {
+		s.postFeedback(ctx, target, workingReply)
+	}
 	if event.Type == eventIssueComment {
-		id, _ := strconv.ParseInt(event.ID, 10, 64)
-		s.logger.DebugContext(ctx, "reacting to triggering comment", "comment_id", id)
-		if _, _, err := s.github.Reactions.CreateIssueCommentReaction(ctx, owner, repo, id, "eyes"); err != nil {
-			s.logError(ctx, "could not react to triggering comment", err, "comment_id", id)
+		s.reactToComment(ctx, target.Repository, event.ID)
+	}
+}
+
+func (s *Service) acknowledgeControl(ctx context.Context, request common.ControlRequest, reviewID, status string, applied bool) {
+	s.logger.InfoContext(ctx, "task control acknowledged", "command", request.Command, "event_id", request.Event.ID)
+	if status != "" {
+		s.postFeedback(ctx, request.Target, status+"\n\n"+common.StatusMarker)
+	} else if applied && request.Command == common.ControlRestart && request.Target.Type == targetPull {
+		s.postFeedback(ctx, request.Target, workingReply)
+	}
+	switch request.Event.Type {
+	case eventIssueComment:
+		s.reactToComment(ctx, request.Target.Repository, request.Event.ID)
+	case eventPullReview:
+		if err := s.reactToReview(ctx, reviewID); err != nil {
+			s.logError(ctx, "could not react to triggering review", err)
 		}
 	}
-	if target.Type == targetPull {
-		s.logger.DebugContext(ctx, "posting PR acknowledgment")
-		if _, _, err := s.github.Issues.CreateComment(ctx, owner, repo, target.Number, github.IssueCommentRequest{
-			Body: "Working on it.",
-		}); err != nil {
-			s.logError(ctx, "could not post PR acknowledgment", err)
+}
+
+func (s *Service) reactToComment(ctx context.Context, repository, commentID string) {
+	owner, repo, _ := strings.Cut(repository, "/")
+	ctx, cancel := context.WithTimeout(ctx, feedbackTimeout)
+	defer cancel()
+	id, _ := strconv.ParseInt(commentID, 10, 64)
+	s.logger.DebugContext(ctx, "reacting to triggering comment", "comment_id", id)
+	if _, _, err := s.reactions.Reactions.CreateIssueCommentReaction(ctx, owner, repo, id, "eyes"); err != nil {
+		s.logError(ctx, "could not react to triggering comment", err, "comment_id", id)
+	}
+}
+
+// GitHub's REST reaction endpoints cover inline comments, but not the review body.
+func (s *Service) reactToReview(ctx context.Context, nodeID string) error {
+	if nodeID == "" {
+		return errReviewReaction
+	}
+	ctx, cancel := context.WithTimeout(ctx, feedbackTimeout)
+	defer cancel()
+	req, err := s.reactions.NewRequest(ctx, http.MethodPost, "graphql", map[string]any{
+		"query":     `mutation($id: ID!) { addReaction(input: {subjectId: $id, content: EYES}) { reaction { id } } }`,
+		"variables": map[string]string{"id": nodeID},
+	})
+	if err != nil {
+		return err
+	}
+	var result struct {
+		Data struct {
+			AddReaction struct {
+				Reaction struct{ ID string }
+			}
 		}
+	}
+	if _, err := s.reactions.Do(req, &result); err != nil {
+		return err
+	}
+	if result.Data.AddReaction.Reaction.ID == "" {
+		return errReviewReaction
+	}
+	return nil
+}
+
+func (s *Service) postFeedback(ctx context.Context, target common.Target, body string) {
+	ctx, cancel := context.WithTimeout(ctx, feedbackTimeout)
+	defer cancel()
+	owner, repo, _ := strings.Cut(target.Repository, "/")
+	if _, _, err := s.feedback.Issues.CreateComment(ctx, owner, repo, target.Number, github.IssueCommentRequest{
+		Body: body,
+	}); err != nil {
+		s.logError(ctx, "could not post GitHub feedback", err)
 	}
 }
 
@@ -108,7 +173,7 @@ func (s *Service) ensureResultComment(ctx context.Context, execution db.ListPend
 		}
 	}
 	s.logger.DebugContext(ctx, "posting result comment")
-	comment, _, err := s.github.Issues.CreateComment(ctx, owner, repo, number, github.IssueCommentRequest{
+	comment, _, err := s.feedback.Issues.CreateComment(ctx, owner, repo, number, github.IssueCommentRequest{
 		Body: text + "\n\n" + marker,
 	})
 	if err != nil {
@@ -123,7 +188,7 @@ func (s *Service) ensureResultComment(ctx context.Context, execution db.ListPend
 func (s *Service) findResultComment(ctx context.Context, owner, repo string, number int, marker string, startedAt sql.NullInt64) (int64, error) {
 	authorID := s.commentAuthorID.Load()
 	if authorID == 0 {
-		user, _, err := s.github.Users.Get(ctx, "")
+		user, _, err := s.feedback.Users.Get(ctx, "")
 		if err != nil {
 			return 0, err
 		}
@@ -141,7 +206,7 @@ func (s *Service) findResultComment(ctx context.Context, owner, repo string, num
 		options.Since = &since
 	}
 	for {
-		comments, response, err := s.github.Issues.ListComments(ctx, owner, repo, number, options)
+		comments, response, err := s.feedback.Issues.ListComments(ctx, owner, repo, number, options)
 		if err != nil {
 			return 0, err
 		}

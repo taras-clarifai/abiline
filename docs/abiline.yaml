@@ -9,6 +9,8 @@ server:
 max_concurrent: 2
 # Replace with verified GitHub authors. Empty or omitted allows any verified author.
 allowed_usernames: [your-github-login]
+# Must match abi-cli init --bot for task controls, without the @.
+control_bot: abi
 # Override systemd's STATE_DIRECTORY only for a different private state root (0700).
 # root_directory: /var/lib/abiline
 

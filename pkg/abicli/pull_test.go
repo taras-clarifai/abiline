@@ -50,6 +50,12 @@ func TestPullDispatch(t *testing.T) {
 			wantCommand: "fix  review feedback",
 		},
 		{
+			name:        "review with extra markup is work",
+			event:       "pull_request_review",
+			payload:     `{"action":"submitted",` + repo + `,"pull_request":` + pull + `,"review":` + strings.Replace(review, "fix <span>hidden</span> review feedback", "task-finish <xyz>", 1) + `}`,
+			wantCommand: "task-finish",
+		},
+		{
 			name:        "verified bridge",
 			event:       "workflow_run",
 			payload:     `{"action":"completed",` + repo + `,"workflow_run":{"event":"pull_request_review","conclusion":"success","head_branch":"topic","head_repository":{"id":10},"actor":{"id":7},"created_at":"2026-10-17T12:00:03Z"}}`,
@@ -96,11 +102,14 @@ func TestPullDispatch(t *testing.T) {
 					reviewFetches.Add(1)
 					fmt.Fprint(w, review)
 				case path + "/pulls/12/reviews":
-					fmt.Fprint(w, `[`+review+`,{"id":444,"body":"Previous review","state":"COMMENTED"}]`)
+					fmt.Fprint(w, `[`+review+`,{"id":444,"body":"Previous review","state":"COMMENTED"},{"id":445,"body":"@abi task-status"}]`)
 				case path + "/issues/12/comments":
-					fmt.Fprint(w, `[{"id":123,"body":"update PR"},{"id":222,"body":"Earlier discussion"}]`)
+					fmt.Fprint(w, `[{"id":123,"body":"update PR"},{"id":222,"body":"Earlier discussion"},
+						{"id":223,"body":" \n@ABI\ttask-status \r\n"},{"id":224,"body":"@abi task-status page needs work"},
+						{"id":225,"body":"Control reply\n\n<!-- abiline:status -->"}]`)
 				case path + "/pulls/12/comments", path + "/pulls/12/reviews/456/comments":
-					fmt.Fprint(w, `[{"id":777,"pull_request_review_id":456,"path":"api.go","line":42,"body":"Inline <i>hidden</i> feedback"}]`)
+					fmt.Fprint(w, `[{"id":777,"pull_request_review_id":456,"path":"api.go","line":42,"body":"Inline <i>hidden</i> feedback"},
+						{"id":778,"path":"api.go","body":"@abi TASK-STATUS"}]`)
 				case path + "/pulls/12/files":
 					if r.URL.Query().Get("page") == "2" {
 						t.Error("fetched changed files beyond the first page")
@@ -138,6 +147,10 @@ func TestPullDispatch(t *testing.T) {
 					}
 					if strings.Contains(body.Context, tt.wantCommand) || strings.Contains(body.Context, "hidden") {
 						t.Errorf("trigger or HTML leaked into context: %q", body.Context)
+					}
+					if !strings.Contains(body.Context, "@abi task-status page needs work") ||
+						strings.Count(strings.ToLower(body.Context), "status") != 1 || strings.Contains(body.Context, "Control reply") {
+						t.Errorf("incorrect control filtering: %q", body.Context)
 					}
 					w.WriteHeader(http.StatusAccepted)
 					fmt.Fprint(w, `{"task_id":"task_12","execution_id":"exec_12","status":"queued"}`)

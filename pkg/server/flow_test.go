@@ -663,6 +663,22 @@ func TestIntegrationWorkspaceSubmodules(t *testing.T) {
 			if _, _, err := service.prepare(t.Context(), id); err != nil {
 				t.Fatalf("reuse workspace: %v", err)
 			}
+			if enabled {
+				module := filepath.Join(workspace.Path, "dep/dep")
+				for _, name := range []string{"README", "new"} {
+					if err := os.WriteFile(filepath.Join(module, name), []byte("partial"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := workspace.ShelveChanges(t.Context(), "exec_interrupted"); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := service.prepare(t.Context(), id); err != nil {
+					t.Fatalf("dirty submodule after interruption: %v", err)
+				}
+				fixtureGit(t, module, "cat-file", "-e", "stash:README")
+				fixtureGit(t, module, "cat-file", "-e", "stash^3:new")
+			}
 		})
 	}
 }
@@ -1143,6 +1159,7 @@ func newIssueFixture(t *testing.T, allowed []string, extraHandlers ...func(http.
 	}
 	cfg := &Config{
 		APIKey:        "key",
+		ControlBot:    "abi",
 		AllowedUsers:  allowed,
 		EncryptionKey: make([]byte, 32),
 		DatabasePath:  path,

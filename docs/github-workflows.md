@@ -8,6 +8,28 @@ Start a new issue comment, PR comment or formal review body with `@abi` followed
 
 To follow up, post a new command on the issue or its linked PR. For example, submit a review with inline comments and the review body `@abi Address my inline comments and run the API tests.`
 
+## Control a task
+
+Task controls require the `task-` prefix. Unprefixed mentions such as `@abi finish` are ordinary work requests.
+
+Post `@abi task-status` on the issue or PR to see the task ID, lifecycle, age, active or most recent execution, elapsed time since submission and whether OpenCode is running. The reply goes to the thread where you asked. An untracked thread gets a no-task reply.
+
+Post `@abi task-stop` (also `@abi task-cancel` or `@abi task-abort`) to cancel the current OpenCode run. This leaves the task open and any queued follow-ups in place.
+
+To replace the current request, include the new instructions after `task-restart`:
+
+> @abi task-restart Use cursor pagination instead. Test the last page.
+
+Abiline queues the text after `task-restart` with the same discussion context and task settings as a normal request. A bare `@abi task-restart` is skipped. Stop and restart only apply while OpenCode is running. Abiline logs and ignores them during setup, hooks, Git publication and PR creation. It ignores replays and events posted before the current run started, comparing timestamps to the second.
+
+Post `@abi task-finish` on the issue or PR to end the entire task without closing either on GitHub. This works even when OpenCode is idle. Abiline stops any active OpenCode run, cancels queued requests and rejects further work on the task. An issue and its linked PR share this decision.
+
+Finish uses the same [cleanup process](architecture.md#publication-and-cleanup) as closure. Cleanup waits for active operations to settle, runs any required tag cleanup and clears the saved environment. Check `@abi task-status` for `finalizing` or `finalized`. Closing the issue or PR later does not repeat completed cleanup.
+
+The usual author and event checks apply. Except for `task-restart`, the mention and command must be the entire original comment or review body, ignoring case and surrounding whitespace. Extra text, HTML or directives make it ordinary work, for example `@abi task-finish <xyz>` or `@abi task-stop retrying failed downloads`. Control requests and status replies are excluded from future discussion context. Abiline acknowledges controls with an eyes reaction. Failures to react or post feedback are logged independently of task execution and publication.
+
+`abi-cli init` sends `POST /tasks/control` with `target`, `event` and the normalized `command` (`status`, `stop`, `restart` or `finish`) and expects `204`. Restart also sends `message` and `context`. The server fetches the GitHub body and checks the mention, command and replacement instructions. If you change `--bot`, set `control_bot` in the server configuration to the same name without `@` (default: `abi`). The CLI leaves `task_id` unset, so the existing workflow skips `submit`. Update both the server and CLI to use these commands.
+
 ## Supported events
 
 The standard workflows handle all the events below. The per-event examples are for custom installations.

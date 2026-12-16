@@ -20,9 +20,27 @@ SELECT EXISTS (
     SELECT 1 FROM executions WHERE task_id = ? AND status IN ('preparing', 'running', 'publishing', 'reconciling')
 );
 
+-- name: GetTaskExecutionStatus :one
+SELECT id, status, created_at, finished_at
+FROM executions WHERE sequence = coalesce(
+    (SELECT active.sequence FROM executions AS active
+     WHERE active.task_id = sqlc.arg(task_id) AND active.status IN ('preparing', 'running', 'publishing', 'reconciling')
+     ORDER BY active.sequence DESC LIMIT 1),
+    (SELECT latest.sequence FROM executions AS latest
+     WHERE latest.task_id = sqlc.arg(task_id) ORDER BY latest.sequence DESC LIMIT 1)
+);
+
+-- name: RecordControlEvent :execrows
+INSERT INTO control_events (target_repository, event_type, event_id)
+VALUES (?, ?, ?) ON CONFLICT DO NOTHING;
+
 -- name: CancelQueuedExecutions :exec
 UPDATE executions SET status = 'cancelled', finished_at = unixepoch(), comment_state = 'pending'
 WHERE task_id = ? AND status = 'queued';
+
+-- name: CancelQueuedRestart :exec
+UPDATE executions SET status = 'cancelled', finished_at = unixepoch(), comment_state = 'pending', error = ?
+WHERE id = ? AND status = 'queued';
 
 -- name: ListPendingComments :many
 SELECT e.id, e.task_id, e.target_repository, e.target_number, e.status, e.comment_attempts, e.comment_started_at,

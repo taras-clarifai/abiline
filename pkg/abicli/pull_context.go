@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/google/go-github/v93/github"
+	"gitlab.com/intmaker/abiline/pkg/common"
 )
 
 func pullContext(ctx context.Context, gh *github.Client, t trigger, pull *github.PullRequest, log io.Writer) (string, error) {
@@ -50,7 +51,7 @@ func pullContext(ctx context.Context, gh *github.Client, t trigger, pull *github
 		}
 		fmt.Fprintf(&text, "\nChanged files:\n%s", clipText(changed.String(), fieldLimit))
 	}
-	return strings.TrimSpace(clipText(text.String(), contextLimit)), nil
+	return strings.TrimSpace(clipText(text.String(), common.MaxGitHubContextBytes)), nil
 }
 
 func (t trigger) reviewEntry(review *github.PullRequestReview) string {
@@ -74,7 +75,7 @@ func inlineContext(ctx context.Context, gh *github.Client, t trigger) (current, 
 		}
 		current, err = recentContext("list trigger's inline comments", func(options *github.ListOptions) ([]*github.PullRequestComment, *github.Response, error) {
 			return gh.PullRequests.ListReviewComments(ctx, owner, repo, number, reviewID, options)
-		}, inlineEntry)
+		}, t.inlineEntry)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -90,13 +91,13 @@ func inlineContext(ctx context.Context, gh *github.Client, t trigger) (current, 
 		if !t.at.IsZero() && comment.GetCreatedAt().After(t.at) {
 			return ""
 		}
-		return inlineEntry(comment)
+		return t.inlineEntry(comment)
 	})
 	return current, other, err
 }
 
-func inlineEntry(comment *github.PullRequestComment) string {
-	body := contextField(comment.GetBody())
+func (t trigger) inlineEntry(comment *github.PullRequestComment) string {
+	body := t.commentBody(comment.GetBody())
 	if body == "" {
 		return ""
 	}
