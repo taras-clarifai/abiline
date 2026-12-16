@@ -187,6 +187,17 @@ task=task_REPLACE_ME
 sudo journalctl -u abiline.service --no-pager -o cat | jq -Rc --arg task "$task" 'fromjson? | select(.task_id == $task)'
 ```
 
+Follow OpenCode activity for an issue or PR by its repository and number:
+
+```bash
+ref='owner/repo#42'
+sudo journalctl -fu abiline.service -o cat | jq --unbuffered -Rc --arg ref "$ref" 'fromjson? | select(.session_id != null and (.github_issue == $ref or .github_pr == $ref))'
+```
+
+Each active run logs an `OpenCode heartbeat` every 30 seconds. `elapsed_seconds` measures time since the run started. `quiet_seconds` measures time since the last session event, or since startup if `last_event` is `none`. A long model response or tool call can be quiet even when the run is healthy.
+
+`steps` counts steps started and `tool_calls` counts tools that finished or failed in this execution. `last_tool` is the last tool to report a result. Unknown event and tool names appear as `other`. `OpenCode retry scheduled` reports the attempt and next retry time, and `OpenCode waiting for background jobs` reports the job count as soon as OpenCode announces the wait.
+
 Look for `publication attempt failed` and `execution finished` at ERROR level. `publication_write` identifies the last authorized write (`push` or `draft`); an empty value means no write was authorized. `workflow_changes` indicates whether the outgoing history touched `.github/workflows/`. Git rejection reasons are classified without logging raw hook output. For API failures, check `github_status` and `github_request_id`.
 
 ### OpenCode session

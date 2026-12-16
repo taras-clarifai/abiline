@@ -47,6 +47,45 @@ func TestIntegrationWorkerLogsAgentFailure(t *testing.T) {
 	}
 }
 
+func TestIntegrationWorkerLogsOpenCodeWaits(t *testing.T) {
+	service := workerFixture(t)
+	var logs bytes.Buffer
+	service.logger = common.NewLoggerAtLevel(&logs, slog.LevelDebug)
+	setAgentScript(t, service, `cat <<EOF
+{"type":"retry","sessionID":"$4","attempt":2,"nextRetryAt":1893456000000,"error":{"message":"private response"}}
+{"type":"background_wait","sessionID":"$4","jobs":[{"title":"private command"},{"title":"private subagent"}]}
+EOF`)
+	execution := executeIssueFixture(t, service)
+	task, err := service.store.GetTaskByID(t.Context(), execution.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if execution.Status != "succeeded" || strings.Contains(logs.String(), "private") {
+		t.Fatal("expected a successful run without logging OpenCode content")
+	}
+	var retry, waiting bool
+	decoder := json.NewDecoder(&logs)
+	for decoder.More() {
+		var event map[string]any
+		if err := decoder.Decode(&event); err != nil {
+			t.Fatal(err)
+		}
+		if event["level"] != "DEBUG" || event["task_id"] != task.ID || event["execution_id"] != execution.ID ||
+			event["github_issue"] != "owner/tracker#42" || event["session_id"] != task.SessionID {
+			continue
+		}
+		switch event["msg"] {
+		case "OpenCode retry scheduled":
+			retry = event["attempt"] == float64(2) && event["next_retry_at"] == "2030-01-01T00:00:00Z"
+		case "OpenCode waiting for background jobs":
+			waiting = event["background_jobs"] == float64(2)
+		}
+	}
+	if !retry || !waiting {
+		t.Fatalf("missing OpenCode diagnostics: retry=%v waiting=%v", retry, waiting)
+	}
+}
+
 func TestIntegrationFailedPRPublication(t *testing.T) {
 	for _, test := range []struct {
 		name      string

@@ -73,7 +73,7 @@ func (w Workspace) RunOpenCode(runCtx context.Context, prefix []string, model, s
 		writer.Close()
 		exited <- err
 	}()
-	summary, streamErr := readAgentEvents(stdout, session)
+	summary, streamErr := w.readAgentEvents(ctx, stdout, session)
 	if streamErr != nil {
 		cancel()
 	}
@@ -98,7 +98,10 @@ func (w Workspace) RunOpenCode(runCtx context.Context, prefix []string, model, s
 	return summary, nil
 }
 
-func readAgentEvents(stdout io.Reader, session string) (string, error) {
+func (w Workspace) readAgentEvents(ctx context.Context, stdout io.Reader, session string) (string, error) {
+	progress, stop := w.startAgentProgress(ctx, session)
+	defer stop()
+
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 4096), 2<<20)
 	summary := boundedOutput{limit: 32 << 10}
@@ -109,7 +112,8 @@ func readAgentEvents(stdout io.Reader, session string) (string, error) {
 			SessionID string          `json:"sessionID"`
 			Error     json.RawMessage `json:"error"`
 			Part      struct {
-				Text string `json:"text"`
+				Text string          `json:"text"`
+				Tool json.RawMessage `json:"tool"`
 			} `json:"part"`
 		}
 		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil || event.Type == "" ||
@@ -130,6 +134,9 @@ func readAgentEvents(stdout io.Reader, session string) (string, error) {
 			continue
 		}
 		seenSession = true
+		if progress != nil {
+			progress.record(ctx, event.Type, event.Part.Tool, scanner.Bytes())
+		}
 		switch event.Type {
 		case "step_start":
 			// A background command can resume OpenCode after a provisional answer.
