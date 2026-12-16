@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jpillora/backoff"
 	"gitlab.com/intmaker/abiline/pkg/common"
 )
 
@@ -100,6 +101,26 @@ func (e responseError) Error() string {
 }
 
 func (a *api) post(ctx context.Context, path string, body []byte, accepted ...int) ([]byte, error) {
+	const maxRetries = 5
+	delays := backoff.Backoff{
+		Min: time.Second,
+		Max: 16 * time.Second,
+	}
+	for attempt := 0; ; attempt++ {
+		reply, err := a.postOnce(ctx, path, body, accepted)
+		status, ok := err.(responseError)
+		if !ok || status.status != http.StatusTooManyRequests || attempt == maxRetries {
+			return reply, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("POST %s: %w", path, ctx.Err())
+		case <-time.After(delays.Duration()):
+		}
+	}
+}
+
+func (a *api) postOnce(ctx context.Context, path string, body []byte, accepted []int) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, errServerURL

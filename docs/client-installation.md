@@ -2,6 +2,8 @@
 
 The client uses `abi-cli` and GitHub Actions to send requests to the [Abiline server](server-installation.md). The job ends once the server accepts the request. The runner needs neither OpenCode nor a model provider key.
 
+If the Abiline server returns HTTP 429, `abi-cli` retries the request up to five times, waiting 1, 2, 4, 8 and 16 seconds between attempts. Other HTTP errors are returned immediately.
+
 ## 1. Install `abi-cli`
 
 Start with a [trusted Linux Actions runner](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners) labeled `abi` that can reach the server. Keep `RUNNER_TEMP` on a filesystem that supports hard links and private file permissions. `abi-cli init` uses a hard link to create its state file without overwriting an existing request.
