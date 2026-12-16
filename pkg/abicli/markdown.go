@@ -16,14 +16,18 @@ var markdownParser = parser.NewParser(
 	parser.WithParagraphTransformers(parser.DefaultParagraphTransformers()...),
 )
 
-func splitIssueSource(body string) (string, []string) {
-	const prefix = "repo:"
-	if !strings.Contains(body, "\n"+prefix) {
-		return body, nil
+type issueDirectives struct {
+	repos []string
+	tags  []string
+}
+
+func splitIssueDirectives(body string) (string, issueDirectives) {
+	var directives issueDirectives
+	if !strings.Contains(body, "\nrepo:") && !strings.Contains(body, "\ntag:") {
+		return body, directives
 	}
 	document := markdownParser.Parse(text.NewReader([]byte(body)))
 	var message strings.Builder
-	var sources []string
 	var keptFrom int
 	for block := document.FirstChild(); block != nil; block = block.NextSibling() {
 		if block.Kind() != ast.KindParagraph {
@@ -35,17 +39,28 @@ func splitIssueSource(body string) (string, []string) {
 				continue
 			}
 			start := line.Segment.Start
-			if start == 0 || body[start-1] != '\n' || !strings.HasPrefix(body[start:], prefix) {
+			if start == 0 || body[start-1] != '\n' {
 				continue
 			}
-			value, rest, _ := strings.Cut(body[start+len(prefix):], "\n")
-			sources = append(sources, strings.TrimSpace(value))
+			raw, rest, _ := strings.Cut(body[start:], "\n")
+			key, value, ok := strings.Cut(raw, ":")
+			if !ok {
+				continue
+			}
+			switch key {
+			case "repo":
+				directives.repos = append(directives.repos, strings.TrimSpace(value))
+			case "tag":
+				directives.tags = append(directives.tags, strings.TrimSpace(value))
+			default:
+				continue
+			}
 			message.WriteString(body[keptFrom:start])
 			keptFrom = len(body) - len(rest)
 		}
 	}
 	message.WriteString(body[keptFrom:])
-	return message.String(), sources
+	return message.String(), directives
 }
 
 // Mask literal angle brackets for the HTML tokenizer while keeping the original byte offsets.

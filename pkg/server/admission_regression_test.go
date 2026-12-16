@@ -75,7 +75,7 @@ func TestIntegrationLinkedPullAdmission(t *testing.T) {
 	response := post(handler, "/tasks/init", "key", "{"+trigger+"}")
 	var reply common.InitResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &reply); err != nil || response.Code != 200 ||
-		reply.TaskID != id || reply.SetupRequired == nil || *reply.SetupRequired {
+		reply.TaskID != id || reply.Created == nil || *reply.Created {
 		t.Fatalf("linked PR did not resolve to the issue task: %d %s", response.Code, response.Body)
 	}
 	body := fmt.Sprintf(`{"task_id":%q,%s,"message":"Update draft"}`, id, trigger)

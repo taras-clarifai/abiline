@@ -25,13 +25,13 @@ OpenCode picks up the same conversation, workspace and branch. You decide when t
 
 - Start work from issue comments, PR comments or reviews. Continue on an existing PR, including one you opened yourself.
 - Limit who can request work and how many tasks can run at once. Requests for the same task or branch run in order.
-- Set up resources such as a test database once per task and clean up on closure or inactivity.
+- Use a [task tag](docs/server-installation.md#task-tags) to provision a test database or other resources on the server and clean up on closure or inactivity.
 - Run hooks when a workspace is created, before and after OpenCode runs, and before publishing changes.
 - Keep tasks in a durable SQLite queue so a server restart does not lose pending requests.
 
 ## Security
 
-The agent can run code from the repository. For production, use a Linux server with the supplied [systemd unit](docs/abiline.service) and a separate OS account for the trusted Actions runner. The [example configuration](docs/abiline.yaml) relies on [jai](https://jai.scs.stanford.edu/) to isolate OpenCode, workspace Git, hooks and cleanup from the server's private files. Only the OpenCode jail gets the provider login.
+The agent can run code from the repository. For production, use a Linux server with the supplied [systemd unit](docs/abiline.service) and a separate OS account for the trusted Actions runner. The [example configuration](docs/abiline.yaml) uses [jai](https://jai.scs.stanford.edu/) to isolate OpenCode, workspace Git, hooks and tag commands from the server's private files. Only the OpenCode jail gets the provider login.
 
 Abiline also supports [raw mode](docs/server-installation.md#execution-commands). Commands run directly as the service account with **no filesystem isolation**. A separate Git checkout alone does not protect credentials or other tasks.
 

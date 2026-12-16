@@ -1,4 +1,4 @@
-# Standalone issue example with optional PostgreSQL provisioning. See "Optional setup and cleanup" in ../github-workflows.md.
+# Standalone issue example with an optional server-managed task tag.
 # For the standard install, copy only abiline.yml and abiline-review.yml to .github/workflows/.
 name: Abiline issue comment
 
@@ -24,6 +24,7 @@ jobs:
       ABI_BOT_LOGIN: ${{ vars.ABI_BOT_LOGIN }}
       ABI_PROJECT_INSTRUCTION: ${{ vars.ABI_PROJECT_INSTRUCTION }}
       ABI_SUBMODULES: ${{ vars.ABI_SUBMODULES }}
+      ABI_TASK_TAG: ${{ vars.ABI_TASK_TAG }}
     steps:
       - name: Create private request directory
         run: |
@@ -41,30 +42,14 @@ jobs:
           abi-cli init --bot abi --state "$ABI_WORKDIR/state.json" \
             --source "$ABI_SOURCE_REPOSITORY" --base "$ABI_BASE_BRANCH"
 
-      - name: Provision example database
-        id: provision
-        if: steps.abi.outputs.setup_required == 'true' && vars.ABI_PROVISION == 'true'
-        env:
-          ABI_TASK_ID: ${{ steps.abi.outputs.task_id }}
-        run: |
-          umask 077
-          /opt/abi/setup.sh "$ABI_TASK_ID" > "$ABI_WORKDIR/setup.json"
-
       - name: Submit task
         if: steps.abi.outputs.task_id != ''
         env:
           ABI_AGENT_API_KEY: ${{ secrets.ABI_AGENT_API_KEY }}
-          ABI_PROVISION_OUTCOME: ${{ steps.provision.outcome }}
-        shell: bash
-        run: |
-          setup=()
-          if [[ "$ABI_PROVISION_OUTCOME" == success ]]; then
-            setup=(--env-file "$ABI_WORKDIR/setup.json" --cleanup-file /opt/abi/cleanup.sh)
-          fi
-          abi-cli submit --state "$ABI_WORKDIR/state.json" "${setup[@]}"
+        run: abi-cli submit --state "$ABI_WORKDIR/state.json"
 
       - name: Remove local request files
         if: always() && env.ABI_WORKDIR != ''
         run: |
-          rm -f -- "$ABI_WORKDIR/state.json" "$ABI_WORKDIR/setup.json"
+          rm -f -- "$ABI_WORKDIR/state.json"
           rmdir -- "$ABI_WORKDIR"

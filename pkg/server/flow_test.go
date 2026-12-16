@@ -66,7 +66,7 @@ func TestIntegrationReserveIssue(t *testing.T) {
 		case 200:
 			var body common.InitResponse
 			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil ||
-				body.TaskID == "" || body.SetupRequired == nil || !*body.SetupRequired {
+				body.TaskID == "" || body.Created == nil || !*body.Created {
 				t.Fatalf("invalid reservation %s: %v", response.Body, err)
 			}
 			granted++
@@ -116,7 +116,7 @@ func TestIntegrationNewIssueSourceOnlyAppliesDuringReservation(t *testing.T) {
 	response := post(handler, "/tasks/init", "key", init)
 	var reservation common.InitResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &reservation); err != nil || response.Code != http.StatusOK ||
-		reservation.TaskID == "" || reservation.SetupRequired == nil || !*reservation.SetupRequired {
+		reservation.TaskID == "" || reservation.Created == nil || !*reservation.Created {
 		t.Fatalf("initial reservation: %d %s (%v)", response.Code, response.Body, err)
 	}
 	followup := `{` + target + `,` + followupEvent + `,"new_issue_source":{"repository":"owner/other","base_branch":"next"}}`
@@ -131,7 +131,7 @@ func TestIntegrationNewIssueSourceOnlyAppliesDuringReservation(t *testing.T) {
 		response := post(handler, "/tasks/init", "key", body)
 		var reply common.InitResponse
 		if err := json.Unmarshal(response.Body.Bytes(), &reply); err != nil || response.Code != http.StatusOK ||
-			reply.TaskID != reservation.TaskID || reply.SetupRequired == nil || *reply.SetupRequired {
+			reply.TaskID != reservation.TaskID || reply.Created == nil || *reply.Created {
 			t.Fatalf("follow-up reservation: %d %s (%v)", response.Code, response.Body, err)
 		}
 	}
@@ -155,8 +155,7 @@ func TestIntegrationSubmitReplay(t *testing.T) {
 	handler := service.Handler()
 	id := reserveFixture(t, handler)
 	body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
-		"event":{"type":"issue_comment","id":"100"},"message":"first prompt","context":"opaque",
-		"setup":{"environment":{"DB_NAME":"fixture-database"}}}`, id)
+		"event":{"type":"issue_comment","id":"100"},"message":"first prompt","context":"opaque"}`, id)
 	wrongEvent := strings.Replace(body, `"100"`, `"103"`, 1)
 	if response := post(handler, "/tasks", "key", wrongEvent); response.Code != 409 {
 		t.Fatalf("mismatched initial event ID: %d %s", response.Code, response.Body)
@@ -183,7 +182,7 @@ func TestIntegrationSubmitReplay(t *testing.T) {
 		t.Fatalf("got %d reactions for one accepted comment", reactions.Load())
 	}
 	init := post(handler, "/tasks/init", "key", initIssue)
-	if init.Code != 200 || !strings.Contains(init.Body.String(), `"setup_required":false`) {
+	if init.Code != 200 || !strings.Contains(init.Body.String(), `"created":false`) {
 		t.Fatalf("initialized task did not resolve: %d %s", init.Code, init.Body)
 	}
 	followup := post(handler, "/tasks", "key", `{"task_id":"`+id+`","target":{"repository":"owner/tracker","type":"issue","number":42},
@@ -316,12 +315,12 @@ func TestIntegrationExpireReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	task, err := store.GetTaskByID(context.Background(), id)
-	if err != nil || task.Lifecycle != "finalizing" || task.InitializedAt.Valid {
-		t.Fatalf("interrupted setup was not held: %q, %v", task.Lifecycle, err)
+	if err != nil || task.Lifecycle != "finalized" || task.InitializedAt.Valid {
+		t.Fatalf("unsubmitted reservation was not finalized: %q, %v", task.Lifecycle, err)
 	}
 	response := post(handler, "/tasks/init", "key", initIssue)
 	if response.Code != 409 {
-		t.Fatalf("expired setup granted a second reservation: %d %s", response.Code, response.Body)
+		t.Fatalf("expired task granted a second reservation: %d %s", response.Code, response.Body)
 	}
 }
 
@@ -468,89 +467,62 @@ func TestIntegrationProgressLabels(t *testing.T) {
 }
 
 func TestIntegrationProvisionedCleanup(t *testing.T) {
-	service, store, closed := newIssueFixture(t, nil)
+	service := workerFixture(t)
+	setAgentScript(t, service, ":")
+	store := service.store
 	directory := t.TempDir()
 	service.cfg.Hooks.TimeoutSeconds = 3
 	t.Setenv("HOME", directory)
 	t.Setenv("ABI_AGENT_API_KEY", "controller-secret")
 
 	handler := service.Handler()
-	id := reserveFixture(t, handler)
 	value := "line one\n$literal=#;\"\\\n"
 	effect := filepath.Join(directory, "effect")
-	request := common.SubmitRequest{
-		TaskID: id,
-		Target: common.Target{
-			Repository: "owner/tracker",
-			Type:       targetIssue,
-			Number:     42,
-		},
-		Event: common.TriggerEvent{
-			Type: eventIssueComment,
-			ID:   "100",
-		},
-		Message: "coding request",
-		Setup: &common.TaskSetup{
-			Environment: map[string]string{
+	service.cfg.TaskTags = map[string]TaskTagConfig{
+		"fixture": {
+			Setup: environmentCommand(t, map[string]string{
 				"TASK_VALUE":  value,
 				"TASK_EFFECT": effect,
 				"TASK_EMPTY":  "",
-			},
-			Cleanup: "set -eu\n[ \"$PWD\" = / ]\n[ \"$ROLE\" = cleanup ]\n[ -z \"${ABI_AGENT_API_KEY+x}\" ]\n[ -z \"$TASK_EMPTY\" ]\n" +
-				"if [ ! -e \"$TASK_EFFECT\" ]; then : > \"$TASK_EFFECT\"; exit 1; fi\n" +
-				"printf '%s' \"$TASK_VALUE\" > \"$TASK_EFFECT\"\n",
+			}),
+			Cleanup: []string{"/bin/sh", "-euc", `
+				test "$PWD" = /
+				test -z "${ABI_AGENT_API_KEY+x}"
+				test -z "$TASK_EMPTY"
+				if [ ! -e "$TASK_EFFECT" ]; then : > "$TASK_EFFECT"; exit 1; fi
+				printf '%s' "$TASK_VALUE" > "$TASK_EFFECT"`, "cleanup"},
 		},
 	}
-	payload, err := json.Marshal(request)
+	id := reserveTagged(t, service, "fixture")
+	payload := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
+		"event":{"type":"issue_comment","id":"100"},"message":"coding request"}`, id)
+	reply := post(handler, "/tasks", "key", payload)
+	if reply.Code != http.StatusAccepted {
+		t.Fatal(reply.Body.String())
+	}
+	ctx := t.Context()
+	claim, err := service.claim(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reply := post(handler, "/tasks", "key", string(payload)); reply.Code != http.StatusBadRequest {
-		t.Fatalf("accepted cleanup without a configured command: %d", reply.Code)
+	if err := service.execute(ctx, claim.ID); err != nil {
+		t.Fatal(err)
 	}
-	cleanupCommand := []string{"/usr/bin/env", "ROLE=cleanup", "/bin/sh", "-s"}
-	service.cfg.Cleanup.Command = cleanupCommand
-	service.cfg.Environment.ReservedPrefixes = []string{"BOX_"}
-	blocked := strings.Replace(string(payload), `"TASK_VALUE"`, `"BOX_CONFIG"`, 1)
-	if reply := post(handler, "/tasks", "key", blocked); reply.Code != http.StatusBadRequest {
-		t.Fatalf("accepted launcher settings from a workflow: %d", reply.Code)
+	if err := service.requestFinalization(ctx, id, issueClosed, sql.NullInt64{}); err != nil {
+		t.Fatal(err)
 	}
-	reply := post(handler, "/tasks", "key", string(payload))
-	if reply.Code != 202 {
-		t.Fatalf("setup not accepted: %d %s", reply.Code, reply.Body)
-	}
-	closed.Store(true)
-	finalize := `{"target":{"repository":"owner/tracker","type":"issue","number":42},"reason":"issue_closed"}`
-	if response := post(handler, "/tasks/finalize", "key", finalize); response.Code != 202 {
-		t.Fatal(response.Body.String())
-	}
-	ctx := context.Background()
 	now := time.Now().Unix()
 	pending, err := store.ListPendingCleanup(ctx, now)
 	if err != nil || len(pending) != 1 {
 		t.Fatalf("pending cleanup: %d, %v", len(pending), err)
 	}
-	service.cfg.Cleanup.Command = nil
-	if err := service.cleanup(ctx, pending[0]); err == nil {
-		t.Fatal("saved cleanup succeeded without a configured command")
-	}
-	if _, err := os.Stat(effect); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("saved cleanup ran without a configured command")
-	}
-	service.cfg.Cleanup.Command = cleanupCommand
 	service.cfg.Environment.ReservedPrefixes = []string{"TASK_"}
 	if err := service.cleanup(ctx, pending[0]); !errors.Is(err, runner.ErrInvalidEnvironment) {
 		t.Fatalf("did not check stored values against the current environment policy: %v", err)
 	}
 	service.cfg.Environment.ReservedPrefixes = nil
 	damaged := pending[0]
-	damaged.Cleanup = []byte{}
-	if err := service.cleanup(ctx, damaged); err == nil {
-		t.Fatal("empty cleanup ciphertext was accepted")
-	}
-	damaged = pending[0]
 	damaged.SetupEnvironment = []byte{}
-	damaged.Cleanup = service.cipher.Seal("tasks", id, "cleanup", ":")
 	if err := service.cleanup(ctx, damaged); err == nil {
 		t.Fatal("empty environment ciphertext was accepted")
 	}
@@ -558,7 +530,7 @@ func TestIntegrationProvisionedCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	task, err := store.GetTaskByID(ctx, id)
-	if err != nil || task.Lifecycle != "finalizing" || len(task.Cleanup) == 0 || len(task.SetupEnvironment) == 0 {
+	if err != nil || task.Lifecycle != "finalizing" || len(task.SetupEnvironment) == 0 {
 		t.Fatalf("failed cleanup was not retained: %q, %v", task.Lifecycle, err)
 	}
 	store = reopenFixture(t, service)
@@ -590,10 +562,10 @@ func TestIntegrationProvisionedCleanup(t *testing.T) {
 		t.Fatalf("environment did not round-trip: %q, %v", got, err)
 	}
 	task, err = store.GetTaskByID(ctx, id)
-	if err != nil || task.Lifecycle != "finalized" || len(task.Cleanup) != 0 || len(task.SetupEnvironment) != 0 {
+	if err != nil || task.Lifecycle != "finalized" || len(task.SetupEnvironment) != 0 {
 		t.Fatalf("cleanup did not finalize: %q, %v", task.Lifecycle, err)
 	}
-	replayed := post(handler, "/tasks", "key", string(payload))
+	replayed := post(handler, "/tasks", "key", payload)
 	if replayed.Code != 202 || replayed.Body.String() != reply.Body.String() {
 		t.Fatal("erasing setup changed the receipt")
 	}
@@ -705,6 +677,7 @@ func workerFixture(t *testing.T, extraHandlers ...func(http.ResponseWriter, *htt
 	service.cfg.RepositoriesPath = filepath.Join(service.cfg.RootDirectory, "repositories")
 	service.cfg.Workspace.GitCommand = []string{"/usr/bin/git"}
 	service.cfg.Hooks.Command = []string{"/bin/sh", "-s"}
+	service.cfg.Hooks.TimeoutSeconds = 3
 	service.cfg.Agent.TimeoutSeconds = 5
 	service.cfg.Agent.DefaultModel = "openai/gpt-6-luna"
 	service.cfg.IssueTemplate = template.Must(template.New("issue").Parse(defaultPrompt))
@@ -745,10 +718,12 @@ printf '{"type":"step_finish","sessionID":"%s"}\n' "$4"
 		AfterRun:       recordHook(t, "after"),
 	}
 	handler := service.Handler()
-	id := reserveFixture(t, handler)
+	service.cfg.TaskTags = map[string]TaskTagConfig{
+		"fixture": {Setup: environmentCommand(t, map[string]string{"TASK_VALUE": "saved"})},
+	}
+	id := reserveTagged(t, service, "fixture")
 	body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
-		"event":{"type":"issue_comment","id":"100"},"message":"first prompt",
-		"setup":{"environment":{"TASK_VALUE":"saved"}}}`, id)
+		"event":{"type":"issue_comment","id":"100"},"message":"first prompt"}`, id)
 	followup := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
 		"event":{"type":"issue_comment","id":"103"},"message":"follow-up"}`, id)
 	wrong := strings.NewReplacer(`"103"`, `"104"`, `"follow-up"`, `"wrong session"`).Replace(followup)
@@ -998,6 +973,16 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 	request := `{"target":{"repository":"owner/backend","type":"pull_request","number":12},
 		"source":{"repository":"ignore/this","base_branch":"other"},
 		"event":{"type":"issue_comment","id":"200"}}`
+	service.cfg.TaskTags = map[string]TaskTagConfig{
+		"restricted": {
+			Repositories: []string{"ignore/this"},
+			Setup:        []string{"/bin/true"},
+		},
+	}
+	restricted := strings.Replace(request, "{", `{"tag":"restricted",`, 1)
+	if response := post(handler, "/tasks/init", "key", restricted); response.Code != http.StatusForbidden {
+		t.Fatalf("PR used spoofed source to select a tag: %d %s", response.Code, response.Body)
+	}
 	response := post(handler, "/tasks/init", "key", request)
 	if response.Code != 200 {
 		t.Fatalf("standalone PR rejected: %d %s", response.Code, response.Body)

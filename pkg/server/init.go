@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -47,24 +48,45 @@ func validTriggerEvent(e common.TriggerEvent, t common.Target) bool {
 			e.Type == eventPullReview && t.Type == targetPull && commitSHA.MatchString(e.HeadSHA))
 }
 
+// The JSON decoder calls UnmarshalJSON for each occurrence, including null.
+type singleTag struct {
+	value *string
+}
+
+func (tag *singleTag) UnmarshalJSON(data []byte) error {
+	if tag.value != nil || json.Unmarshal(data, &tag.value) != nil || tag.value == nil {
+		return errInvalidRequest
+	}
+	return nil
+}
+
 func (s *Service) initTask(w http.ResponseWriter, r *http.Request) {
-	var request common.InitRequest
+	var request struct {
+		common.InitRequest
+		Tag singleTag `json:"tag"`
+	}
 	if err := decodeRequest(w, r, &request); err != nil {
 		s.respondError(w, r, err)
 		return
 	}
-	reply, err := s.reserve(r.Context(), request)
+	if request.Tag.value != nil {
+		request.InitRequest.Tag = *request.Tag.value
+	}
+	reply, err := s.reserve(r.Context(), request.InitRequest)
 	if err != nil {
 		s.respondError(w, r, err)
 		return
 	}
-	s.logger.InfoContext(r.Context(), "task reservation accepted", common.LogStatus, http.StatusOK, "setup_required", reply.SetupRequired)
+	s.logger.InfoContext(r.Context(), "task reservation accepted", common.LogStatus, http.StatusOK, "created", reply.Created)
 	s.notify()
 	common.WriteJSON(w, http.StatusOK, reply)
 }
 
 func (s *Service) reserve(ctx context.Context, request common.InitRequest) (common.InitResponse, error) {
 	if !validateRequestTarget(ctx, &request.Target) || !validTriggerEvent(request.Event, request.Target) {
+		return common.InitResponse{}, errInvalidRequest
+	}
+	if _, ok := s.cfg.TaskTags[request.Tag]; request.Tag != "" && !ok {
 		return common.InitResponse{}, errInvalidRequest
 	}
 	t := request.Target
@@ -117,6 +139,7 @@ func (s *Service) insertReservation(ctx context.Context, request common.InitRequ
 		InitialEventID:   request.Event.ID,
 		ExpiresAt:        s.expiry(),
 		Submodules:       request.Submodules,
+		Tag:              request.Tag,
 	}
 	if pull != nil {
 		params.SourceRepository = request.Target.Repository
@@ -136,16 +159,23 @@ func (s *Service) insertReservation(ctx context.Context, request common.InitRequ
 		params.SourceRepository = source.Repository
 		params.BaseBranch = source.BaseBranch
 	}
+	tag, err := s.cfg.taskTag(params.Tag, params.SourceRepository)
+	if err != nil {
+		return common.InitResponse{}, err
+	}
+	params.TagSetup = len(tag.Setup) != 0
+	params.TagCleanup = len(tag.Cleanup) != 0
 	rows, err := s.store.ReserveTask(ctx, params)
 	if err != nil {
 		return common.InitResponse{}, err
 	}
 	if rows == 1 {
 		common.LogAttrs(ctx).TaskID = params.ID
-		s.logger.DebugContext(ctx, "new task reserved", "repository", params.SourceRepository, "base_branch", params.BaseBranch, "branch", params.Branch)
+		s.logger.DebugContext(ctx, "new task reserved", "repository", params.SourceRepository, "base_branch", params.BaseBranch, "branch", params.Branch, "tag", params.Tag)
 		return common.InitResponse{
-			TaskID:        params.ID,
-			SetupRequired: new(true),
+			TaskID:  params.ID,
+			Tag:     params.Tag,
+			Created: new(true),
 		}, nil
 	}
 	reply, err := s.existingReservation(ctx, request, pull)
@@ -169,12 +199,13 @@ func (s *Service) existingReservation(ctx context.Context, request common.InitRe
 	if source != nil && (source.Repository != task.SourceRepository || source.BaseBranch != task.BaseBranch) {
 		return common.InitResponse{}, errConflict
 	}
-	if err := checkTaskAdmission(ctx, s.store.Queries, task); err != nil {
+	if err := s.checkTaskAdmission(ctx, s.store.Queries, task); err != nil {
 		return common.InitResponse{}, err
 	}
 	return common.InitResponse{
-		TaskID:        task.ID,
-		SetupRequired: new(false),
+		TaskID:  task.ID,
+		Tag:     task.Tag,
+		Created: new(false),
 	}, nil
 }
 

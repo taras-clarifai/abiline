@@ -24,7 +24,7 @@ type liveConfig struct {
 	AgentLauncher     []string `yaml:"agent_launcher"`
 	GitCommand        []string `yaml:"git_command"`
 	HookCommand       []string `yaml:"hook_command"`
-	CleanupCommand    []string `yaml:"cleanup_command"`
+	TagLauncher       []string `yaml:"tag_launcher"`
 	ModeVariable      string   `yaml:"mode_variable"`
 	ConfigDirVariable string   `yaml:"config_dir_variable"`
 }
@@ -141,7 +141,7 @@ func TestLiveOpenCode(t *testing.T) {
 		space := spaces[0]
 		space.GitCommand = cfg.resolve(t, cfg.GitCommand)
 		hookCommand := cfg.resolve(t, cfg.HookCommand)
-		cleanupCommand := cfg.resolve(t, cfg.CleanupCommand)
+		tagLauncher := cfg.resolve(t, cfg.TagLauncher)
 		if _, err := controllerGit(ctx, space.Path, "", "-c", "user.name=Abiline", "-c", "user.email=abiline@localhost",
 			"commit", "--allow-empty", "-m", "Live test"); err != nil {
 			t.Fatal(err)
@@ -192,11 +192,21 @@ func TestLiveOpenCode(t *testing.T) {
 		if data, err := os.ReadFile(filepath.Join(space.Path, ".abiline", "hook")); err != nil || string(data) != "ok\n" {
 			t.Fatalf("hook did not write the assigned workspace: %v", err)
 		}
-		cleanup := check + `
+		setup := append(slices.Clone(tagLauncher), "/bin/sh", "-ec", `
 			test "$PWD" = /
+			test "$1" = task_live
+			test -z "${ABI_AGENT_API_KEY+x}${GITHUB_PAT+x}${TASK_ENCRYPTION_KEY+x}"
+			echo '{"ABILINE_LIVE_VALUE":"synthetic-task-value"}'`, "setup")
+		output, err := TagSetup(ctx, setup, "task_live")
+		if err != nil || output["ABILINE_LIVE_VALUE"] != variables["ABILINE_LIVE_VALUE"] {
+			t.Fatalf("tag setup preflight failed: %v", err)
+		}
+		cleanup := append(tagLauncher, "/bin/sh", "-ec", check+`
+			test "$PWD" = /
+			test "$1" = task_live
 			test ! -r "$LIVE_WORKSPACE/.abiline/hook"
-		`
-		if err := Cleanup(ctx, cleanupCommand, cleanup, variables); err != nil {
+		`, "cleanup")
+		if err := TagCleanup(ctx, cleanup, "task_live", variables); err != nil {
 			t.Fatalf("cleanup preflight failed: %v", err)
 		}
 	}) {

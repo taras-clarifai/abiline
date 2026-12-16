@@ -37,7 +37,7 @@ func (q *Queries) BeginCleanup(ctx context.Context, arg BeginCleanupParams) (int
 }
 
 const beginCreateHook = `-- name: BeginCreateHook :execrows
-UPDATE tasks SET after_create_state = 'running' WHERE id = ? AND after_create_state = 'pending'
+UPDATE tasks SET after_create_state = 'running' WHERE id = ? AND after_create_state = 'pending' AND lifecycle = 'open'
 `
 
 func (q *Queries) BeginCreateHook(ctx context.Context, id string) (int64, error) {
@@ -49,7 +49,7 @@ func (q *Queries) BeginCreateHook(ctx context.Context, id string) (int64, error)
 }
 
 const completeCleanup = `-- name: CompleteCleanup :exec
-UPDATE tasks SET setup_environment = NULL, cleanup = NULL, cleanup_running = 0, cleanup_boot_id = NULL,
+UPDATE tasks SET setup_environment = NULL, cleanup_running = 0, cleanup_boot_id = NULL,
     cleanup_systemd_invocation = '', lifecycle = 'finalized'
 WHERE id = ? AND lifecycle = 'finalizing' AND cleanup_running = 1
 `
@@ -69,31 +69,24 @@ func (q *Queries) CompleteCreateHook(ctx context.Context, id string) error {
 }
 
 const completeInitialization = `-- name: CompleteInitialization :exec
-UPDATE tasks SET initialized_at = unixepoch(), expires_at = ?, setup_environment = ?, cleanup = ?
+UPDATE tasks SET initialized_at = unixepoch(), expires_at = ?
 WHERE id = ? AND initialized_at IS NULL
 `
 
 type CompleteInitializationParams struct {
-	ExpiresAt        sql.NullInt64
-	SetupEnvironment []byte
-	Cleanup          []byte
-	ID               string
+	ExpiresAt sql.NullInt64
+	ID        string
 }
 
 func (q *Queries) CompleteInitialization(ctx context.Context, arg CompleteInitializationParams) error {
-	_, err := q.db.ExecContext(ctx, completeInitialization,
-		arg.ExpiresAt,
-		arg.SetupEnvironment,
-		arg.Cleanup,
-		arg.ID,
-	)
+	_, err := q.db.ExecContext(ctx, completeInitialization, arg.ExpiresAt, arg.ID)
 	return err
 }
 
 const finalizeIdleTask = `-- name: FinalizeIdleTask :exec
-UPDATE tasks SET lifecycle = 'finalized'
-WHERE tasks.id = ? AND tasks.lifecycle = 'finalizing' AND tasks.initialized_at IS NOT NULL
-AND setup_environment IS NULL AND cleanup IS NULL
+UPDATE tasks SET lifecycle = 'finalized', setup_environment = NULL
+WHERE tasks.id = ? AND tasks.lifecycle = 'finalizing'
+AND (initialized_at IS NULL OR NOT tag_cleanup OR (tag_setup AND after_create_state = 'pending'))
 AND NOT EXISTS (
     SELECT 1 FROM executions WHERE task_id = tasks.id AND status IN ('preparing', 'running', 'publishing', 'reconciling')
 )
@@ -107,10 +100,10 @@ func (q *Queries) FinalizeIdleTask(ctx context.Context, id string) error {
 const getTaskByID = `-- name: GetTaskByID :one
 SELECT id, origin_type, origin_repository, origin_number, source_repository,
        base_branch, initial_event_type, initial_event_id, created_at, initialized_at,
-       lifecycle, expires_at, finalization_reason, setup_environment, cleanup,
+       lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup
 FROM tasks WHERE id = ?
 `
 
@@ -132,7 +125,6 @@ func (q *Queries) GetTaskByID(ctx context.Context, id string) (Task, error) {
 		&i.ExpiresAt,
 		&i.FinalizationReason,
 		&i.SetupEnvironment,
-		&i.Cleanup,
 		&i.CleanupAttempts,
 		&i.CleanupAfter,
 		&i.CleanupRunning,
@@ -152,6 +144,9 @@ func (q *Queries) GetTaskByID(ctx context.Context, id string) (Task, error) {
 		&i.CleanupBootID,
 		&i.CleanupSystemdInvocation,
 		&i.Submodules,
+		&i.Tag,
+		&i.TagSetup,
+		&i.TagCleanup,
 	)
 	return i, err
 }
@@ -159,10 +154,10 @@ func (q *Queries) GetTaskByID(ctx context.Context, id string) (Task, error) {
 const getTaskByOrigin = `-- name: GetTaskByOrigin :one
 SELECT id, origin_type, origin_repository, origin_number, source_repository,
        base_branch, initial_event_type, initial_event_id, created_at, initialized_at,
-       lifecycle, expires_at, finalization_reason, setup_environment, cleanup,
+       lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup
 FROM tasks
 WHERE origin_repository = ? AND origin_type = ? AND origin_number = ?
 `
@@ -191,7 +186,6 @@ func (q *Queries) GetTaskByOrigin(ctx context.Context, arg GetTaskByOriginParams
 		&i.ExpiresAt,
 		&i.FinalizationReason,
 		&i.SetupEnvironment,
-		&i.Cleanup,
 		&i.CleanupAttempts,
 		&i.CleanupAfter,
 		&i.CleanupRunning,
@@ -211,6 +205,9 @@ func (q *Queries) GetTaskByOrigin(ctx context.Context, arg GetTaskByOriginParams
 		&i.CleanupBootID,
 		&i.CleanupSystemdInvocation,
 		&i.Submodules,
+		&i.Tag,
+		&i.TagSetup,
+		&i.TagCleanup,
 	)
 	return i, err
 }
@@ -218,10 +215,10 @@ func (q *Queries) GetTaskByOrigin(ctx context.Context, arg GetTaskByOriginParams
 const getTaskByPull = `-- name: GetTaskByPull :one
 SELECT id, origin_type, origin_repository, origin_number, source_repository,
        base_branch, initial_event_type, initial_event_id, created_at, initialized_at,
-       lifecycle, expires_at, finalization_reason, setup_environment, cleanup,
+       lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup
 FROM tasks WHERE source_repository = ? AND pull_number = ?
 `
 
@@ -248,7 +245,6 @@ func (q *Queries) GetTaskByPull(ctx context.Context, arg GetTaskByPullParams) (T
 		&i.ExpiresAt,
 		&i.FinalizationReason,
 		&i.SetupEnvironment,
-		&i.Cleanup,
 		&i.CleanupAttempts,
 		&i.CleanupAfter,
 		&i.CleanupRunning,
@@ -268,6 +264,9 @@ func (q *Queries) GetTaskByPull(ctx context.Context, arg GetTaskByPullParams) (T
 		&i.CleanupBootID,
 		&i.CleanupSystemdInvocation,
 		&i.Submodules,
+		&i.Tag,
+		&i.TagSetup,
+		&i.TagCleanup,
 	)
 	return i, err
 }
@@ -370,7 +369,7 @@ func (q *Queries) ListInterruptedCleanups(ctx context.Context) ([]ListInterrupte
 }
 
 const listPendingCleanup = `-- name: ListPendingCleanup :many
-SELECT id, setup_environment, cleanup, cleanup_attempts,
+SELECT id, setup_environment, cleanup_attempts, tag,
        origin_repository, origin_type, origin_number, source_repository, pull_number
 FROM tasks
 WHERE lifecycle = 'finalizing' AND initialized_at IS NOT NULL AND cleanup_running = 0 AND cleanup_after <= ?
@@ -383,8 +382,8 @@ ORDER BY cleanup_after, id LIMIT 8
 type ListPendingCleanupRow struct {
 	ID               string
 	SetupEnvironment []byte
-	Cleanup          []byte
 	CleanupAttempts  int64
+	Tag              string
 	OriginRepository string
 	OriginType       string
 	OriginNumber     int64
@@ -404,8 +403,8 @@ func (q *Queries) ListPendingCleanup(ctx context.Context, cleanupAfter int64) ([
 		if err := rows.Scan(
 			&i.ID,
 			&i.SetupEnvironment,
-			&i.Cleanup,
 			&i.CleanupAttempts,
+			&i.Tag,
 			&i.OriginRepository,
 			&i.OriginType,
 			&i.OriginNumber,
@@ -427,7 +426,7 @@ func (q *Queries) ListPendingCleanup(ctx context.Context, cleanupAfter int64) ([
 
 const listUnresolvedReservations = `-- name: ListUnresolvedReservations :many
 SELECT id, origin_repository, origin_type, origin_number, source_repository, pull_number
-FROM tasks WHERE initialized_at IS NULL ORDER BY created_at, id
+FROM tasks WHERE initialized_at IS NULL AND lifecycle = 'open' ORDER BY created_at, id
 `
 
 type ListUnresolvedReservationsRow struct {
@@ -575,8 +574,8 @@ const reserveTask = `-- name: ReserveTask :execrows
 INSERT INTO tasks (
     id, origin_type, origin_repository, origin_number,
     source_repository, base_branch, initial_event_type, initial_event_id, expires_at,
-    branch, pull_number, expected_sha, published_sha, submodules
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    branch, pull_number, expected_sha, published_sha, submodules, tag, tag_setup, tag_cleanup
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT DO NOTHING
 `
 
@@ -595,6 +594,9 @@ type ReserveTaskParams struct {
 	ExpectedSha      string
 	PublishedSha     string
 	Submodules       bool
+	Tag              string
+	TagSetup         bool
+	TagCleanup       bool
 }
 
 func (q *Queries) ReserveTask(ctx context.Context, arg ReserveTaskParams) (int64, error) {
@@ -613,6 +615,9 @@ func (q *Queries) ReserveTask(ctx context.Context, arg ReserveTaskParams) (int64
 		arg.ExpectedSha,
 		arg.PublishedSha,
 		arg.Submodules,
+		arg.Tag,
+		arg.TagSetup,
+		arg.TagCleanup,
 	)
 	if err != nil {
 		return 0, err
@@ -627,6 +632,20 @@ WHERE id = ? AND lifecycle = 'finalizing'
 
 func (q *Queries) RetryCleanup(ctx context.Context, id string) error {
 	_, err := q.db.ExecContext(ctx, retryCleanup, id)
+	return err
+}
+
+const saveTagEnvironment = `-- name: SaveTagEnvironment :exec
+UPDATE tasks SET setup_environment = ? WHERE id = ? AND after_create_state = 'running'
+`
+
+type SaveTagEnvironmentParams struct {
+	SetupEnvironment []byte
+	ID               string
+}
+
+func (q *Queries) SaveTagEnvironment(ctx context.Context, arg SaveTagEnvironmentParams) error {
+	_, err := q.db.ExecContext(ctx, saveTagEnvironment, arg.SetupEnvironment, arg.ID)
 	return err
 }
 

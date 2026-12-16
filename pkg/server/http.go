@@ -129,6 +129,8 @@ func (s *Service) respondError(w http.ResponseWriter, r *http.Request, err error
 		status, message = http.StatusBadRequest, errInvalidRequest.Error()
 	case errors.Is(err, errNotAllowed):
 		status, message = http.StatusForbidden, errNotAllowed.Error()
+	case errors.Is(err, errTagNotAllowed):
+		status, message = http.StatusForbidden, errTagNotAllowed.Error()
 	case errors.Is(err, errNotFound), errors.Is(err, sql.ErrNoRows):
 		status, message = http.StatusNotFound, errNotFound.Error()
 	case errors.Is(err, errConflict), errors.Is(err, errStaleReview),

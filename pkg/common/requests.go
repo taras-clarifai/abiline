@@ -24,17 +24,14 @@ type InitRequest struct {
 	NewIssueSource *IssueSource `json:"new_issue_source,omitempty"`
 	Event          TriggerEvent `json:"event"`
 	Submodules     bool         `json:"submodules,omitempty"`
+	Tag            string       `json:"tag,omitempty"`
 }
 
 type InitResponse struct {
 	TaskID string `json:"task_id"`
+	Tag    string `json:"tag,omitempty"`
 	// A pointer lets clients distinguish an explicit false from a missing value.
-	SetupRequired *bool `json:"setup_required"`
-}
-
-type TaskSetup struct {
-	Environment map[string]string `json:"environment,omitempty"`
-	Cleanup     string            `json:"cleanup,omitempty"`
+	Created *bool `json:"created"`
 }
 
 type SubmitRequest struct {
@@ -44,7 +41,6 @@ type SubmitRequest struct {
 	Message            string       `json:"message"`
 	ProjectInstruction string       `json:"project_instruction,omitempty"`
 	Context            string       `json:"context,omitempty"`
-	Setup              *TaskSetup   `json:"setup,omitempty"`
 }
 
 type ExecutionReceipt struct {

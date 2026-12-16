@@ -40,8 +40,8 @@ func TestPullDispatch(t *testing.T) {
 		{
 			name:        "conversation",
 			event:       "issue_comment",
-			payload:     `{"action":"created",` + repo + `,` + issue + `,"comment":{"id":123,"body":"@abi update PR","user":{"login":"alice"}}}`,
-			wantCommand: "update PR",
+			payload:     `{"action":"created",` + repo + `,` + issue + `,"comment":{"id":123,"body":"@abi update PR\ntag: postgres","user":{"login":"alice"}}}`,
+			wantCommand: "update PR\ntag: postgres",
 		},
 		{
 			name:        "formal review",
@@ -118,11 +118,11 @@ func TestPullDispatch(t *testing.T) {
 					if tt.event != "issue_comment" {
 						wantEvent = `{"type":"pull_request_review","id":"456","head_sha":"` + sha + `"}`
 					}
-					want := `{"target":{"repository":"owner/repo","type":"pull_request","number":12},"event":` + wantEvent + `,"submodules":true}`
+					want := `{"target":{"repository":"owner/repo","type":"pull_request","number":12},"event":` + wantEvent + `,"submodules":true,"tag":"cache-v2"}`
 					if string(body) != want {
 						t.Errorf("init = %s; want %s", body, want)
 					}
-					fmt.Fprint(w, `{"task_id":"task_12","setup_required":true}`)
+					fmt.Fprint(w, `{"task_id":"task_12","created":true,"tag":"cache-v2"}`)
 				case "/tasks":
 					var body common.SubmitRequest
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -151,6 +151,7 @@ func TestPullDispatch(t *testing.T) {
 			t.Setenv("ABI_SERVER_URL", server.URL)
 			t.Setenv("ABI_AGENT_API_KEY", "test-key")
 			t.Setenv("ABI_SUBMODULES", "true")
+			t.Setenv("ABI_TASK_TAG", "cache-v2")
 			t.Setenv("GITHUB_OUTPUT", "")
 			path := filepath.Join(t.TempDir(), "state.json")
 			args := []string{"init", "--state", path}

@@ -33,6 +33,7 @@ jobs:
       ABI_BOT_LOGIN: ${{ vars.ABI_BOT_LOGIN }}
       ABI_PROJECT_INSTRUCTION: ${{ vars.ABI_PROJECT_INSTRUCTION }}
       ABI_SUBMODULES: ${{ vars.ABI_SUBMODULES }}
+      ABI_TASK_TAG: ${{ vars.ABI_TASK_TAG }}
     steps:
       - &prepare
         name: Create private request directory

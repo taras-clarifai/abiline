@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -843,10 +842,12 @@ func executeIssueWithEnvironment(t *testing.T, service *Service, value string) d
 	t.Helper()
 	ctx := context.Background()
 	handler := service.Handler()
-	id := reserveFixture(t, handler)
+	service.cfg.TaskTags = map[string]TaskTagConfig{
+		"fixture": {Setup: environmentCommand(t, map[string]string{"SERVICE_URL": value})},
+	}
+	id := reserveTagged(t, service, "fixture")
 	response := post(handler, "/tasks", "key", `{"task_id":"`+id+`","target":{"repository":"owner/tracker","type":"issue","number":42},
-		"event":{"type":"issue_comment","id":"100"},"message":"Update pagination",
-		"setup":{"environment":{"SERVICE_URL":`+strconv.Quote(value)+`}}}`)
+		"event":{"type":"issue_comment","id":"100"},"message":"Update pagination"}`)
 	if response.Code != 202 {
 		t.Fatal(response.Body.String())
 	}

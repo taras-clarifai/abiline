@@ -28,7 +28,7 @@ The unit creates `/var/lib/abiline` (0700) for `abiline.sqlite` and private Git 
 
 ## 2. Install OpenCode inside jai
 
-Initialize the service user's profiles. Disable the optional interactive `.jairc` loader on this fresh account. The [OpenCode profile](opencode.conf) puts the private installer directory first on `PATH`. Git, hooks and cleanup use `default.conf` with separate jail names and homes.
+Initialize the service user's profiles. Disable the optional interactive `.jairc` loader on this fresh account. The [OpenCode profile](opencode.conf) puts the private installer directory first on `PATH`. Git, hooks and tag commands use `default.conf` with separate jail names and homes.
 
 ```sh
 as_abiline() (
@@ -83,7 +83,7 @@ In the [annotated YAML](abiline.yaml):
 - Replace `your-github-login` in `allowed_usernames` with the GitHub accounts allowed to request work. The server checks authors across all repositories, ignoring case. An empty or omitted list allows any verified author.
 - Set `agent.default_model` to the model you selected, or omit it to use OpenCode's default.
 - Keep `JAI_` reserved and the strict launchers in place. Do not grant the jails access to the state root, worktree parent or other homes. Strict mode does not restrict networking.
-- Leave `cleanup.command` disabled unless trusted workflows need to send [cleanup scripts](github-workflows.md#optional-setup-and-cleanup).
+- Configure [task tags](#task-tags) for projects that need setup or cleanup. Untagged tasks run neither command.
 
 For hooks, install each script with `sudo install -o root -g abiline -m 0640 before-run.sh /etc/abiline/` (adjust the filename for each phase) and enable the matching YAML paths. The controller reads the files and passes them on stdin. The scripts need no executable bit or jail access to `/etc/abiline`.
 
@@ -132,16 +132,42 @@ The [example configuration](abiline.yaml) explicitly selects strict jai for each
 
 | Setting | Default | What the server supplies |
 |---|---|---|
-| `agent.opencode_command` | `[opencode]` | `run --standalone --session ID --format json`, optional `--model provider/model#variant`, prompt on stdin in the worktree |
+| `agent.opencode_command` | `[opencode]` | `run --standalone --session ID --format json`, optional `--model provider/model#variant`, prompt on stdin in the worktree, task and passthrough variables |
 | `workspace.git_command` | `[/usr/bin/git]` | Git options and arguments for inspecting the worktree, committing changes and creating bundles |
-| `hooks.command` | `[/bin/sh, -s]` | Each configured operator script on stdin in the worktree |
-| `cleanup.command` | Disabled | Workflow script on stdin in `/`, with the saved task environment and `hooks.timeout_seconds` deadline |
+| `hooks.command` | `[/bin/sh, -s]` | Operator script on stdin in the worktree, with task variables |
+| `task_tags.<name>.setup` | Disabled | Task ID as the last argument in `/`, with only `PATH`, `HOME` and `LANG` |
+| `task_tags.<name>.cleanup` | Disabled | Task ID as the last argument in `/`, with any saved task variables |
 
 Use a YAML list of literal arguments. The server resolves the first item on `PATH` or accepts an absolute executable path. It checks executability at startup without running the command, expanding shell syntax or adding isolation flags. Wrappers must forward arguments, stdin, stdout and exit status.
 
+**Task variables** come only from tag setup. The server encrypts them for reuse across executions and cleanup. **Passthrough variables** come from the service environment. The server reads the names listed in `agent.passthrough_environment` on each run and forwards their values only to OpenCode. Workflows cannot supply either set.
+
+### Task tags
+
+Configure setup, cleanup or both under `task_tags`. Names must start with a letter or digit and contain 1 to 64 lowercase ASCII letters, digits, hyphens or underscores. Install the commands on the server before [selecting a tag](github-workflows.md#server-managed-task-tags).
+
+```yaml
+task_tags:
+  postgres:
+    repositories: [my-org/backend]
+    setup: [jai, -C, default, -mstrict, -j, abiline-postgres, -D, /opt/abi/postgres/setup.sh]
+    cleanup: [jai, -C, default, -mstrict, -j, abiline-postgres, -D, /opt/abi/postgres/cleanup.sh]
+```
+
+`repositories` matches the source repository, even when the issue lives elsewhere. For a PR it matches the PR's repository. Supply a nonempty list of exact `owner/repo` names (case-insensitive) or omit it to allow all sources. The server checks access at reservation, submission, execution and cleanup.
+
+For this example, install [setup.sh](examples/postgres/setup.sh) and [cleanup.sh](examples/postgres/cleanup.sh) as root-owned executables at the paths above. Both derive the database name from the task ID (`$1`). Configure `createdb` and `dropdb` in the tag jail with a login that can create and drop its own test databases. Keep administrator credentials and private ownership records inside that jail.
+
+Each command has the `hooks.timeout_seconds` deadline:
+
+- **Setup** runs once before `hooks.after_create`. Leave stdout empty or write a JSON object of strings such as `{"DB_NAME":"abi_task_example"}` (256 KiB total, 32 KiB per value). Duplicate names, reserved names, passthrough names and null values fail setup. Failed or interrupted setup blocks further runs.
+- **Cleanup** runs after active work stops on closure or idle expiry. With setup configured, cleanup is due only if setup started, even if it failed. A cleanup-only tag requires cleanup after any accepted submission, even if the first execution never ran. Make cleanup idempotent and tolerate missing resources and setup output.
+
+Reservations record which commands are required. Keep the tag, repository access and commands available until tasks finish. Missing, denied or failed cleanup leaves the task in `finalizing` with its encrypted variables intact for retry.
+
 ### Non-secret CI settings
 
-By default, any nonempty value from `abi-cli submit --env-file` blocks publication if it appears in outgoing Git content. For ordinary settings that are public across all projects on this server, list their exact variable names in `abiline.yaml`:
+By default, any nonempty value from tag setup blocks publication if it appears in outgoing Git content. For ordinary settings that are public across all projects on this server, list their exact variable names in `abiline.yaml`:
 
 ```yaml
 environment:
@@ -214,7 +240,7 @@ Follow `sudo journalctl -fu abiline.service`. After editing YAML or credentials,
 | `jai: filesystem error: cannot make canonical path` for `/home/abiline/.config/opencode` or a similar path | Remove extra `dir`, `dir!` and `rdir` grants for OpenCode and RTK from the jai profile. These refer to host directories. Use the [supplied profile](opencode.conf) and run `agent true` to verify jai starts before retrying the installation. |
 | jai works manually but fails in the unit | Compare `sudo systemctl cat abiline.service` with the [example](abiline.service). `NoNewPrivileges=yes` disables jai's setuid launcher. Check for additional mount or namespace restrictions. |
 | `chdir: Permission denied` or Git/hook failure | Check `sudo namei -l /var/lib/abiline-worktrees` and [test the launchers](testing.md#test-all-four-jails). The server accepts an existing absolute, symlink-free directory owned by `abiline` (0700 or 0711). Use 0711 for the example's strict jai parent, 0700 for each task. Changing the parent does not move existing worktrees. |
-| A setup or passthrough variable is missing | jai 0.3 filters names including `DATABASE_URL`, `*_TOKEN` and `*_API_KEY` even when Abiline forwards them. `DB_NAME` passes by default. If needed, add `setenv NAME` after `conf .defaults` only in the profile that needs it. `default.conf` is shared by Git, hooks and cleanup. |
+| A setup or passthrough variable is missing | jai 0.3 filters names including `DATABASE_URL`, `*_TOKEN` and `*_API_KEY` even when Abiline forwards them. `DB_NAME` passes by default. If needed, add `setenv NAME` after `conf .defaults` only in the profile that needs it. `default.conf` is shared by Git, hooks and tag commands. |
 | OpenCode fails or reaches a usage limit | Run the [standalone probe](testing.md#test-with-your-existing-opencode-profile) in the service profile. A listed model may still refuse requests. |
 | Recovery message missing or work on hold | Use one [abiline.service](abiline.service) on cgroup v2. Check `sudo systemd-cgls --unit abiline.service`. Keep `KillMode=control-group`, `SendSIGKILL=yes`, `Delegate=no`. See [recovery](#recovery) before intervening. |
 | `hook changed repository files or the workspace could not be verified` | Keep scratch files under `.abiline/`. Hooks must leave other files and the index unchanged. A timeout can also prevent the final Git check and leave `hook_in_progress` set. Check `hooks.timeout_seconds`, verify inactivity and inspect the workspace before reconciling it. |
@@ -223,7 +249,8 @@ Follow `sudo journalctl -fu abiline.service`. After editing YAML or credentials,
 
 ## Recovery
 
-- **Missing setup or submission receipt:** [Replay the saved submission](github-workflows.md#logs-and-recovery) if available. An unresolved initialization never receives a second setup grant, even after closure or expiry. Match the task ID in the journal to the workflow's provisioning records to find resources that need manual cleanup.
+- **Missing receipt:** [Replay the saved submission](github-workflows.md#logs-and-recovery) if the state file contains a confirmed task ID. An unsubmitted reservation runs no tag commands and finalizes on closure or expiry.
+- **Interrupted setup:** Check the journal and the tag jail's records for the task ID. The server will not repeat setup. Restore missing commands or repository access before retrying cleanup.
 - **Interrupted execution:** After a reboot or verified restart of the same unit, the server marks interrupted runs failed, retries idempotent cleanup and resumes pending publication without rerunning OpenCode. It checks remote commits and draft PRs before repeating writes. An uncertain push can hold the branch and delay cleanup.
 - **Work on hold:** If the server cannot verify that prior processes stopped, it logs the affected IDs. Pause dispatch, verify inactivity and check GitHub for changes before intervening. Attempts without a recorded boot ID need manual reconciliation even after reboot. Preserve the database, private Git repository and worktree, including unpublished changes. Follow-ups require the expected clean branch.
 

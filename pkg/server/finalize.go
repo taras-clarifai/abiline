@@ -109,7 +109,7 @@ func (s *Service) expiry() sql.NullInt64 {
 	}
 }
 
-func checkTaskAdmission(ctx context.Context, q *db.Queries, task db.Task) error {
+func (s *Service) checkTaskAdmission(ctx context.Context, q *db.Queries, task db.Task) error {
 	if task.Lifecycle != lifecycleOpen {
 		return errConflict
 	}
@@ -122,7 +122,8 @@ func checkTaskAdmission(ctx context.Context, q *db.Queries, task db.Task) error 
 			return errConflict
 		}
 	}
-	return nil
+	_, err := s.cfg.taskTag(task.Tag, task.SourceRepository)
+	return err
 }
 
 func (s *Service) expireTasks(ctx context.Context, now int64) error {
@@ -246,7 +247,7 @@ func (s *Service) cleanupAttempt(ctx context.Context, task db.ListPendingCleanup
 	if err != nil || rows == 0 {
 		return err
 	}
-	s.logger.DebugContext(ctx, "starting task cleanup", "attempt", task.CleanupAttempts+1, "has_script", task.Cleanup != nil)
+	s.logger.DebugContext(ctx, "starting task cleanup", "attempt", task.CleanupAttempts+1, "tag", task.Tag)
 	err = s.cleanup(ctx, task)
 	record, cancel := recordContext(ctx)
 	defer cancel()
@@ -269,25 +270,25 @@ func (s *Service) cleanupAttempt(ctx context.Context, task db.ListPendingCleanup
 }
 
 func (s *Service) cleanup(ctx context.Context, task db.ListPendingCleanupRow) error {
-	environment, err := s.taskEnvironment(task.ID, task.SetupEnvironment)
+	tag, err := s.cfg.taskTag(task.Tag, task.SourceRepository)
 	if err != nil {
 		return err
 	}
-	if task.Cleanup == nil {
-		return nil
+	if len(tag.Cleanup) == 0 {
+		return errTagUnavailable
 	}
-	script, err := s.cipher.Open("tasks", task.ID, "cleanup", task.Cleanup)
+	environment, err := s.loadTaskEnvironment(task.ID, task.SetupEnvironment)
 	if err != nil {
 		return err
 	}
 	cleanup, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.Hooks.TimeoutSeconds)*time.Second)
 	defer cancel()
-	return runner.Cleanup(cleanup, s.cfg.Cleanup.Command, script, environment)
+	return runner.TagCleanup(cleanup, tag.Cleanup, task.ID, environment)
 }
 
-func (s *Service) taskEnvironment(taskID string, encrypted []byte) (map[string]string, error) {
+func (s *Service) loadTaskEnvironment(taskID string, encrypted []byte) (map[string]string, error) {
 	if encrypted == nil {
-		return runner.DecodeEnvironment("")
+		return nil, nil
 	}
 	text, err := s.cipher.Open("tasks", taskID, "environment", encrypted)
 	if err != nil {
@@ -297,10 +298,8 @@ func (s *Service) taskEnvironment(taskID string, encrypted []byte) (map[string]s
 	if err != nil {
 		return nil, err
 	}
-	for name := range environment {
-		if s.cfg.Environment.reserved(name) {
-			return nil, runner.ErrInvalidEnvironment
-		}
+	if err := s.cfg.validateSetupEnvironment(environment); err != nil {
+		return nil, err
 	}
 	return environment, nil
 }

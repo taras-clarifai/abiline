@@ -14,7 +14,7 @@ flowchart TB
             Agent["OpenCode"]
             Local["Workspace Git"]
             Hooks["Hooks"]
-            Cleanup["Cleanup"]
+            Tags["Tag setup and cleanup"]
         end
         Work["Task worktree"]
         CI -->|"HTTP over loopback"| Server
@@ -23,7 +23,7 @@ flowchart TB
         Server --> Agent
         Server --> Local
         Server --> Hooks
-        Server --> Cleanup
+        Server --> Tags
         Agent --> Work
         Local --> Work
         Hooks --> Work
@@ -38,11 +38,13 @@ flowchart TB
 
 The [GitHub workflow](github-workflows.md) filters comments and reviews by author and mention. `abi-cli` collects the request and discussion context, then calls `POST /tasks/init`. The shared API key authenticates the client. The controller independently fetches the GitHub comment or review to verify the target and author.
 
-Only the first reservation returns `setup_required: true`. The workflow can then provision resources, such as a test database, and include task variables and a cleanup script in `POST /tasks`. The controller encrypts sensitive fields and queues the execution in SQLite before returning `202 Accepted`. The workflow can exit here. An identical retry returns the original execution ID.
+The controller checks the optional [task tag](server-installation.md#task-tags) against the resolved source repository. The first reservation records the tag and whether it requires setup and cleanup. The commands live only in server configuration. The workflow submits the request and context to `POST /tasks`. The controller encrypts sensitive fields and queues the execution in SQLite before returning `202 Accepted`. An identical retry returns the original execution ID.
 
 ## From queue to workspace
 
 The scheduler runs up to `max_concurrent` executions, one at a time per task and branch. Controller Git fetches the base branch for a new issue or the existing head for a same-repository PR. Each task keeps its own branch, worktree and OpenCode session ID.
+
+Before the first workspace hook, the controller runs the tag's setup command outside the worktree and encrypts its environment output. Follow-ups reuse this environment.
 
 For each execution, the controller starts `opencode run --standalone` in the worktree with the saved session ID. It sends the issue or PR prompt on stdin and reads the result as JSON events. OpenCode keeps the provider login and conversation history in its persistent home. Optional hooks run after worktree creation, before and after each run, and before publication.
 
@@ -52,4 +54,4 @@ Workspace Git packages the candidate commit in a Git bundle. The controller chec
 
 The controller posts the result on the issue or PR that received the command. It retries comment and progress label delivery independently of OpenCode.
 
-On closure, `abi-cli` calls `POST /tasks/finalize`. Closure or inactivity (48 hours by default) stops new work and cancels queued executions. The controller waits for active work to stop before running any saved cleanup script with the task environment. In the [recommended jai configuration](server-installation.md#execution-commands), cleanup has no access to the worktree. The worktree and OpenCode session remain on disk.
+On closure, `abi-cli` calls `POST /tasks/finalize`. Closure or inactivity (48 hours by default) stops new work and cancels queued executions. The controller waits for active work to stop before running any required tag cleanup with the saved task environment. A missing or failing command leaves cleanup pending for retry. The controller clears the environment on finalization. In the [recommended jai configuration](server-installation.md#execution-commands), tag commands have no access to the worktree. The worktree and OpenCode session remain on disk.

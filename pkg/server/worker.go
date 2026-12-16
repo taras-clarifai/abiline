@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -123,21 +124,12 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 	if err != nil {
 		return outcome, err
 	}
-	environment, err := s.taskEnvironment(task.ID, task.SetupEnvironment)
+	environment, err := s.prepareTaskEnvironment(ctx, space, task)
 	if err != nil {
-		s.logError(ctx, "cannot load task environment", err)
-		return outcome, errTaskData
-	}
-	agentEnvironment := s.passthroughEnvironment()
-	for name, value := range environment {
-		if _, exists := agentEnvironment[name]; exists {
-			return outcome, runner.ErrInvalidEnvironment
-		}
-		agentEnvironment[name] = value
-	}
-	if err := s.createHook(ctx, space, task, environment); err != nil {
 		return outcome, err
 	}
+	agentEnvironment := s.passthroughEnvironment()
+	maps.Copy(agentEnvironment, environment)
 	if err := s.hook(ctx, space, task.ID, "before_run", s.cfg.Hooks.BeforeRun, environment); err != nil {
 		return outcome, err
 	}
@@ -254,26 +246,67 @@ func (s *Service) passthroughEnvironment() map[string]string {
 	return environment
 }
 
-func (s *Service) createHook(ctx context.Context, space runner.Workspace, task db.Task, environment map[string]string) error {
+func (s *Service) prepareTaskEnvironment(ctx context.Context, space runner.Workspace, task db.Task) (map[string]string, error) {
+	environment, err := s.loadTaskEnvironment(task.ID, task.SetupEnvironment)
+	if err != nil {
+		s.logError(ctx, "cannot load task environment", err)
+		return nil, errTaskData
+	}
+	tag, err := s.cfg.taskTag(task.Tag, task.SourceRepository)
+	if err != nil {
+		return nil, err
+	}
 	if task.AfterCreateState == "done" {
-		return nil
+		return environment, nil
+	}
+	if task.TagSetup != (len(tag.Setup) != 0) || task.TagCleanup != (len(tag.Cleanup) != 0) {
+		return nil, errTagUnavailable
 	}
 	rows, err := s.store.BeginCreateHook(ctx, task.ID)
 	if err != nil {
 		s.logError(ctx, "cannot begin workspace creation hook", err)
-		return errExecutionState
+		return nil, errExecutionState
 	}
 	if rows != 1 {
-		return errCreateHookUnresolved
+		if task.AfterCreateState == "pending" {
+			return nil, errConflict
+		}
+		return nil, errInitializationUnresolved
+	}
+	if task.TagSetup {
+		environment, err = s.setupTag(ctx, tag.Setup, task.ID)
+		if err != nil {
+			s.logError(ctx, "task tag setup failed", err, "tag", task.Tag)
+			return nil, safePhaseError(err, errTagSetup)
+		}
 	}
 	if err := s.hook(ctx, space, task.ID, "after_create", s.cfg.Hooks.AfterCreate, environment); err != nil {
-		return err
+		return nil, err
 	}
 	if err := s.store.CompleteCreateHook(ctx, task.ID); err != nil {
 		s.logError(ctx, "cannot record workspace creation hook", err)
-		return errExecutionState
+		return nil, errExecutionState
 	}
-	return nil
+	return environment, nil
+}
+
+func (s *Service) setupTag(ctx context.Context, command []string, id string) (map[string]string, error) {
+	setup, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.Hooks.TimeoutSeconds)*time.Second)
+	defer cancel()
+	environment, err := runner.TagSetup(setup, command, id)
+	if err != nil || len(environment) == 0 {
+		return environment, err
+	}
+	if err := s.cfg.validateSetupEnvironment(environment); err != nil {
+		return nil, err
+	}
+	record, stop := recordContext(ctx)
+	defer stop()
+	err = s.store.SaveTagEnvironment(record, db.SaveTagEnvironmentParams{
+		ID:               id,
+		SetupEnvironment: s.cipher.Seal("tasks", id, "environment", runner.EncodeEnvironment(environment)),
+	})
+	return environment, err
 }
 
 func (s *Service) hook(ctx context.Context, space runner.Workspace, taskID, phase, path string, environment map[string]string) error {
@@ -360,12 +393,13 @@ func (s *Service) recordOutcome(ctx context.Context, q *db.Queries, taskID strin
 }
 
 var (
-	errWorkspace            = errors.New("Workspace could not be prepared or verified.")
-	errTaskData             = errors.New("Encrypted task data could not be read.")
-	errExecutionState       = errors.New("Execution state could not be updated.")
-	errCreateHookUnresolved = errors.New("The workspace creation hook did not complete previously.")
-	errHookUnresolved       = errors.New("A previous hook left workspace changes that require reconciliation.")
-	errUnpublishedWorkspace = errors.New("The workspace has unpublished changes that require reconciliation.")
+	errWorkspace                = errors.New("Workspace could not be prepared or verified.")
+	errTaskData                 = errors.New("Encrypted task data could not be read.")
+	errExecutionState           = errors.New("Execution state could not be updated.")
+	errTagSetup                 = errors.New("Task tag setup failed.")
+	errInitializationUnresolved = errors.New("Task initialization did not complete previously.")
+	errHookUnresolved           = errors.New("A previous hook left workspace changes that require reconciliation.")
+	errUnpublishedWorkspace     = errors.New("The workspace has unpublished changes that require reconciliation.")
 )
 
 func safePhaseError(cause, summary error) error {

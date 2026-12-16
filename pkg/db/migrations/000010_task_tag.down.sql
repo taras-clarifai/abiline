@@ -1,0 +1,4 @@
+ALTER TABLE tasks DROP COLUMN tag_cleanup;
+ALTER TABLE tasks DROP COLUMN tag_setup;
+ALTER TABLE tasks DROP COLUMN tag;
+ALTER TABLE tasks ADD COLUMN cleanup BLOB;

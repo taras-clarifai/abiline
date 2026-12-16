@@ -47,12 +47,12 @@ type githubEvent struct {
 }
 
 type trigger struct {
-	target           common.Target
-	event            common.TriggerEvent
-	author           *github.User
-	message          string
-	sourceDirectives []string
-	at               time.Time
+	target     common.Target
+	event      common.TriggerEvent
+	author     *github.User
+	message    string
+	directives issueDirectives
+	at         time.Time
 }
 
 func (e githubEvent) trigger(name, bot string) (trigger, error) {
@@ -83,9 +83,9 @@ func (e githubEvent) issueComment(bot string) (trigger, error) {
 		return trigger{}, errInvalidEvent
 	}
 	body := plainText(e.Comment.GetBody())
-	var sources []string
+	var directives issueDirectives
 	if t.Type == targetIssue {
-		body, sources = splitIssueSource(body)
+		body, directives = splitIssueDirectives(body)
 	}
 	return trigger{
 		target: t,
@@ -93,10 +93,10 @@ func (e githubEvent) issueComment(bot string) (trigger, error) {
 			Type: issueCommentEvent,
 			ID:   strconv.FormatInt(e.Comment.GetID(), 10),
 		},
-		author:           e.Comment.GetUser(),
-		message:          commandText(body, bot),
-		sourceDirectives: sources,
-		at:               e.Comment.GetCreatedAt().Time,
+		author:     e.Comment.GetUser(),
+		message:    commandText(body, bot),
+		directives: directives,
+		at:         e.Comment.GetCreatedAt().Time,
 	}, nil
 }
 

@@ -15,7 +15,37 @@ import (
 	"testing"
 
 	"github.com/google/go-github/v93/github"
+	"gitlab.com/intmaker/abiline/pkg/common"
 )
+
+func TestSubmitRejectsWorkflowSetup(t *testing.T) {
+	for _, flag := range []string{"--env-file", "--cleanup-file"} {
+		err := Run(t.Context(), []string{"submit", "--state", "unread", flag, "unused"}, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "flag provided but not defined") {
+			t.Errorf("expected unsupported flag %s, got %v", flag, err)
+		}
+	}
+}
+
+func TestNewReservationRejectsMismatchedTag(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"task_id":"task_42","created":true,"tag":"other"}`)
+	}))
+	defer server.Close()
+	t.Setenv("ABI_SERVER_URL", server.URL)
+	t.Setenv("ABI_AGENT_API_KEY", "test-key")
+	client, err := newAPI(io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := initOptions{
+		statePath: filepath.Join(t.TempDir(), "state.json"),
+		tag:       "db",
+	}
+	if err := client.reserve(t.Context(), options, common.SubmitRequest{}, nil); !errors.Is(err, errInvalidInit) {
+		t.Fatalf("mismatched tag on new task: %v", err)
+	}
+}
 
 func TestIssueDispatch(t *testing.T) {
 	const eventFormat = `{
@@ -25,39 +55,65 @@ func TestIssueDispatch(t *testing.T) {
 	}`
 	const command = "@ABI fix <span>hidden command</span> pagination"
 	for _, tt := range []struct {
-		name   string
-		body   string
-		source string
-		args   []string
-		setup  bool
+		name    string
+		body    string
+		source  string
+		args    []string
+		tag     string
+		created bool
 	}{
 		{
-			name:   "same repository",
-			body:   command,
-			source: `,"new_issue_source":{"repository":"owner/repo","base_branch":""}`,
-			setup:  true,
+			name:    "same repository",
+			body:    command,
+			source:  `,"new_issue_source":{"repository":"owner/repo","base_branch":""}`,
+			created: true,
 		},
 		{
-			name:   "comment overrides configured repository",
-			body:   command + "\r\nrepo: Org/Backend  ",
-			source: `,"new_issue_source":{"repository":"Org/Backend","base_branch":""}`,
-			args:   []string{"--source", "owner/default"},
-			setup:  true,
+			name:    "comment overrides configured repository",
+			body:    command + "\r\nrepo: Org/Backend  ",
+			source:  `,"new_issue_source":{"repository":"Org/Backend","base_branch":""}`,
+			args:    []string{"--source", "owner/default"},
+			created: true,
 		},
 		{
-			name:   "configured defaults",
-			body:   command,
-			source: `,"new_issue_source":{"repository":"owner/backend","base_branch":"stable"}`,
-			args:   []string{"--source", "owner/backend", "--base", "stable"},
-			setup:  true,
+			name:    "comment selects a task tag",
+			body:    command + "\ntag: postgres",
+			source:  `,"new_issue_source":{"repository":"owner/repo","base_branch":""}`,
+			tag:     "postgres",
+			created: true,
+		},
+		{
+			name:    "comment overrides configured tag and repository",
+			body:    "@abi\r\ntag:  db-v2  \r\nrepo: Org/Backend\r\nfix pagination",
+			source:  `,"new_issue_source":{"repository":"Org/Backend","base_branch":"stable"}`,
+			args:    []string{"--tag", "cache", "--source", "owner/default", "--base", "stable"},
+			tag:     "db-v2",
+			created: true,
+		},
+		{
+			name:    "configured defaults",
+			body:    command,
+			source:  `,"new_issue_source":{"repository":"owner/backend","base_branch":"stable"}`,
+			args:    []string{"--source", "owner/backend", "--base", "stable"},
+			created: true,
 		},
 		{
 			name: "invalid directive on follow-up",
 			body: command + "\nrepo: https://github.com/owner/other",
 		},
+		{
+			name: "invalid tag on follow-up",
+			body: command + "\ntag: db,cache",
+			tag:  "postgres",
+		},
+		{
+			name:   "follow-up without a tag uses the saved tag",
+			body:   command,
+			source: `,"new_issue_source":{"repository":"owner/repo","base_branch":""}`,
+			tag:    "postgres",
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			setup := tt.setup
 			var inits, submits atomic.Int32
 			submissions := make(chan []byte, 3)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -76,18 +132,22 @@ func TestIssueDispatch(t *testing.T) {
 						t.Error(err)
 					}
 					want := `{"target":{"repository":"owner/repo","type":"issue","number":42}` + tt.source +
-						`,"event":{"type":"issue_comment","id":"9007199254740993"}}`
+						`,"event":{"type":"issue_comment","id":"9007199254740993"}`
+					if tt.created && tt.tag != "" {
+						want += `,"tag":"` + tt.tag + `"`
+					}
+					want += "}"
 					if string(body) != want || r.Header.Get("Authorization") != "Bearer test-key" {
 						t.Errorf("unexpected init request: %s", body)
 					}
-					fmt.Fprintf(w, `{"task_id":"task_42","setup_required":%t}`, setup)
+					fmt.Fprintf(w, `{"task_id":"task_42","created":%t,"tag":%q}`, tt.created, tt.tag)
 				case "/tasks":
 					body, err := io.ReadAll(r.Body)
 					if err != nil {
 						t.Error(err)
 					}
 					submissions <- body
-					if setup && submits.Add(1) == 1 {
+					if tt.created && submits.Add(1) == 1 {
 						w.WriteHeader(http.StatusBadGateway)
 						return
 					}
@@ -104,6 +164,7 @@ func TestIssueDispatch(t *testing.T) {
 			t.Setenv("ABI_AGENT_API_KEY", "test-key")
 			t.Setenv("ABI_BOT_LOGIN", "abiline-bot")
 			t.Setenv("ABI_SUBMODULES", "")
+			t.Setenv("ABI_TASK_TAG", "")
 			const instruction = "Use make test.\nKeep {{ .UserRequest }} literal."
 			t.Setenv("ABI_PROJECT_INSTRUCTION", instruction+"\n")
 			dir := t.TempDir()
@@ -122,20 +183,14 @@ func TestIssueDispatch(t *testing.T) {
 				t.Fatalf("state is not private: %v, %v", info, err)
 			}
 			output, err := os.ReadFile(outputPath)
-			if err != nil || string(output) != fmt.Sprintf("task_id=task_42\nsetup_required=%t\n", setup) {
+			wantOutput := "task_id=task_42\n"
+			if tt.tag != "" {
+				wantOutput += "task_tag=" + tt.tag + "\n"
+			}
+			if err != nil || string(output) != wantOutput {
 				t.Fatalf("unexpected Actions outputs: %s (%v)", output, err)
 			}
-			envPath := filepath.Join(dir, "env.json")
-			cleanupPath := filepath.Join(dir, "cleanup.sh")
-			if setup {
-				if err := os.WriteFile(envPath, []byte(`{"DB_NAME":"private-resource"}`), 0600); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(cleanupPath, []byte("delete-db \"$DB_NAME\"\n"), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			args := []string{"submit", "--state", statePath, "--env-file", envPath, "--cleanup-file", cleanupPath}
+			args := []string{"submit", "--state", statePath}
 			if err := Run(t.Context(), args, &log); err != nil {
 				t.Fatal(err)
 			}
@@ -165,15 +220,11 @@ func TestIssueDispatch(t *testing.T) {
 					t.Errorf("found %q in context %q", text, submitted.Context)
 				}
 			}
-			if setup {
-				if string(submitted.Setup) != `{"environment":{"DB_NAME":"private-resource"},"cleanup":"delete-db \"$DB_NAME\"\n"}` {
-					t.Errorf("setup = %s", submitted.Setup)
-				}
-				if !bytes.Equal(body, <-submissions) {
-					t.Fatal("automatic replay changed the submission")
-				}
-			} else if submitted.Setup != nil {
-				t.Errorf("follow-up sent setup: %s", submitted.Setup)
+			if submitted.Setup != nil {
+				t.Errorf("submission sent setup: %s", submitted.Setup)
+			}
+			if tt.created && !bytes.Equal(body, <-submissions) {
+				t.Fatal("automatic replay changed the submission")
 			}
 			if err := Run(t.Context(), []string{"submit", "--state", statePath}, &log); err != nil {
 				t.Fatal(err)
@@ -181,7 +232,7 @@ func TestIssueDispatch(t *testing.T) {
 			if !bytes.Equal(body, <-submissions) || inits.Load() != 1 {
 				t.Fatal("replay changed the submission or reserved again")
 			}
-			for _, text := range []string{"test-key", "private-resource", "delete-db", "pagination", "Use make test"} {
+			for _, text := range []string{"test-key", "pagination", "Use make test"} {
 				if strings.Contains(log.String(), text) {
 					t.Errorf("log exposed %q", text)
 				}
@@ -198,14 +249,37 @@ func TestInitRejectsInvalidSubmodules(t *testing.T) {
 	}
 }
 
-func TestNewIssueRejectsInvalidRepositoryDirective(t *testing.T) {
-	for _, directive := range []string{"repo:", "repo: org/..", "repo: org/code\nrepo: org/other"} {
+func TestInitTaskTag(t *testing.T) {
+	t.Setenv("ABI_TASK_TAG", "default")
+	for _, invalid := range []string{"db,cache", "../postgres", "a b", "postgres.test", strings.Repeat("x", 65)} {
+		if _, err := parseInitOptions([]string{"--state", "state.json", "--tag", invalid}, io.Discard); err == nil {
+			t.Errorf("accepted tag %q", invalid)
+		}
+	}
+	if _, err := parseInitOptions([]string{"--state", "state.json", "--tag", "db", "--tag", "cache"}, io.Discard); err == nil {
+		t.Fatal("accepted multiple tags")
+	}
+	options, err := parseInitOptions([]string{"--state", "state.json", "--tag", "postgres"}, io.Discard)
+	if err != nil || options.tag != "postgres" {
+		t.Fatalf("explicit tag did not override the default: %q, %v", options.tag, err)
+	}
+}
+
+func TestNewIssueRejectsInvalidDirective(t *testing.T) {
+	for _, directive := range []string{
+		"repo:", "repo: org/..", "repo: org/code\nrepo: org/other",
+		"tag:", "tag: ../db", "tag: db,cache", "tag: db\ntag: db", "tag: db\nrepo: org/code\ntag: cache",
+	} {
 		t.Run(directive, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/repos/owner/repo/issues/42/comments":
 					fmt.Fprint(w, "[]")
 				case "/tasks/init":
+					var body map[string]json.RawMessage
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["new_issue_source"] != nil || body["source"] != nil {
+						t.Errorf("invalid directive could create a task: %s (%v)", body, err)
+					}
 					w.WriteHeader(http.StatusBadRequest)
 				default:
 					t.Errorf("unexpected request %s", r.URL)
@@ -220,14 +294,18 @@ func TestNewIssueRejectsInvalidRepositoryDirective(t *testing.T) {
 			t.Setenv("ABI_BOT_LOGIN", "abiline-bot")
 			statePath := filepath.Join(t.TempDir(), "state.json")
 			err := run(t.Context(), []string{"init", "--state", statePath}, io.Discard, githubTestClient(t, server.URL))
-			if err == nil || !strings.Contains(err.Error(), "repo: owner/repo") {
-				t.Fatalf("init error = %v; want a repository directive error", err)
+			want := "repo: owner/repo"
+			if strings.HasPrefix(directive, "tag:") {
+				want = "tag: name"
+			}
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("init error = %v; want an error naming %q", err, want)
 			}
 		})
 	}
 }
 
-func TestIssueSourceDirectiveRequiresStandalonePlainText(t *testing.T) {
+func TestIssueDirectivesRequireStandalonePlainText(t *testing.T) {
 	tests := []struct {
 		body    string
 		message string
@@ -239,28 +317,36 @@ func TestIssueSourceDirectiveRequiresStandalonePlainText(t *testing.T) {
 			source:  "org/repo",
 		},
 		{
-			body:    "@abi show this example\n\n```yaml\nrepo: org/repo\n```",
-			message: "show this example\n\n```yaml\nrepo: org/repo\n```",
+			body:    "@abi show this example\n\n```yaml\nrepo: org/repo\ntag: db\n```",
+			message: "show this example\n\n```yaml\nrepo: org/repo\ntag: db\n```",
 		},
 		{
-			body:    "@abi document `config\nrepo: org/repo\n`",
-			message: "document `config\nrepo: org/repo\n`",
+			body:    "@abi document `config\nrepo: org/repo\ntag: db\n`",
+			message: "document `config\nrepo: org/repo\ntag: db\n`",
 		},
 		{
 			body:    "@abi repo: org/repo",
 			message: "repo: org/repo",
 		},
 		{
-			body:    "@abi add tests\n\n<!-- note\nrepo: org/repo\n-->",
+			body:    "@abi tag: db\n\n> tag: cache\n\n  tag: indented",
+			message: "tag: db\n\n> tag: cache\n\n  tag: indented",
+		},
+		{
+			body:    "@abi add tests\n\n<!-- note\nrepo: org/repo\ntag: db\n-->",
 			message: "add tests",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.body, func(t *testing.T) {
-			body, sources := splitIssueSource(plainText(tt.body))
+			body, directives := splitIssueDirectives(plainText(tt.body))
 			if got := commandText(body, "abi"); got != tt.message {
 				t.Errorf("message = %q; want %q", got, tt.message)
 			}
+			if len(directives.tags) != 0 {
+				t.Errorf("unexpected tag directives: %q", directives.tags)
+			}
+			sources := directives.repos
 			if tt.source == "" && len(sources) != 0 ||
 				tt.source != "" && (len(sources) != 1 || sources[0] != tt.source) {
 				t.Errorf("sources = %q; want %q", sources, tt.source)
@@ -275,6 +361,7 @@ func TestIssueDispatchSkipsWithoutCredentials(t *testing.T) {
 		{"alice", "@abigail do work"},
 		{"alice", "<details>@abi hidden</details>"},
 		{"alice", "@abi <!-- empty -->"},
+		{"alice", "@abi\ntag: postgres\nrepo: org/code"},
 		{"Abiline-Bot", "@abi do work"},
 	}
 	for _, tt := range tests {

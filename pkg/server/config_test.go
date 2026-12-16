@@ -33,24 +33,29 @@ func TestLoadConfig(t *testing.T) {
 		t.Fatal("state paths were not derived")
 	}
 	if !slices.Equal(cfg.Agent.OpenCodeCommand, []string{opencode}) || !slices.Equal(cfg.Workspace.GitCommand, []string{"/usr/bin/git"}) ||
-		!slices.Equal(cfg.Hooks.Command, []string{"/bin/sh", "-s"}) || len(cfg.Cleanup.Command) != 0 {
-		t.Fatal("expected direct OpenCode, Git and shell commands and disabled cleanup")
+		!slices.Equal(cfg.Hooks.Command, []string{"/bin/sh", "-s"}) || len(cfg.TaskTags) != 0 {
+		t.Fatal("expected direct OpenCode, Git and shell commands and no task tags")
 	}
 	cfg, err = LoadConfig(strings.NewReader(`
 agent: {opencode_command: [/bin/false, "one argument", --, opencode]}
 workspace: {git_command: [/usr/bin/env, git]}
 environment: {publishable_names: [CI_DATABASE_MODE, NODE_VERSION]}
 hooks: {command: [/bin/bash, -s]}
-cleanup: {command: [/bin/sh, -eu, -s]}
+task_tags:
+  postgres: {repositories: [Owner/Backend], setup: [/bin/true], cleanup: [/bin/false]}
+  cache-v2: {setup: [/bin/true, "one argument"]}
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(cfg.Agent.OpenCodeCommand, []string{"/bin/false", "one argument", "--", "opencode"}) ||
 		!slices.Equal(cfg.Workspace.GitCommand, []string{"/usr/bin/env", "git"}) ||
-		!slices.Equal(cfg.Hooks.Command, []string{"/bin/bash", "-s"}) ||
-		!slices.Equal(cfg.Cleanup.Command, []string{"/bin/sh", "-eu", "-s"}) {
+		!slices.Equal(cfg.Hooks.Command, []string{"/bin/bash", "-s"}) {
 		t.Fatal("configured command arguments were changed")
+	}
+	if !slices.Equal(cfg.TaskTags["postgres"].Cleanup, []string{"/bin/false"}) ||
+		!slices.Equal(cfg.TaskTags["cache-v2"].Setup, []string{"/bin/true", "one argument"}) {
+		t.Fatal("tag commands did not preserve their arguments")
 	}
 
 	for _, input := range []string{
@@ -63,8 +68,14 @@ cleanup: {command: [/bin/sh, -eu, -s]}
 		`agent: {opencode_command: [opencode, "arg\0"]}`,
 		"workspace: {git_command: []}",
 		"hooks: {command: [missing]}",
-		"cleanup: {command: ['']}",
-		"cleanup: {command: []}",
+		"cleanup: {command: [/bin/sh, -s]}",
+		"task_tags: {bad/name: {setup: [/bin/true]}}",
+		"task_tags: {postgres: {}}",
+		"task_tags: {postgres: {setup: [missing]}}",
+		"task_tags: {postgres: {setup: [/bin/true], cleanup: []}}",
+		"task_tags: {postgres: {setup: [/bin/true], cleanup: [missing]}}",
+		"task_tags: {postgres: {setup: [/bin/true], repositories: ['owner/*']}}",
+		"task_tags: {postgres: {setup: [/bin/true], repositories: []}}",
 		"environment: {reserved_prefixes: ['']}",
 		"environment: {publishable_names: ['CI_*']}",
 		"environment: {publishable_names: [GITHUB_PAT]}",

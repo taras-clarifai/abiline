@@ -12,7 +12,6 @@ import (
 	"github.com/google/uuid"
 	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
-	"gitlab.com/intmaker/abiline/pkg/runner"
 )
 
 func (s *Service) submitTask(w http.ResponseWriter, r *http.Request) {
@@ -41,10 +40,7 @@ func (s *Service) submit(ctx context.Context, request common.SubmitRequest) (com
 		!validTriggerEvent(request.Event, request.Target) || strings.TrimSpace(request.Message) == "" {
 		return common.ExecutionReceipt{}, errInvalidRequest
 	}
-	if request.Setup != nil && len(request.Setup.Environment) == 0 && request.Setup.Cleanup == "" {
-		request.Setup = nil
-	}
-	s.logger.DebugContext(ctx, "checking submission receipt", "event_type", request.Event.Type, "event_id", request.Event.ID, "has_setup", request.Setup != nil)
+	s.logger.DebugContext(ctx, "checking submission receipt", "event_type", request.Event.Type, "event_id", request.Event.ID)
 	payload, err := json.Marshal(request)
 	if err != nil {
 		return common.ExecutionReceipt{}, err
@@ -58,10 +54,7 @@ func (s *Service) submit(ctx context.Context, request common.SubmitRequest) (com
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if request.Setup != nil && !s.validSetup(request.Setup) {
-			return errInvalidRequest
-		}
-		task, err = acceptingTask(ctx, q, request)
+		task, err = s.acceptingTask(ctx, q, request)
 		return err
 	})
 	if err != nil {
@@ -110,12 +103,17 @@ func (s *Service) enqueue(ctx context.Context, request common.SubmitRequest, dig
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		task, err := acceptingTask(ctx, q, request)
+		task, err := s.acceptingTask(ctx, q, request)
 		if err != nil {
 			return err
 		}
-		if err := s.initializeTask(ctx, q, task, request.Setup); err != nil {
-			return err
+		if !task.InitializedAt.Valid {
+			if err := q.CompleteInitialization(ctx, db.CompleteInitializationParams{
+				ID:        task.ID,
+				ExpiresAt: s.expiry(),
+			}); err != nil {
+				return err
+			}
 		}
 		if err := q.EnqueueExecution(ctx, execution); err != nil {
 			return err
@@ -131,26 +129,7 @@ func (s *Service) enqueue(ctx context.Context, request common.SubmitRequest, dig
 	return reply, err
 }
 
-func (s *Service) initializeTask(ctx context.Context, q *db.Queries, task db.Task, setup *common.TaskSetup) error {
-	if task.InitializedAt.Valid {
-		return nil
-	}
-	s.logger.DebugContext(ctx, "initializing task", "has_setup", setup != nil)
-	params := db.CompleteInitializationParams{
-		ID:        task.ID,
-		ExpiresAt: s.expiry(),
-	}
-	if setup != nil && len(setup.Environment) > 0 {
-		environment := runner.EncodeEnvironment(setup.Environment)
-		params.SetupEnvironment = s.cipher.Seal("tasks", task.ID, "environment", environment)
-	}
-	if setup != nil && setup.Cleanup != "" {
-		params.Cleanup = s.cipher.Seal("tasks", task.ID, "cleanup", setup.Cleanup)
-	}
-	return q.CompleteInitialization(ctx, params)
-}
-
-func acceptingTask(ctx context.Context, q *db.Queries, request common.SubmitRequest) (db.Task, error) {
+func (s *Service) acceptingTask(ctx context.Context, q *db.Queries, request common.SubmitRequest) (db.Task, error) {
 	task, err := q.GetTaskByID(ctx, request.TaskID)
 	if err != nil {
 		return task, err
@@ -163,28 +142,13 @@ func acceptingTask(ctx context.Context, q *db.Queries, request common.SubmitRequ
 		return task, errNotFound
 	}
 	setStoredTaskLogAttrs(ctx, task)
-	if err := checkTaskAdmission(ctx, q, task); err != nil {
+	if err := s.checkTaskAdmission(ctx, q, task); err != nil {
 		return task, err
 	}
 	if !task.InitializedAt.Valid && (task.InitialEventType != request.Event.Type || task.InitialEventID != request.Event.ID) {
 		return task, errConflict
 	}
-	if task.InitializedAt.Valid && request.Setup != nil {
-		return task, errConflict
-	}
 	return task, nil
-}
-
-func (s *Service) validSetup(setup *common.TaskSetup) bool {
-	if strings.ContainsRune(setup.Cleanup, 0) || setup.Cleanup != "" && len(s.cfg.Cleanup.Command) == 0 {
-		return false
-	}
-	for name, value := range setup.Environment {
-		if !s.cfg.validSetupName(name) || len(value) > 32<<10 || strings.ContainsRune(value, 0) {
-			return false
-		}
-	}
-	return true
 }
 
 func findReceipt(ctx context.Context, q *db.Queries, request common.SubmitRequest, digest []byte) (common.ExecutionReceipt, error) {

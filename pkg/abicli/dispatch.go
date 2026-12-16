@@ -25,11 +25,11 @@ var (
 	execIDPattern     = regexp.MustCompile(`^exec_[a-zA-Z0-9_-]{1,100}$`)
 	errIssueSource    = errors.New("issue source must be a GitHub owner/repo")
 	errIssueDirective = errors.New("use a single repo: owner/repo line to select the issue source")
+	errTagDirective   = errors.New("use a single tag: name line to select the task tag")
 	errSubmodules     = errors.New("ABI_SUBMODULES must be true or false")
+	errTaskTag        = errors.New("--tag or ABI_TASK_TAG must be a single valid task tag")
 	errInvalidInit    = errors.New("server returned an invalid init receipt")
 	errInvalidSubmit  = errors.New("server returned an invalid submit receipt")
-	errSetupEnv       = errors.New("setup environment must be a JSON object of valid environment names and string values")
-	errSetupScript    = errors.New("cleanup script contains a NUL byte")
 	errRequestSize    = errors.New("submission exceeds the server's 256 KiB request limit")
 	errCommandSize    = errors.New("command exceeds 8 KiB")
 )
@@ -40,6 +40,7 @@ type initOptions struct {
 	source       string
 	base         string
 	submodules   bool
+	tag          string
 	reviewNumber int
 	reviewID     int64
 }
@@ -72,7 +73,10 @@ func initialize(ctx context.Context, args []string, log io.Writer, gh *github.Cl
 		Message:            dispatch.message,
 		ProjectInstruction: strings.TrimSpace(os.Getenv("ABI_PROJECT_INSTRUCTION")),
 	}
+	var source *common.IssueSource
+	var issueErr error
 	if dispatch.pull == nil {
+		source, options.tag, issueErr = newIssueSettings(dispatch.target.Repository, options, dispatch.directives)
 		request.Context, err = issueContext(ctx, dispatch.github, dispatch.trigger, event.Issue, log)
 	} else {
 		request.Context, err = pullContext(ctx, dispatch.github, dispatch.trigger, dispatch.pull, log)
@@ -81,11 +85,11 @@ func initialize(ctx context.Context, args []string, log io.Writer, gh *github.Cl
 		return err
 	}
 	fmt.Fprintf(log, "Prepared %d bytes of context\n", len(request.Context))
-	err = client.reserve(ctx, options, request, dispatch.source)
+	err = client.reserve(ctx, options, request, source)
 	// With no source, the server can still resolve an existing issue task.
 	var status responseError
-	if dispatch.sourceErr != nil && errors.As(err, &status) && status.status == http.StatusBadRequest {
-		return fmt.Errorf("%w: %w", dispatch.sourceErr, err)
+	if issueErr != nil && errors.As(err, &status) && status.status == http.StatusBadRequest {
+		return fmt.Errorf("%w: %w", issueErr, err)
 	}
 	return err
 }
@@ -98,6 +102,15 @@ func parseInitOptions(args []string, log io.Writer) (initOptions, error) {
 	flags.StringVar(&options.bot, "bot", "abi", "bot mention name without @")
 	flags.StringVar(&options.source, "source", "", "initial issue source repository (overridden by a repo: line)")
 	flags.StringVar(&options.base, "base", "", "initial issue source base branch (defaults to the source repository's default branch)")
+	options.tag = os.Getenv("ABI_TASK_TAG")
+	tagSet := false
+	flags.Func("tag", "task tag for server setup and cleanup (overridden by an issue tag: line)", func(value string) error {
+		if tagSet {
+			return errTaskTag
+		}
+		options.tag, tagSet = value, true
+		return nil
+	})
 	flags.IntVar(&options.reviewNumber, "review-number", 0, "PR number forwarded by a review workflow")
 	flags.Int64Var(&options.reviewID, "review-id", 0, "review ID forwarded by a review workflow")
 	if err := flags.Parse(args); err != nil {
@@ -105,6 +118,9 @@ func parseInitOptions(args []string, log io.Writer) (initOptions, error) {
 	}
 	if flags.NArg() != 0 || options.statePath == "" || !botPattern.MatchString(options.bot) {
 		return options, errUsage
+	}
+	if options.tag != "" && !common.ValidateTaskTag(options.tag) {
+		return options, errTaskTag
 	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("ABI_SUBMODULES"))) {
 	case "true":
@@ -118,10 +134,8 @@ func parseInitOptions(args []string, log io.Writer) (initOptions, error) {
 
 type resolvedDispatch struct {
 	trigger
-	github    *github.Client
-	source    *common.IssueSource
-	sourceErr error
-	pull      *github.PullRequest
+	github *github.Client
+	pull   *github.PullRequest
 }
 
 func resolveDispatch(ctx context.Context, event githubEvent, options initOptions, gh *github.Client, log io.Writer) (resolvedDispatch, error) {
@@ -154,7 +168,6 @@ func resolveDispatch(ctx context.Context, event githubEvent, options initOptions
 		return resolved, errCommandSize
 	}
 	if resolved.target.Type == targetIssue {
-		resolved.source, resolved.sourceErr = sourceForIssue(resolved.target.Repository, options, resolved.sourceDirectives)
 		return resolved, nil
 	}
 	if resolved.pull == nil {
@@ -181,27 +194,29 @@ func githubClient(client *github.Client) (*github.Client, error) {
 	return github.NewClient(github.WithTimeout(15*time.Second), github.WithAuthToken(token))
 }
 
-func sourceForIssue(targetRepository string, options initOptions, directives []string) (*common.IssueSource, error) {
+func newIssueSettings(targetRepository string, options initOptions, directives issueDirectives) (*common.IssueSource, string, error) {
 	source := options.source
-	if source == "" {
+	if len(directives.repos) != 0 {
+		if len(directives.repos) != 1 || !common.ValidateGitHubRepository(directives.repos[0]) {
+			return nil, "", errIssueDirective
+		}
+		source = directives.repos[0]
+	} else if source == "" {
 		source = targetRepository
+	} else if !common.ValidateGitHubRepository(source) {
+		return nil, "", errIssueSource
 	}
-	if len(directives) != 0 {
-		if len(directives) != 1 {
-			return nil, errIssueDirective
+	tag := options.tag
+	if len(directives.tags) != 0 {
+		if len(directives.tags) != 1 || !common.ValidateTaskTag(directives.tags[0]) {
+			return nil, "", errTagDirective
 		}
-		source = directives[0]
-	}
-	if !common.ValidateGitHubRepository(source) {
-		if len(directives) != 0 {
-			return nil, errIssueDirective
-		}
-		return nil, errIssueSource
+		tag = directives.tags[0]
 	}
 	return &common.IssueSource{
 		Repository: source,
 		BaseBranch: options.base,
-	}, nil
+	}, tag, nil
 }
 
 func (a *api) reserve(ctx context.Context, options initOptions, request common.SubmitRequest, source *common.IssueSource) error {
@@ -210,6 +225,7 @@ func (a *api) reserve(ctx context.Context, options initOptions, request common.S
 		NewIssueSource: source,
 		Event:          request.Event,
 		Submodules:     options.submodules,
+		Tag:            options.tag,
 	})
 	if err != nil {
 		return err
@@ -217,7 +233,7 @@ func (a *api) reserve(ctx context.Context, options initOptions, request common.S
 	state := dispatchState{
 		Request: request,
 	}
-	if err := state.save(options.statePath, true); err != nil {
+	if err := state.save(options.statePath); err != nil {
 		return fmt.Errorf("create private state: %w", err)
 	}
 	response, err := a.post(ctx, common.EndpointTasksInit, body, http.StatusOK)
@@ -225,24 +241,28 @@ func (a *api) reserve(ctx context.Context, options initOptions, request common.S
 		return err
 	}
 	var receipt common.InitResponse
-	if json.Unmarshal(response, &receipt) != nil || !taskIDPattern.MatchString(receipt.TaskID) || receipt.SetupRequired == nil {
+	if json.Unmarshal(response, &receipt) != nil || !taskIDPattern.MatchString(receipt.TaskID) || receipt.Created == nil {
+		return errInvalidInit
+	}
+	if receipt.Tag != "" && !common.ValidateTaskTag(receipt.Tag) {
+		return errInvalidInit
+	}
+	if *receipt.Created && receipt.Tag != options.tag {
 		return errInvalidInit
 	}
 	state.Request.TaskID = receipt.TaskID
-	state.SetupRequired = *receipt.SetupRequired
-	if err := state.save(options.statePath, false); err != nil {
+	state.Tag = receipt.Tag
+	if err := state.save(options.statePath); err != nil {
 		return fmt.Errorf("save reservation for %s: %w", receipt.TaskID, err)
 	}
-	fmt.Fprintf(a.log, "Reserved task %s (setup_required=%t)\n", receipt.TaskID, state.SetupRequired)
-	return writeOutputs(receipt.TaskID, state.SetupRequired)
+	fmt.Fprintf(a.log, "Reserved task %s (created=%t)\n", receipt.TaskID, *receipt.Created)
+	return state.writeOutputs()
 }
 
 func submit(ctx context.Context, args []string, log io.Writer) error {
 	flags := flag.NewFlagSet("abi-cli submit", flag.ContinueOnError)
 	flags.SetOutput(log)
 	statePath := flags.String("state", "", "private state file created by init")
-	envPath := flags.String("env-file", "", "file containing a JSON map of setup environment variables")
-	cleanupPath := flags.String("cleanup-file", "", "file containing the server-side cleanup script")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -257,12 +277,6 @@ func submit(ctx context.Context, args []string, log io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if !state.Prepared && state.SetupRequired {
-		state.Request.Setup, err = readSetup(*envPath, *cleanupPath)
-		if err != nil {
-			return err
-		}
-	}
 	body, err := json.Marshal(state.Request)
 	if err != nil {
 		return err
@@ -270,51 +284,7 @@ func submit(ctx context.Context, args []string, log io.Writer) error {
 	if len(body) > requestLimit {
 		return errRequestSize
 	}
-	if !state.Prepared {
-		state.Prepared = true
-		if err := state.save(*statePath, false); err != nil {
-			return fmt.Errorf("save submission for replay: %w", err)
-		}
-	}
-	if setup := state.Request.Setup; setup != nil {
-		fmt.Fprintf(log, "Prepared setup: %d environment variables, cleanup=%t\n", len(setup.Environment), setup.Cleanup != "")
-	}
 	return client.queue(ctx, body, state.Request.TaskID)
-}
-
-func readSetup(envPath, cleanupPath string) (*common.TaskSetup, error) {
-	var setup common.TaskSetup
-	if envPath != "" {
-		data, err := readLimited(envPath, requestLimit)
-		if err != nil {
-			return nil, fmt.Errorf("read setup environment: %w", err)
-		}
-		var variables map[string]*string
-		if json.Unmarshal(data, &variables) != nil || variables == nil {
-			return nil, errSetupEnv
-		}
-		setup.Environment = make(map[string]string, len(variables))
-		for name, value := range variables {
-			if value == nil || !common.ValidateEnvironmentName(name) || len(*value) > 32<<10 || strings.ContainsRune(*value, 0) {
-				return nil, errSetupEnv
-			}
-			setup.Environment[name] = *value
-		}
-	}
-	if cleanupPath != "" {
-		data, err := readLimited(cleanupPath, requestLimit)
-		if err != nil {
-			return nil, fmt.Errorf("read cleanup script: %w", err)
-		}
-		setup.Cleanup = string(data)
-		if strings.ContainsRune(setup.Cleanup, 0) {
-			return nil, errSetupScript
-		}
-	}
-	if len(setup.Environment) == 0 && setup.Cleanup == "" {
-		return nil, nil
-	}
-	return &setup, nil
 }
 
 func (a *api) queue(ctx context.Context, body []byte, taskID string) error {

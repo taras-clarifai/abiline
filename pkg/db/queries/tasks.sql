@@ -2,40 +2,40 @@
 INSERT INTO tasks (
     id, origin_type, origin_repository, origin_number,
     source_repository, base_branch, initial_event_type, initial_event_id, expires_at,
-    branch, pull_number, expected_sha, published_sha, submodules
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    branch, pull_number, expected_sha, published_sha, submodules, tag, tag_setup, tag_cleanup
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT DO NOTHING;
 
 -- name: GetTaskByOrigin :one
 SELECT id, origin_type, origin_repository, origin_number, source_repository,
        base_branch, initial_event_type, initial_event_id, created_at, initialized_at,
-       lifecycle, expires_at, finalization_reason, setup_environment, cleanup,
+       lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup
 FROM tasks
 WHERE origin_repository = ? AND origin_type = ? AND origin_number = ?;
 
 -- name: GetTaskByID :one
 SELECT id, origin_type, origin_repository, origin_number, source_repository,
        base_branch, initial_event_type, initial_event_id, created_at, initialized_at,
-       lifecycle, expires_at, finalization_reason, setup_environment, cleanup,
+       lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup
 FROM tasks WHERE id = ?;
 
 -- name: GetTaskByPull :one
 SELECT id, origin_type, origin_repository, origin_number, source_repository,
        base_branch, initial_event_type, initial_event_id, created_at, initialized_at,
-       lifecycle, expires_at, finalization_reason, setup_environment, cleanup,
+       lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup
 FROM tasks WHERE source_repository = ? AND pull_number = ?;
 
 -- name: CompleteInitialization :exec
-UPDATE tasks SET initialized_at = unixepoch(), expires_at = ?, setup_environment = ?, cleanup = ?
+UPDATE tasks SET initialized_at = unixepoch(), expires_at = ?
 WHERE id = ? AND initialized_at IS NULL;
 
 -- name: ListExpiredTasks :many
@@ -57,15 +57,15 @@ AND (sqlc.narg(expired_before) IS NULL OR (
 ));
 
 -- name: FinalizeIdleTask :exec
-UPDATE tasks SET lifecycle = 'finalized'
-WHERE tasks.id = ? AND tasks.lifecycle = 'finalizing' AND tasks.initialized_at IS NOT NULL
-AND setup_environment IS NULL AND cleanup IS NULL
+UPDATE tasks SET lifecycle = 'finalized', setup_environment = NULL
+WHERE tasks.id = ? AND tasks.lifecycle = 'finalizing'
+AND (initialized_at IS NULL OR NOT tag_cleanup OR (tag_setup AND after_create_state = 'pending'))
 AND NOT EXISTS (
     SELECT 1 FROM executions WHERE task_id = tasks.id AND status IN ('preparing', 'running', 'publishing', 'reconciling')
 );
 
 -- name: ListPendingCleanup :many
-SELECT id, setup_environment, cleanup, cleanup_attempts,
+SELECT id, setup_environment, cleanup_attempts, tag,
        origin_repository, origin_type, origin_number, source_repository, pull_number
 FROM tasks
 WHERE lifecycle = 'finalizing' AND initialized_at IS NOT NULL AND cleanup_running = 0 AND cleanup_after <= ?
@@ -84,7 +84,7 @@ UPDATE tasks SET cleanup_running = 0, cleanup_boot_id = NULL, cleanup_systemd_in
 WHERE id = ? AND lifecycle = 'finalizing';
 
 -- name: CompleteCleanup :exec
-UPDATE tasks SET setup_environment = NULL, cleanup = NULL, cleanup_running = 0, cleanup_boot_id = NULL,
+UPDATE tasks SET setup_environment = NULL, cleanup_running = 0, cleanup_boot_id = NULL,
     cleanup_systemd_invocation = '', lifecycle = 'finalized'
 WHERE id = ? AND lifecycle = 'finalizing' AND cleanup_running = 1;
 
@@ -98,7 +98,10 @@ UPDATE tasks SET expected_sha = ? WHERE id = ?;
 UPDATE tasks SET expires_at = ? WHERE id = ? AND lifecycle = 'open';
 
 -- name: BeginCreateHook :execrows
-UPDATE tasks SET after_create_state = 'running' WHERE id = ? AND after_create_state = 'pending';
+UPDATE tasks SET after_create_state = 'running' WHERE id = ? AND after_create_state = 'pending' AND lifecycle = 'open';
+
+-- name: SaveTagEnvironment :exec
+UPDATE tasks SET setup_environment = ? WHERE id = ? AND after_create_state = 'running';
 
 -- name: CompleteCreateHook :exec
 UPDATE tasks SET after_create_state = 'done' WHERE id = ? AND after_create_state = 'running';
@@ -114,7 +117,7 @@ UPDATE tasks SET pull_number = ? WHERE id = ?;
 
 -- name: ListUnresolvedReservations :many
 SELECT id, origin_repository, origin_type, origin_number, source_repository, pull_number
-FROM tasks WHERE initialized_at IS NULL ORDER BY created_at, id;
+FROM tasks WHERE initialized_at IS NULL AND lifecycle = 'open' ORDER BY created_at, id;
 
 -- name: ListInterruptedCleanups :many
 SELECT id, cleanup_boot_id, cleanup_systemd_invocation,

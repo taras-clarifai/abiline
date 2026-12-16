@@ -56,7 +56,6 @@ type Task struct {
 	ExpiresAt                sql.NullInt64
 	FinalizationReason       sql.NullString
 	SetupEnvironment         []byte
-	Cleanup                  []byte
 	CleanupAttempts          int64
 	CleanupAfter             int64
 	CleanupRunning           int64
@@ -76,4 +75,7 @@ type Task struct {
 	CleanupBootID            sql.NullString
 	CleanupSystemdInvocation string
 	Submodules               bool
+	Tag                      string
+	TagSetup                 bool
+	TagCleanup               bool
 }

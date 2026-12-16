@@ -5,24 +5,44 @@ import (
 	"errors"
 	"os"
 	"os/exec"
-	"strings"
 	"syscall"
 	"time"
+
+	"gitlab.com/intmaker/abiline/pkg/common"
 )
 
 var ErrProcessActive = errors.New("process tree inactivity could not be verified")
 
-func Cleanup(ctx context.Context, prefix []string, script string, variables map[string]string) error {
-	if script == "" {
-		return nil
-	}
-	cmd, err := command(ctx, "/", variables, prefix)
+func TagCleanup(ctx context.Context, argv []string, taskID string, variables map[string]string) error {
+	cmd, err := command(ctx, "/", variables, argv, taskID)
 	if err != nil {
 		return err
 	}
-	cmd.Stdin = strings.NewReader(script)
+	return runSupervised(ctx, cmd)
+}
+
+func TagSetup(ctx context.Context, argv []string, taskID string) (map[string]string, error) {
+	cmd, err := command(ctx, "/", nil, argv, taskID)
+	if err != nil {
+		return nil, err
+	}
+	output := boundedOutput{limit: 256 << 10}
+	cmd.Stdout = &output
+	if err := runSupervised(ctx, cmd); err != nil {
+		return nil, err
+	}
+	if output.truncated {
+		return nil, ErrInvalidEnvironment
+	}
+	if len(output.data) == 0 {
+		return nil, nil
+	}
+	return common.ParseSetupEnvironment(output.data)
+}
+
+func runSupervised(ctx context.Context, cmd *exec.Cmd) error {
 	superviseProcess(cmd)
-	err = cmd.Run()
+	err := cmd.Run()
 	return errors.Join(err, verifyInactive(ctx, cmd))
 }
 

@@ -35,7 +35,10 @@ var (
 	errOpenCodeCommand = errors.New("invalid or unavailable agent.opencode_command")
 	errGitCommand      = errors.New("invalid or unavailable workspace.git_command")
 	errHookCommand     = errors.New("invalid or unavailable hooks.command")
-	errCleanupCommand  = errors.New("invalid or unavailable cleanup.command")
+	errTaskTag         = errors.New("task_tags requires valid tag names and executable setup or cleanup commands")
+	errTagUnavailable  = errors.New("configured commands for the reserved task tag are unavailable")
+	errTagRepositories = errors.New("task tag repositories must be a nonempty list of GitHub owner/repo names")
+	errTagNotAllowed   = errors.New("task tag is not allowed for this source repository")
 	errIssuePrompt     = errors.New("invalid agent.issue_prompt template")
 	errPRPrompt        = errors.New("invalid agent.pr_prompt template")
 	errMissingAPIKey   = errors.New("ABI_AGENT_API_KEY is required")
@@ -51,15 +54,15 @@ var (
 )
 
 type Config struct {
-	Server        ServerConfig      `yaml:"server"`
-	MaxConcurrent int               `yaml:"max_concurrent"`
-	Agent         AgentConfig       `yaml:"agent"`
-	Workspace     WorkspaceConfig   `yaml:"workspace"`
-	RootDirectory string            `yaml:"root_directory"`
-	Environment   EnvironmentConfig `yaml:"environment"`
-	Hooks         HooksConfig       `yaml:"hooks"`
-	Cleanup       CleanupConfig     `yaml:"cleanup"`
-	AllowedUsers  []string          `yaml:"allowed_usernames"`
+	Server        ServerConfig             `yaml:"server"`
+	MaxConcurrent int                      `yaml:"max_concurrent"`
+	Agent         AgentConfig              `yaml:"agent"`
+	Workspace     WorkspaceConfig          `yaml:"workspace"`
+	RootDirectory string                   `yaml:"root_directory"`
+	Environment   EnvironmentConfig        `yaml:"environment"`
+	Hooks         HooksConfig              `yaml:"hooks"`
+	TaskTags      map[string]TaskTagConfig `yaml:"task_tags"`
+	AllowedUsers  []string                 `yaml:"allowed_usernames"`
 
 	APIKey           string             `yaml:"-"`
 	GitHubPAT        string             `yaml:"-"`
@@ -102,6 +105,15 @@ func (c *Config) validSetupName(name string) bool {
 	return common.ValidateEnvironmentName(name) && !c.Environment.reserved(name) && !slices.Contains(c.Agent.PassthroughEnvironment, name)
 }
 
+func (c *Config) validateSetupEnvironment(environment map[string]string) error {
+	for name := range environment {
+		if !c.validSetupName(name) {
+			return runner.ErrInvalidEnvironment
+		}
+	}
+	return nil
+}
+
 func (e EnvironmentConfig) reserved(name string) bool {
 	for _, prefix := range e.ReservedPrefixes {
 		if strings.HasPrefix(name, prefix) {
@@ -120,8 +132,46 @@ type HooksConfig struct {
 	BeforePublish  string   `yaml:"before_publish"`
 }
 
-type CleanupConfig struct {
-	Command []string `yaml:"command"`
+type TaskTagConfig struct {
+	Repositories []string `yaml:"repositories"`
+	Setup        []string `yaml:"setup"`
+	Cleanup      []string `yaml:"cleanup"`
+}
+
+func (tag TaskTagConfig) validate(name string) error {
+	if !common.ValidateTaskTag(name) || tag.Setup == nil && tag.Cleanup == nil {
+		return errTaskTag
+	}
+	for _, command := range [][]string{tag.Setup, tag.Cleanup} {
+		if command != nil && !runner.ResolveCommand(command) {
+			return errTaskTag
+		}
+	}
+	if tag.Repositories != nil && len(tag.Repositories) == 0 {
+		return errTagRepositories
+	}
+	for _, repo := range tag.Repositories {
+		if !common.ValidateGitHubRepository(repo) {
+			return errTagRepositories
+		}
+	}
+	return nil
+}
+
+func (c *Config) taskTag(name, repository string) (TaskTagConfig, error) {
+	if name == "" {
+		return TaskTagConfig{}, nil
+	}
+	tag, ok := c.TaskTags[name]
+	if !ok {
+		return TaskTagConfig{}, errTagUnavailable
+	}
+	if tag.Repositories != nil && !slices.ContainsFunc(tag.Repositories, func(allowed string) bool {
+		return strings.EqualFold(allowed, repository)
+	}) {
+		return TaskTagConfig{}, errTagNotAllowed
+	}
+	return tag, nil
 }
 
 func decodeConfig(input io.Reader) (*Config, error) {
@@ -191,8 +241,10 @@ func LoadConfig(input io.Reader) (*Config, error) {
 	if !runner.ResolveCommand(cfg.Hooks.Command) {
 		return nil, errHookCommand
 	}
-	if cfg.Cleanup.Command != nil && !runner.ResolveCommand(cfg.Cleanup.Command) {
-		return nil, errCleanupCommand
+	for name, tag := range cfg.TaskTags {
+		if err := tag.validate(name); err != nil {
+			return nil, err
+		}
 	}
 	for _, login := range cfg.AllowedUsers {
 		if !common.ValidateGitHubLogin(login) {

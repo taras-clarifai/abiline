@@ -24,7 +24,7 @@ agent:
   # default_reasoning_level: high
   # Stop a single OpenCode invocation after this many seconds.
   timeout_seconds: 3600
-  # Forward only these service environment names to OpenCode, never to hooks or cleanup.
+  # Optional service variables for OpenCode only, read on each run.
   # passthrough_environment: [MY_SERVICE_URL]
   # Optional Go templates. Both defaults place the workflow's ABI_PROJECT_INSTRUCTION
   # between the triggering request and GitHub context when set.
@@ -50,20 +50,20 @@ workspace:
   # Run workspace Git in its own strict home. The controller handles remote operations.
   git_command: [jai, -C, default, -mstrict, -j, abiline-git, /usr/bin/git]
 
-# Lifetime and variable restrictions for workflow-provided setup.
+# Task lifetime and environment policy.
 environment:
   # Finalize idle tasks after 48 hours; completion resets the timer.
   ttl_seconds: 172800
-  # Reject these prefixes in setup and passthrough so tasks cannot reconfigure jai.
+  # Reject these prefixes in tag output and agent.passthrough_environment.
   reserved_prefixes: [JAI_]
-  # Allow these non-secret setup values in Git across all projects. Reports still redact them.
+  # Allow values of these non-secret setup variables in Git across all projects. Reports still redact them.
   # publishable_names: [CI_DATABASE_MODE, NODE_VERSION]
 
 # Optional operator scripts. Use absolute paths readable by the controller.
 hooks:
   # Read each script on stdin in the assigned worktree, with a separate strict home.
   command: [jai, -C, default, -mstrict, -j, abiline-hooks, /bin/sh, -s]
-  # Deadline in seconds for each hook and each cleanup attempt.
+  # Deadline in seconds for each hook, tag setup and cleanup attempt.
   timeout_seconds: 120
   # Once per new worktree. Keep any scratch files under .abiline/.
   # after_create: /etc/abiline/after-create.sh
@@ -74,7 +74,11 @@ hooks:
   # Validate changes before publication; exit nonzero to block it.
   # before_publish: /etc/abiline/before-publish.sh
 
-# Uncomment this block to accept trusted workflow cleanup scripts at submission.
-# cleanup:
-#   # Run the saved idempotent script on stdin without granting a worktree (-D).
-#   command: [jai, -C, default, -mstrict, -j, abiline-cleanup, -D, /bin/sh, -s]
+# Optional server commands. A task selects at most one tag at reservation.
+# Both commands receive the task ID last. Setup may print a JSON object of task variables.
+# task_tags:
+#   postgres:
+#     # Omit to allow any source repository.
+#     repositories: [my-org/backend]
+#     setup: [jai, -C, default, -mstrict, -j, abiline-postgres, -D, /opt/abi/postgres/setup.sh]
+#     cleanup: [jai, -C, default, -mstrict, -j, abiline-postgres, -D, /opt/abi/postgres/cleanup.sh]

@@ -13,9 +13,8 @@ import (
 var errInvalidState = errors.New("invalid or unconfirmed init state")
 
 type dispatchState struct {
-	Request       common.SubmitRequest `json:"request"`
-	SetupRequired bool                 `json:"setup_required"`
-	Prepared      bool                 `json:"prepared"`
+	Request common.SubmitRequest `json:"request"`
+	Tag     string               `json:"tag,omitempty"`
 }
 
 func loadState(path string) (dispatchState, error) {
@@ -31,7 +30,7 @@ func loadState(path string) (dispatchState, error) {
 	return state, nil
 }
 
-func (s dispatchState) save(path string, create bool) error {
+func (s dispatchState) save(path string) error {
 	file, err := os.CreateTemp(filepath.Dir(path), ".abi-state-*")
 	if err != nil {
 		return err
@@ -41,13 +40,14 @@ func (s dispatchState) save(path string, create bool) error {
 	if err := errors.Join(err, file.Sync(), file.Close()); err != nil {
 		return err
 	}
-	if create {
+	// Claim a new path before contacting the server. Only a confirmed reservation replaces it.
+	if s.Request.TaskID == "" {
 		return os.Link(file.Name(), path)
 	}
 	return os.Rename(file.Name(), path)
 }
 
-func writeOutputs(taskID string, setup bool) error {
+func (s dispatchState) writeOutputs() error {
 	path := os.Getenv("GITHUB_OUTPUT")
 	if path == "" {
 		return nil
@@ -56,6 +56,9 @@ func writeOutputs(taskID string, setup bool) error {
 	if err != nil {
 		return fmt.Errorf("open GITHUB_OUTPUT: %w", err)
 	}
-	_, err = fmt.Fprintf(file, "task_id=%s\nsetup_required=%t\n", taskID, setup)
+	_, err = fmt.Fprintf(file, "task_id=%s\n", s.Request.TaskID)
+	if err == nil && s.Tag != "" {
+		_, err = fmt.Fprintf(file, "task_tag=%s\n", s.Tag)
+	}
 	return errors.Join(err, file.Close())
 }

@@ -16,7 +16,7 @@ abi-cli --help
 
 ## 2. Configure GitHub Actions
 
-In the repository that receives requests, [create a GitHub environment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) named `abi`. Restrict deployments to the protected default branch. Add `ABI_AGENT_API_KEY` from the server's `/etc/abiline/credentials.env` as an **environment secret**. Anyone with this key is trusted to supply prompts, context and, when enabled, executable cleanup scripts.
+In the repository that receives requests, [create a GitHub environment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) named `abi`. Restrict deployments to the protected default branch. Add `ABI_AGENT_API_KEY` from the server's `/etc/abiline/credentials.env` as an **environment secret**. Anyone with this key is trusted to supply prompts, context and a permitted task tag for a verified event.
 
 Keep `GITHUB_PAT` and `TASK_ENCRYPTION_KEY` on the server. The workflows pass GitHub's short-lived, read-only job token to `abi-cli` as `ABI_GH_TOKEN` to collect context.
 
@@ -31,6 +31,7 @@ Set these **repository Actions variables** under **Settings > Secrets and variab
 | `ABI_BASE_BRANCH` | Optional base branch for new issue tasks. Defaults to the selected repository's default branch. |
 | `ABI_PROJECT_INSTRUCTION` | Optional project instructions for every issue, PR comment and review, including follow-ups. |
 | `ABI_SUBMODULES` | Set to `true` to check out submodules recursively for new tasks. Empty or `false` skips them. |
+| `ABI_TASK_TAG` | Optional default [server setup and cleanup tag](github-workflows.md#server-managed-task-tags), for example `postgres`. An issue comment can override it with a `tag:` line. |
 
 Match `ABI_ALLOWED_USERS` to `allowed_usernames` in the [server configuration](abiline.yaml). Both checks ignore case and match whole logins. An empty workflow list blocks all requests for work; an empty server list allows any verified author. Closure events do not require a mention or an allowed author.
 
@@ -41,7 +42,7 @@ Copy these two files into `.github/workflows/` in your repository and commit the
 - [abiline.yml](workflows/abiline.yml) handles issue and PR comments, dispatches captured reviews and finalizes tasks when issues or PRs close.
 - [abiline-review.yml](workflows/abiline-review.yml) lets you put a command in the body of a formal PR review. You can omit it if you only send commands in ordinary comments.
 
-The per-event examples in [workflows/](workflows/) are for [separate issue and code repositories](github-workflows.md#use-a-separate-code-repository) and [custom setup and cleanup](github-workflows.md#optional-setup-and-cleanup). Installing them alongside the standard workflows would handle the same events twice. For multiple repositories, you can [share the dispatch workflow across an organization](github-workflows.md#share-a-workflow-across-an-organization).
+The per-event examples in [workflows/](workflows/) are for [separate issue and code repositories](github-workflows.md#use-a-separate-code-repository). Installing them alongside the standard workflows would handle the same events twice. For multiple repositories, you can [share the dispatch workflow across an organization](github-workflows.md#share-a-workflow-across-an-organization).
 
 ### Project instructions
 
@@ -78,4 +79,4 @@ From an allowed GitHub account, post a new comment on an open test issue:
 
 Expect `POST /tasks/init -> 200` and `POST /tasks -> 202` in the Actions log. The job can finish while OpenCode is still working. Check the issue for the result comment and progress label. Post a second `@abi` comment to continue the task, then close the issue and check that `POST /tasks/finalize` returns `202`.
 
-For PR reviews, custom setup steps and failed submissions, see [GitHub workflows](github-workflows.md).
+For PR reviews, task tags and failed submissions, see [GitHub workflows](github-workflows.md).

@@ -6,7 +6,7 @@ Run from the checkout on Linux with Make, Go 1.26 and Git. None of the Make targ
 |---|---|---|
 | `make lint` | Checks formatting in `cmd/` and `pkg/` and runs `go vet` including integration and live test code | None |
 | `make test` | Unit and integration suites, real SQLite and local Git, simulated GitHub and OpenCode | None |
-| `make test-jails` | OpenCode binary, workspace Git, hook and cleanup in strict jai | None |
+| `make test-jails` | OpenCode binary, workspace Git, hook, tag setup and cleanup in strict jai | None |
 | `make test-live-opencode` | Concurrent sessions and a follow-up with only the `opencode` profile | Three short prompts |
 | `make test-live` | All four jails, then the live session tests | Three short prompts |
 
@@ -51,7 +51,7 @@ This uses host Git to create two disposable repositories. Abiline sends prompts 
 
 ## Test all four jails
 
-Only OpenCode needs a custom `.conf`. The supplied commands use `default.conf` and `-j` to give Git, hooks and cleanup their own private homes. Check the profiles grant no parent directories. The test scripts need `ABILINE_LIVE_VALUE` and the `LIVE_*` probe variables. `make test-jails` works without `ABILINE_LIVE_MODEL`.
+Only OpenCode needs a custom `.conf`. The supplied commands use `default.conf` and `-j` to give Git, hooks and tag commands their own private homes. Check the profiles grant no parent directories. The test scripts need `ABILINE_LIVE_VALUE` and the `LIVE_*` probe variables. `make test-jails` works without `ABILINE_LIVE_MODEL`.
 
 ```sh
 make test-jails
@@ -68,7 +68,7 @@ sudo -u abiline -H env ABILINE_LIVE_WORKTREES=/var/lib/abiline-worktrees \
   ABILINE_LIVE_MODEL="$ABILINE_LIVE_MODEL" make test-live
 ```
 
-The `Jails` subtest probes strict mode through workspace Git, supplies a hook on stdin, checks its `.abiline/` scratch file and runs cleanup from `/` with `-D`. It checks task variable delivery, controller and sibling isolation and that Git, hooks and cleanup cannot read a marker in the agent home. It removes only its disposable workspaces. `make test-live` requires `Jails` to pass before sending prompts.
+The `Jails` subtest probes strict mode through workspace Git, supplies a hook on stdin, checks its `.abiline/` scratch file and runs tag setup and cleanup from `/` with `-D`. It checks task ID delivery, setup output, controller and sibling isolation and that Git, hooks and cleanup cannot read a marker in the agent home. It removes only its disposable workspaces. `make test-live` requires `Jails` to pass before sending prompts.
 
 ## Check the installed service without GitHub
 
@@ -107,10 +107,10 @@ Expect `enabled`, `active`, `KillMode=control-group`, `SendSIGKILL=yes`, `Delega
 
 Supply a test fixture for `api.github.com` and `github.com` over HTTPS on loopback. See the [integration tests](../pkg/server/flow_test.go) for sample REST responses. Use a private test CA and scope the hosts file and CA bundle to the controller and client units with `BindReadOnlyPaths=`. Include the normal system CAs so OpenCode can still reach its provider. Check both names resolve to loopback inside each unit. Serve Git fetch and push with `git http-backend` against a disposable bare repository with `http.receivepack=true`. Match the owner and repository case-insensitively: Abiline lowercases them, including in the Git URL. Use dummy tokens for both `ABI_GH_TOKEN` and `GITHUB_PAT`.
 
-1. Use a tracked `README` containing `Original`. In the [server YAML](abiline.yaml), select the probed model, allow the fixture author, enable all four hook paths and cleanup, then restart. Use readable shell scripts that append their phase to `.abiline/hooks` after `mkdir -p .abiline`. Have cleanup check its saved test variable and write an idempotent marker in its own home.
-2. In a private directory on local storage, run `abi-cli init --state first.json` with an issue comment event such as `@abi Replace Original with Abiline in README. Do not commit.` Use the [client environment](github-workflows.md#dispatch-a-command) and the test server's `ABI_AGENT_API_KEY`. Submit with `abi-cli submit --state first.json --env-file setup.json --cleanup-file cleanup.sh`. Expect `200`, `setup_required=true`, then `202`. Replay `abi-cli submit --state first.json` and compare execution IDs.
+1. Use a tracked `README` containing `Original`. In the [server YAML](abiline.yaml), select the probed model, allow the fixture author and enable all four hook paths. Use readable shell scripts that append their phase to `.abiline/hooks` after `mkdir -p .abiline`. Configure a `fixture` tag for the source repository and restart. Have setup emit `{"FIXTURE_VALUE":"synthetic-task-value"}` and cleanup check the saved value and write an idempotent marker in its own home.
+2. In a private directory on local storage, run `abi-cli init --tag fixture --state first.json` with an issue comment event such as `@abi Replace Original with Abiline in README. Do not commit.` Use the [client environment](github-workflows.md#dispatch-a-command) and the test server's `ABI_AGENT_API_KEY`. Submit with `abi-cli submit --state first.json`. Expect `200`, `created=true`, then `202`. Replay the submission and compare execution IDs.
 3. Check `after_create`, `before_run`, `after_run`, `before_publish` in order. Verify the pushed commit changes only `README`, a draft is recorded and the result and `abi: finished` label are delivered. A `202` alone proves only queue acceptance.
-4. Restart the service, use a new event ID and state file, and ask which word was inserted without using tools. Return an empty discussion to the CLI so the answer can only come from the session. Expect the same task and session, `setup_required=false`, a new execution, the remembered word, and only `before_run` and `after_run`.
+4. Restart the service, use a new event ID and state file, omit `--tag` and ask which word was inserted without using tools. Return an empty discussion to the CLI so the answer can only come from the session. Expect the same task, tag and session, `created=false`, a new execution, the remembered word, and only `before_run` and `after_run`.
 5. Mark the issue closed and run `abi-cli finalize` with the closure event. Expect `202`. Check cleanup ran once, even after a duplicate closure, and setup data was cleared. The worktree and session are retained.
 
 ### Check failure and restart recovery
@@ -130,7 +130,7 @@ Tested on Ubuntu 24.04, systemd 255, cgroup v2, ext4, jai 0.3 and OpenCode v2.5.
 
 Both live suites and the installed service passed with `openai/gpt-6-luna`. The service published edits with only OpenCode jailed and with all four jails enabled. The full setup also passed submission replay, session recall after restart, a second push from a linked PR comment, a rejecting publication hook, duplicate closure and the recovery checks above. The example CPU, memory and swap limits were exercised under systemd.
 
-The [database example](github-workflows.md#optional-setup-and-cleanup) was tested with PostgreSQL 16. The runner created the database, the hooks and OpenCode received `DB_NAME`, and the cleanup jail dropped it on closure. Repeating the script against the missing database succeeded.
+The [PostgreSQL tag scripts](server-installation.md#task-tags) were tested separately against PostgreSQL 16.16. Setup created two task databases. Cleanup selected the right database by task ID even with the other task's `DB_NAME`, and repeated cleanup succeeded without setup output.
 
 ## Troubleshooting
 
