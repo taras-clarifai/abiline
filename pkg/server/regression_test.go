@@ -194,14 +194,36 @@ func TestIntegrationPreserveStagedDeletionWithReplacement(t *testing.T) {
 	}
 }
 
-func TestIntegrationPublicationRequiresIntentForNewFiles(t *testing.T) {
+func TestIntegrationAutoStageNewFiles(t *testing.T) {
+	service := workerFixture(t)
+	setAgentScript(t, service, `mkdir docs .abiline
+echo changed > README
+echo '*.tmp' > .gitignore
+echo documentation > 'docs/new guide.md'
+echo local > docs/output.tmp
+echo scratch > .abiline/state`)
+	execution := executeIssueFixture(t, service)
+	if execution.Status != "publishing" {
+		t.Fatalf("expected publication, got %q", execution.Status)
+	}
+	repo := filepath.Join(service.cfg.RepositoriesPath, execution.TaskID)
+	changes, err := exec.CommandContext(t.Context(), "git", "-C", repo, "diff-tree", "--no-commit-id",
+		"--name-status", "-r", execution.CandidateSha).Output()
+	if err != nil || string(changes) != "A\t.gitignore\nM\tREADME\nA\tdocs/new guide.md\n" {
+		t.Fatalf("unexpected candidate changes: %q, %v", changes, err)
+	}
+}
+
+func TestIntegrationPublicationOfNewFiles(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		script string
 		status string
 	}{
-		{"untracked", "echo documentation > guide.md", "failed"},
+		{"untracked", "echo documentation > guide.md", "publishing"},
 		{"staged", "echo documentation > guide.md\ngit add guide.md", "publishing"},
+		{"untrackedSymlink", "ln -s README link", "failed"},
+		{"untrackedPackageCredentials", "echo '//example.invalid/:_authToken=synthetic-fixture' > .npmrc", "failed"},
 		{"packageCredentialReference", "printf '%s\\n' '//example.invalid/:_authToken=${NPM_TOKEN}' > .npmrc\ngit add .npmrc", "publishing"},
 		{"credentialFilename", "echo fixture > .netrc", "failed"},
 		{"committedPackageCredentials", `printf '//example.invalid/:_authToken=synthetic-fixture\n' > .npmrc

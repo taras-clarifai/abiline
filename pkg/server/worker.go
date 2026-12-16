@@ -455,7 +455,7 @@ var (
 func safePhaseError(cause, summary error) error {
 	if cause == nil || errors.Is(cause, runner.ErrProcessActive) || errors.Is(cause, errConflict) ||
 		errors.Is(cause, errHookUnresolved) || errors.Is(cause, errUnpublishedWorkspace) ||
-		errors.Is(cause, runner.ErrConflictingIndex) || errors.Is(cause, runner.ErrUnstagedNewFiles) {
+		errors.Is(cause, runner.ErrConflictingIndex) {
 		return cause
 	}
 	return summary

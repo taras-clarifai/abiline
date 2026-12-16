@@ -52,6 +52,8 @@ For each execution, the controller starts `opencode run --standalone` in the wor
 
 ## Publication and cleanup
 
+Abiline automatically stages tracked edits, deletions and new files that Git does not ignore. Untracked files under `.abiline/` stay local. New files go through the same path, size and credential checks as tracked edits. If a file has both staged and unstaged changes, Abiline stops rather than overwrite the staged version.
+
 Workspace Git packages the candidate commit in a Git bundle. The controller checks the outgoing changes and expected remote head, then pushes the validated commit from its private repository. Only the controller has the GitHub write token. The first published change for an issue opens a draft PR.
 
 The controller posts the result on the issue or PR that received the command. It retries comment and progress label delivery independently of OpenCode.

@@ -17,7 +17,6 @@ import (
 var (
 	ErrUnsafeChanges    = errors.New("publication blocked by an unsafe path, secret, or oversized change")
 	ErrConflictingIndex = errors.New("publication blocked by conflicting staged and unstaged changes")
-	ErrUnstagedNewFiles = errors.New("publication blocked by untracked files; stage intended new files or exclude local artifacts")
 	errBundle           = errors.New("could not transfer the exact workspace commit")
 	privateKeyHeader    = regexp.MustCompile(`-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----`)
 	npmCredential       = regexp.MustCompile(`(?i)\b(?:_authToken|_auth|_password)[ \t]*=[ \t]*([^\r\n]*)`)
@@ -76,7 +75,7 @@ func (w Workspace) commitChanges(ctx context.Context, secrets []string) error {
 		return err
 	}
 	if len(paths) > 0 {
-		w.debug(ctx, "staging tracked changes", "path_count", len(paths))
+		w.debug(ctx, "staging workspace changes", "path_count", len(paths))
 		if _, err := w.localGit(ctx, append([]string{"add", "-A", "--"}, paths...)...); err != nil {
 			return err
 		}
@@ -94,7 +93,6 @@ func (w Workspace) commitChanges(ctx context.Context, secrets []string) error {
 func pathsToStage(ctx context.Context, root *os.Root, files, secrets []string) ([]string, error) {
 	unstaged := make([]string, 0, len(files))
 	seen := make(map[string]bool, len(files))
-	var hasUntracked bool
 	for _, line := range files {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -110,11 +108,7 @@ func pathsToStage(ctx context.Context, root *os.Root, files, secrets []string) (
 			return nil, ErrConflictingIndex
 		}
 		seen[name] = true
-		if line[:2] == "??" {
-			hasUntracked = true
-			continue
-		}
-		if line[0] != ' ' && line[1] != ' ' {
+		if line[:2] != "??" && line[0] != ' ' && line[1] != ' ' {
 			return nil, ErrConflictingIndex
 		}
 		if err := checkLocalFile(root, name, secrets); err != nil {
@@ -123,9 +117,6 @@ func pathsToStage(ctx context.Context, root *os.Root, files, secrets []string) (
 		if line[1] != ' ' {
 			unstaged = append(unstaged, name)
 		}
-	}
-	if hasUntracked {
-		return nil, ErrUnstagedNewFiles
 	}
 	return unstaged, nil
 }
