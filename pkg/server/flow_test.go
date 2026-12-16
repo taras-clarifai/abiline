@@ -107,7 +107,7 @@ func TestIntegrationNewIssueSourceOnlyAppliesDuringReservation(t *testing.T) {
 	const target = `"target":{"repository":"owner/tracker","type":"issue","number":42}`
 	const firstEvent = `"event":{"type":"issue_comment","id":"100"}`
 	const followupEvent = `"event":{"type":"issue_comment","id":"103"}`
-	handler := service.Handler()
+	handler := service.routes()
 	invalid := `{` + target + `,` + firstEvent + `,"new_issue_source":{"repository":"owner/.."}}`
 	if response := post(handler, "/tasks/init", "key", invalid); response.Code != http.StatusBadRequest {
 		t.Fatalf("invalid repository: %d %s", response.Code, response.Body)
@@ -152,7 +152,7 @@ func TestIntegrationSubmitReplay(t *testing.T) {
 		}
 		return false
 	})
-	handler := service.Handler()
+	handler := service.routes()
 	id := reserveFixture(t, handler)
 	body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
 		"event":{"type":"issue_comment","id":"100"},"message":"first prompt","context":"opaque"}`, id)
@@ -262,7 +262,7 @@ func reserveFixture(t *testing.T, handler http.Handler) string {
 
 func TestIntegrationFinalizeIssue(t *testing.T) {
 	service, store, closed := newIssueFixture(t, []string{"maintainer"})
-	handler := service.Handler()
+	handler := service.routes()
 	id := reserveFixture(t, handler)
 	body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
 		"event":{"type":"issue_comment","id":"100"},"message":"first prompt"}`, id)
@@ -284,7 +284,7 @@ func TestIntegrationFinalizeIssue(t *testing.T) {
 		}
 	}
 	store = reopenFixture(t, service)
-	handler = service.Handler()
+	handler = service.routes()
 	for _, event := range []string{"100", "103"} {
 		execution, err := store.GetExecutionByEvent(context.Background(), db.GetExecutionByEventParams{
 			TargetRepository: "owner/tracker",
@@ -326,7 +326,7 @@ func TestIntegrationExpireReservation(t *testing.T) {
 func issueFixture(t *testing.T, allowed []string) (http.Handler, *db.Store) {
 	t.Helper()
 	service, store, _ := newIssueFixture(t, allowed)
-	return service.Handler(), store
+	return service.routes(), store
 }
 
 func TestIntegrationResultCommentRetry(t *testing.T) {
@@ -984,7 +984,7 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 	sha = strings.TrimSpace(string(head))
 	review = fmt.Sprintf(`{"id":300,"user":{"login":"maintainer","id":9},"state":"CHANGES_REQUESTED",
 		"commit_id":%q,"submitted_at":"2026-01-01T00:00:00Z"}`, sha)
-	handler := service.Handler()
+	handler := service.routes()
 	request := `{"target":{"repository":"owner/backend","type":"pull_request","number":12},
 		"source":{"repository":"ignore/this","base_branch":"other"},
 		"event":{"type":"issue_comment","id":"200"}}`

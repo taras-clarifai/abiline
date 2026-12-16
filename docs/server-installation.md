@@ -117,6 +117,8 @@ In the [annotated YAML](abiline.yaml):
 - Keep `JAI_` reserved and the strict launchers in place. Do not grant the jails access to the state root, worktree parent or other homes. Strict mode does not restrict networking.
 - Configure [task tags](#task-tags) for projects that need setup or cleanup. Untagged tasks run neither command.
 
+All HTTP requests share a server-wide limit of one request per second with a burst of five. Requests above this limit receive HTTP 429; `abi-cli` retries them automatically.
+
 For hooks, install each script with `sudo install -o root -g abiline -m 0640 before-run.sh /etc/abiline/` (adjust the filename for each phase) and enable the matching YAML paths. The controller reads the files and passes them on stdin. The scripts need no executable bit or jail access to `/etc/abiline`.
 
 Create a fine-grained GitHub personal access token (PAT) for the selected repositories under one owner. Grant **Contents**, **Issues** and **Pull requests** read/write and **Metadata** read. Use a separate automation account so you can review its PRs.

@@ -19,6 +19,7 @@ import (
 	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
 	"gitlab.com/intmaker/abiline/pkg/runner"
+	"golang.org/x/time/rate"
 )
 
 const requestTimeout = 15 * time.Second
@@ -102,6 +103,22 @@ func NewService(cfg *Config, store *db.Store, github *github.Client, logger *slo
 }
 
 func (s *Service) Handler() http.Handler {
+	mux := s.routes()
+	limiter := rate.NewLimiter(rate.Every(time.Second), 5)
+	throttled := common.RequestID(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "1")
+		common.ErrorJSON(w, http.StatusTooManyRequests, "")
+	}))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !limiter.Allow() {
+			throttled.ServeHTTP(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *Service) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.Handle("POST "+common.EndpointTasksInit, s.protected(s.initTask))
 	mux.Handle("POST "+common.EndpointTasks, s.protected(s.submitTask))
