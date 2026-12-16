@@ -10,6 +10,18 @@ import (
 
 const DefaultBot = "abi"
 
+type Directives struct {
+	Repos []string
+	Tags  []string
+}
+
+type issueMode int
+
+const (
+	issueDescription issueMode = iota
+	issueComment
+)
+
 var botPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$`)
 
 func ValidBot(name string) bool {
@@ -65,13 +77,10 @@ func ParseIssueStart(body, title, bot string) (string, Directives) {
 
 // ParseIssueBody keeps ordinary descriptions intact for follow-up requests.
 func ParseIssueBody(body, bot string) (string, Directives, bool) {
-	if strings.Contains(body, "@") {
-		text, directives, starts := splitIssueLines(body, bot)
-		if starts == 1 {
-			return PlainText(text), directives, true
-		}
+	if !strings.Contains(body, "@") {
+		return PlainText(body), Directives{}, false
 	}
-	return PlainText(body), Directives{}, false
+	return splitIssueLines(body, bot, issueDescription)
 }
 
 func Parse(body, bot string, issue bool) (control, message string, directives Directives) {
@@ -79,13 +88,47 @@ func Parse(body, bot string, issue bool) (control, message string, directives Di
 	if control != "" && control != common.ControlRestart {
 		return control, "", directives
 	}
-	text := PlainText(body)
-	if issue && (strings.Contains(text, "\nabi-repo:") || strings.Contains(text, "\nabi-tag:")) {
-		text, directives, _ = splitIssueLines(text, "")
+	message = afterMention(PlainText(body), bot)
+	if issue && message != "" && (strings.Contains(body, "\nabi-repo:") || strings.Contains(body, "\nabi-tag:")) {
+		text, parsed, _ := splitIssueLines(body, bot, issueComment)
+		directives = parsed
+		message = afterMention(text, bot)
 	}
-	message = afterMention(text, bot)
 	if control == common.ControlRestart {
 		_, message = splitWord(message)
 	}
 	return control, message, directives
+}
+
+func splitIssueLines(body, bot string, mode issueMode) (string, Directives, bool) {
+	plain := plainTextStarts(body)
+	omit := make([]bool, len(body))
+	var directives Directives
+	var starts, offset int
+	for line := range strings.Lines(body) {
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		pos := offset + indent
+		offset += len(line)
+		if indent > 3 || pos >= len(plain) || !plain[pos] {
+			continue
+		}
+		key, value, ok := strings.Cut(line, ":")
+		switch {
+		case ok && key == "abi-repo":
+			directives.Repos = append(directives.Repos, PlainText(value))
+		case ok && key == "abi-tag":
+			directives.Tags = append(directives.Tags, PlainText(value))
+		case mode == issueDescription && taskCommand(line, bot) == "start":
+			starts++
+		default:
+			continue
+		}
+		for i := offset - len(line); i < offset; i++ {
+			omit[i] = true
+		}
+	}
+	if mode == issueDescription && starts != 1 {
+		return PlainText(body), Directives{}, false
+	}
+	return plainText(body, omit), directives, starts == 1
 }

@@ -11,27 +11,42 @@ import (
 )
 
 func PlainText(input string) string {
-	if !strings.Contains(input, "<") {
+	return plainText(input, nil)
+}
+
+// Omit command lines after tokenizing so multiline HTML stays hidden.
+func plainText(input string, omit []bool) string {
+	if omit == nil && !strings.Contains(input, "<") {
 		return strings.TrimSpace(input)
 	}
 	var text strings.Builder
 	var last rune
 	var previous int
 	for start, end := range visibleText(input) {
-		raw := input[start:end]
-		first, _ := utf8.DecodeRuneInString(raw)
-		if start > previous && text.Len() > 0 && !unicode.IsSpace(first) && !unicode.IsSpace(last) {
-			text.WriteByte(' ')
+		for raw := range strings.Lines(input[start:end]) {
+			pos := start
+			start += len(raw)
+			if omit != nil && omit[pos] {
+				continue
+			}
+			first, _ := utf8.DecodeRuneInString(raw)
+			if pos > previous && text.Len() > 0 && !unicode.IsSpace(first) && !unicode.IsSpace(last) {
+				text.WriteByte(' ')
+			}
+			text.WriteString(raw)
+			last, _ = utf8.DecodeLastRuneInString(raw)
+			previous = start
 		}
-		text.WriteString(raw)
-		last, _ = utf8.DecodeLastRuneInString(raw)
-		previous = end
 	}
 	return strings.TrimSpace(text.String())
 }
 
 func visibleText(input string) iter.Seq2[int, int] {
 	return func(yield func(int, int) bool) {
+		if !strings.Contains(input, "<") {
+			yield(0, len(input))
+			return
+		}
 		tokens := html.NewTokenizer(bytes.NewReader(maskMarkdown(input)))
 		var open []string
 		var offset int

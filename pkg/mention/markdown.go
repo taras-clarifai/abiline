@@ -16,65 +16,34 @@ var markdownParser = parser.NewParser(
 	parser.WithParagraphTransformers(parser.DefaultParagraphTransformers()...),
 )
 
-type Directives struct {
-	Repos []string
-	Tags  []string
+// Keep source offsets so removing markup cannot turn an example into a command.
+func plainTextStarts(body string) []bool {
+	starts := make([]bool, len(body))
+	markTextStarts(markdownParser.Parse(text.NewReader([]byte(body))), starts)
+	if strings.Contains(body, "<") {
+		var previous int
+		for start, end := range visibleText(body) {
+			clear(starts[previous:start])
+			previous = end
+		}
+		clear(starts[previous:])
+	}
+	return starts
 }
 
-func splitIssueLines(body, bot string) (string, Directives, int) {
-	var directives Directives
-	var starts int
-	// Markdown paragraphs can occur inside HTML elements after a blank line.
-	var visible []bool
-	if bot != "" && strings.Contains(body, "<") {
-		visible = make([]bool, len(body))
-		for start, end := range visibleText(body) {
-			for i := start; i < end; i++ {
-				visible[i] = true
+func markTextStarts(node ast.Node, starts []bool) {
+	switch node.Kind() {
+	case ast.KindDocument, ast.KindList, ast.KindListItem:
+		for child := node.FirstChild(); child != nil; child = child.NextSibling() {
+			markTextStarts(child, starts)
+		}
+	case ast.KindParagraph, ast.KindTextBlock, ast.KindHeading:
+		for child := node.FirstChild(); child != nil; child = child.NextSibling() {
+			if part, ok := child.(*ast.Text); ok && part.Segment.Start < len(starts) {
+				starts[part.Segment.Start] = true
 			}
 		}
 	}
-	document := markdownParser.Parse(text.NewReader([]byte(body)))
-	var message strings.Builder
-	var keptFrom int
-	for block := document.FirstChild(); block != nil; block = block.NextSibling() {
-		if block.Kind() != ast.KindParagraph {
-			continue
-		}
-		for node := block.FirstChild(); node != nil; node = node.NextSibling() {
-			line, ok := node.(*ast.Text)
-			if !ok {
-				continue
-			}
-			start := line.Segment.Start
-			if start < keptFrom || start >= len(body) || visible != nil && !visible[start] {
-				continue
-			}
-			// Up to three leading spaces are Markdown paragraph indentation.
-			for start > 0 && body[start-1] == ' ' && line.Segment.Start-start < 3 {
-				start--
-			}
-			if start == 0 && bot == "" || start > 0 && body[start-1] != '\n' {
-				continue
-			}
-			raw, rest, _ := strings.Cut(body[start:], "\n")
-			key, value, ok := strings.Cut(raw, ":")
-			switch {
-			case ok && key == "abi-repo":
-				directives.Repos = append(directives.Repos, strings.TrimSpace(value))
-			case ok && key == "abi-tag":
-				directives.Tags = append(directives.Tags, strings.TrimSpace(value))
-			case bot != "" && taskCommand(raw, bot) == "start":
-				starts++
-			default:
-				continue
-			}
-			message.WriteString(body[keptFrom:start])
-			keptFrom = len(body) - len(rest)
-		}
-	}
-	message.WriteString(body[keptFrom:])
-	return message.String(), directives, starts
 }
 
 // Mask literal angle brackets for the HTML tokenizer while keeping the original byte offsets.
