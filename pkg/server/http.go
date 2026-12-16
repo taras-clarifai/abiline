@@ -104,39 +104,52 @@ func NewService(cfg *Config, store *db.Store, github *github.Client, logger *slo
 }
 
 func (s *Service) Handler() http.Handler {
-	mux := s.routes()
-	limiter := rate.NewLimiter(rate.Every(time.Second), 5)
-	throttled := common.RequestID(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Retry-After", "1")
-		common.ErrorJSON(w, http.StatusTooManyRequests, "")
-	}))
+	return s.handler(rate.Every(time.Second))
+}
+
+func limitRequests(limiter *rate.Limiter, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !limiter.Allow() {
-			throttled.ServeHTTP(w, r)
+			w.Header().Set("Retry-After", "1")
+			common.ErrorJSON(w, http.StatusTooManyRequests, "")
 			return
 		}
-		mux.ServeHTTP(w, r)
+		next.ServeHTTP(w, r)
 	})
 }
 
-func (s *Service) routes() *http.ServeMux {
+func (s *Service) handler(limit rate.Limit) http.Handler {
+	authenticated := rate.NewLimiter(limit, 5)
+	rejected := rate.NewLimiter(limit, 5)
+	denied := limitRequests(rejected, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.logger.ErrorContext(r.Context(), "request authentication failed", common.LogStatus, http.StatusUnauthorized)
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		common.ErrorJSON(w, http.StatusUnauthorized, "")
+	}))
+	protected := func(handler http.HandlerFunc) http.Handler {
+		logged := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
+			s.logger.DebugContext(r.Context(), "handling authenticated request")
+			handler(w, r)
+			s.logger.DebugContext(r.Context(), "request handled", "duration_ms", time.Since(start).Milliseconds())
+		})
+		return common.BearerAuth(s.cfg.APIKey, limitRequests(authenticated, logged), denied)
+	}
 	mux := http.NewServeMux()
-	mux.Handle("POST "+common.EndpointTasksInit, s.protected(s.initTask))
-	mux.Handle("POST "+common.EndpointTasks, s.protected(s.submitTask))
-	mux.Handle("POST "+common.EndpointTasksControl, s.protected(s.controlTask))
-	mux.Handle("POST "+common.EndpointTasksFinalize, s.protected(s.finalizeTask))
-	return mux
-}
-
-func (s *Service) protected(handler http.HandlerFunc) http.Handler {
-	logged := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		s.logger.DebugContext(r.Context(), "handling authenticated request")
-		handler(w, r)
-		s.logger.DebugContext(r.Context(), "request handled", "duration_ms", time.Since(start).Milliseconds())
+	mux.Handle("POST "+common.EndpointTasksInit, protected(s.initTask))
+	mux.Handle("POST "+common.EndpointTasks, protected(s.submitTask))
+	mux.Handle("POST "+common.EndpointTasksControl, protected(s.controlTask))
+	mux.Handle("POST "+common.EndpointTasksFinalize, protected(s.finalizeTask))
+	dispatch := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler, pattern := mux.Handler(r)
+		if pattern == "" {
+			handler = limitRequests(rejected, handler)
+		}
+		r.Pattern = pattern
+		common.LogAttrs(r.Context()).Route = pattern
+		handler.ServeHTTP(w, r)
 	})
-	return common.RequestID(common.Recover(s.logger, common.SoftTimeoutHandler(requestTimeout,
-		common.BearerAuth(s.cfg.APIKey, s.logger, logged))))
+	return common.RequestID(common.Recover(s.logger, common.SoftTimeoutHandler(requestTimeout, dispatch)))
 }
 
 func decodeRequest(w http.ResponseWriter, r *http.Request, request any) error {

@@ -27,7 +27,12 @@ import (
 	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
 	"gitlab.com/intmaker/abiline/pkg/runner"
+	"golang.org/x/time/rate"
 )
+
+func (s *Service) routes() http.Handler {
+	return s.handler(rate.Inf)
+}
 
 const initIssue = `{"target":{"repository":"Owner/Tracker","type":"issue","number":42},
 	"source":{"repository":"owner/backend","base_branch":"main"},"event":{"type":"issue_comment","id":"100"}}`

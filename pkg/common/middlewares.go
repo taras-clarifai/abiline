@@ -54,15 +54,13 @@ func SoftTimeoutHandler(timeout time.Duration, next http.Handler) http.Handler {
 	})
 }
 
-func BearerAuth(key string, logger *slog.Logger, next http.Handler) http.Handler {
+func BearerAuth(key string, next, denied http.Handler) http.Handler {
 	expected := sha256.Sum256([]byte(key))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 		actual := sha256.Sum256([]byte(token))
 		if !ok || !strings.EqualFold(scheme, "Bearer") || key == "" || subtle.ConstantTimeCompare(actual[:], expected[:]) != 1 {
-			logger.ErrorContext(r.Context(), "request authentication failed", LogStatus, http.StatusUnauthorized)
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			ErrorJSON(w, http.StatusUnauthorized, "")
+			denied.ServeHTTP(w, r)
 			return
 		}
 		next.ServeHTTP(w, r)

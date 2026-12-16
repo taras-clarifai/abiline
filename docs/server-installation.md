@@ -117,7 +117,7 @@ In the [annotated YAML](abiline.yaml):
 - Keep `JAI_` reserved and the strict launchers in place. Do not grant the jails access to the state root, worktree parent or other homes. Strict mode does not restrict networking.
 - Configure [task tags](#task-tags) for projects that need setup or cleanup. Untagged tasks run neither command.
 
-All HTTP requests share a server-wide limit of one request per second with a burst of five. Requests above this limit receive HTTP 429; `abi-cli` retries them automatically.
+Authenticated API requests share a server-wide limit of one request per second with a burst of five. Failed authentication and unmatched routes share a separate limit of the same size. Requests above their limit receive HTTP 429; `abi-cli` retries them automatically.
 
 `server.max_queued` caps executions waiting to start across all tasks and defaults to 100. Running executions do not count toward this limit. A full queue rejects new task reservations and submissions (including restart requests that would queue a replacement) with HTTP 409 and `task queue is full`. Replaying an accepted submission still returns its original receipt.
 

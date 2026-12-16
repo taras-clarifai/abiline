@@ -21,10 +21,10 @@ func TestHTTPRateLimitSharesBurstAndRefills(t *testing.T) {
 			logger: slog.New(slog.DiscardHandler),
 		}
 		handler := service.Handler()
-		check := func(path string, want int) {
+		check := func(path, key string, want int) {
 			t.Helper()
 			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}"))
-			req.Header.Set("Authorization", "Bearer test-key")
+			req.Header.Set("Authorization", "Bearer "+key)
 			res := httptest.NewRecorder()
 			handler.ServeHTTP(res, req)
 			if res.Code != want {
@@ -35,17 +35,26 @@ func TestHTTPRateLimitSharesBurstAndRefills(t *testing.T) {
 				t.Fatalf("rate-limited response headers = %v", res.Header())
 			}
 		}
-		check(common.EndpointTasksInit, http.StatusBadRequest)
-		check(common.EndpointTasks, http.StatusBadRequest)
-		check(common.EndpointTasksControl, http.StatusBadRequest)
-		check(common.EndpointTasksFinalize, http.StatusBadRequest)
-		check("/unknown", http.StatusNotFound)
-		check(common.EndpointTasksInit, http.StatusTooManyRequests)
+		for range 4 {
+			check(common.EndpointTasksInit, "invalid", http.StatusUnauthorized)
+		}
+		check("/unknown", "test-key", http.StatusNotFound)
+		check(common.EndpointTasks, "invalid", http.StatusTooManyRequests)
+		check("/unknown", "", http.StatusTooManyRequests)
+
+		check(common.EndpointTasksControl, "test-key", http.StatusBadRequest)
+		check(common.EndpointTasksFinalize, "test-key", http.StatusBadRequest)
+		check(common.EndpointTasksInit, "test-key", http.StatusBadRequest)
+		check(common.EndpointTasks, "test-key", http.StatusBadRequest)
+		check(common.EndpointTasksInit, "test-key", http.StatusBadRequest)
+		check(common.EndpointTasksInit, "test-key", http.StatusTooManyRequests)
 
 		time.Sleep(999 * time.Millisecond)
-		check(common.EndpointTasksControl, http.StatusTooManyRequests)
+		check(common.EndpointTasksControl, "test-key", http.StatusTooManyRequests)
 		time.Sleep(time.Millisecond)
-		check(common.EndpointTasksControl, http.StatusBadRequest)
-		check("/unknown", http.StatusTooManyRequests)
+		check(common.EndpointTasksControl, "test-key", http.StatusBadRequest)
+		check(common.EndpointTasks, "test-key", http.StatusTooManyRequests)
+		check("/unknown", "", http.StatusNotFound)
+		check(common.EndpointTasks, "invalid", http.StatusTooManyRequests)
 	})
 }
