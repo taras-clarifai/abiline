@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -181,6 +182,66 @@ func TestIntegrationFailedPRPublication(t *testing.T) {
 				t.Fatalf("missing or unsafe rejection detail: %q, %v", text, err)
 			}
 		})
+	}
+}
+
+func TestIntegrationIssueFollowupOnReadyPull(t *testing.T) {
+	var ready atomic.Pointer[db.Task]
+	service, draft := publishedDraftFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+		pull := ready.Load()
+		if pull == nil || r.URL.Path != "/repos/owner/backend/pulls/12" {
+			return false
+		}
+		fmt.Fprintf(w, `{"number":12,"state":"open","draft":false,
+			"base":{"ref":%q,"repo":{"full_name":"owner/backend"}},
+			"head":{"ref":%q,"sha":%q,"repo":{"full_name":"owner/backend"}}}`, pull.BaseBranch, pull.Branch, pull.PublishedSha)
+		return true
+	})
+	task := draft.Load()
+	ready.Store(task)
+	var logs bytes.Buffer
+	service.logger = common.NewLoggerAtLevel(&logs, slog.LevelDebug)
+	handler := service.Handler()
+	submit := func(id string) *httptest.ResponseRecorder {
+		return post(handler, "/tasks", "key", fmt.Sprintf(`{"task_id":%q,
+			"target":{"repository":"owner/tracker","type":"issue","number":42},
+			"event":{"type":"issue_comment","id":%q},"message":"Follow up"}`, task.ID, id))
+	}
+	if response := submit("103"); response.Code != http.StatusAccepted {
+		t.Fatalf("ready PR: %d %s", response.Code, response.Body)
+	}
+
+	moved := *task
+	moved.BaseBranch = "release"
+	ready.Store(&moved)
+	response := submit("104")
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "branch changed") ||
+		strings.Contains(response.Body.String(), moved.PublishedSha) {
+		t.Fatalf("changed PR base: %d %s", response.Code, response.Body)
+	}
+	var issueChecked, pullConflict, rejected bool
+	decoder := json.NewDecoder(&logs)
+	for decoder.More() {
+		var event map[string]any
+		if err := decoder.Decode(&event); err != nil {
+			t.Fatal(err)
+		}
+		if event["request_id"] != response.Header().Get("X-Request-ID") || event["task_id"] != task.ID {
+			continue
+		}
+		open := event["expected_state"] == "open" && event["actual_state"] == "open"
+		switch event["msg"] {
+		case "checking issue state":
+			issueChecked = open && event["github_issue"] == "owner/tracker#42"
+		case "linked pull request conflicts with task":
+			pullConflict = open && event["github_pr"] == "owner/backend#12" && event["expected_base_branch"] == task.BaseBranch &&
+				event["actual_base_branch"] == moved.BaseBranch && event["draft"] == false
+		case "request rejected":
+			rejected = event["error"] == errPullIdentity.Error()
+		}
+	}
+	if !issueChecked || !pullConflict || !rejected {
+		t.Fatalf("missing diagnostics: issue checked=%v, pull conflict=%v, rejection=%v", issueChecked, pullConflict, rejected)
 	}
 }
 

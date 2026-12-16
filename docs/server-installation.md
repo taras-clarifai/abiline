@@ -234,6 +234,8 @@ Each active run logs an `OpenCode heartbeat` every 30 seconds. `elapsed_seconds`
 
 `steps` counts steps started and `tool_calls` counts tools that finished or failed in this execution. `last_tool` is the last tool to report a result. Unknown event and tool names appear as `other`. `OpenCode retry scheduled` reports the attempt and next retry time, and `OpenCode waiting for background jobs` reports the job count as soon as OpenCode announces the wait.
 
+Look for `request rejected` at WARN level. The `error` field contains the reason returned to `abi-cli`. Match `request_id` to the Actions log.
+
 Look for `publication attempt failed` and `execution finished` at ERROR level. `publication_write` identifies the last authorized write (`push` or `draft`); an empty value means no write was authorized. `workflow_changes` indicates whether the outgoing history touched `.github/workflows/`. Git rejection reasons are classified without logging raw hook output. For API failures, check `github_status` and `github_request_id`.
 
 ### OpenCode session

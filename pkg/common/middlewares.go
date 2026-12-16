@@ -35,21 +35,21 @@ func Recover(logger *slog.Logger, next http.Handler) http.Handler {
 					panic(http.ErrAbortHandler)
 				}
 				logger.ErrorContext(r.Context(), "request panicked")
-				ErrorJSON(recorder, http.StatusInternalServerError, "")
+				RejectRequest(logger, recorder, r, http.StatusInternalServerError, "internal server error")
 			}
 		}()
 		next.ServeHTTP(recorder, r)
 	})
 }
 
-func SoftTimeoutHandler(timeout time.Duration, next http.Handler) http.Handler {
+func SoftTimeoutHandler(logger *slog.Logger, timeout time.Duration, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
 		recorder := &statusRecorder{ResponseWriter: w}
 		next.ServeHTTP(recorder, r.WithContext(ctx))
 		if !recorder.written && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			ErrorJSON(recorder, http.StatusGatewayTimeout, "")
+			RejectRequest(logger, recorder, r, http.StatusGatewayTimeout, "server request timed out")
 		}
 	})
 }
@@ -76,10 +76,8 @@ func WriteJSON(w http.ResponseWriter, status int, body any) {
 	}
 }
 
-func ErrorJSON(w http.ResponseWriter, status int, message string) {
-	if message == "" {
-		message = http.StatusText(status)
-	}
+func RejectRequest(logger *slog.Logger, w http.ResponseWriter, r *http.Request, status int, message string) {
+	logger.WarnContext(r.Context(), "request rejected", LogStatus, status, "error", message)
 	WriteJSON(w, status, map[string]string{"error": message})
 }
 

@@ -34,9 +34,11 @@ func (s *Service) submit(ctx context.Context, request common.SubmitRequest) (com
 	if id, ok := strings.CutPrefix(request.TaskID, "task_"); ok && len(id) == 36 && uuid.Validate(id) == nil {
 		common.LogAttrs(ctx).TaskID = request.TaskID
 	}
-	if !validateRequestTarget(ctx, &request.Target) || strings.TrimSpace(request.TaskID) == "" ||
-		!validTriggerEvent(request.Event, request.Target) || strings.TrimSpace(request.Message) == "" {
-		return common.ExecutionReceipt{}, errInvalidRequest
+	if err := validateTrigger(ctx, &request.Target, request.Event); err != nil {
+		return common.ExecutionReceipt{}, err
+	}
+	if strings.TrimSpace(request.TaskID) == "" || strings.TrimSpace(request.Message) == "" {
+		return common.ExecutionReceipt{}, reject(errInvalidRequest, "submission requires a task ID and nonempty message")
 	}
 	s.logger.DebugContext(ctx, "checking submission receipt", "event_type", request.Event.Type, "event_id", request.Event.ID)
 	digest, err := s.submissionDigest(request)
@@ -90,12 +92,14 @@ func (s *Service) verifySubmission(ctx context.Context, task db.Task, request co
 		if err := s.verifyIssueTrigger(ctx, request.Target, request.Event, request.Message); err != nil {
 			return err
 		}
-		return s.verifyTaskPull(ctx, task)
-	}
-	if err := s.verifyTaskTarget(ctx, task); err != nil {
+		_, err := s.verifyTaskPull(ctx, task)
 		return err
 	}
-	return s.verifyTrigger(ctx, request.Target, request.Event, task.PublishedSha)
+	head, err := s.verifyTaskTarget(ctx, task)
+	if err != nil {
+		return err
+	}
+	return s.verifyTrigger(ctx, request.Target, request.Event, head)
 }
 
 func (s *Service) submissionDigest(request common.SubmitRequest) ([]byte, error) {
@@ -163,6 +167,9 @@ func (s *Service) requireQueueSpace(ctx context.Context, q *db.Queries) error {
 
 func (s *Service) acceptingTask(ctx context.Context, q *db.Queries, request common.SubmitRequest) (db.Task, error) {
 	task, err := q.GetTaskByID(ctx, request.TaskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return task, reject(errNotFound, "no task found for the submitted task ID")
+	}
 	if err != nil {
 		return task, err
 	}
@@ -171,16 +178,13 @@ func (s *Service) acceptingTask(ctx context.Context, q *db.Queries, request comm
 	linked := t.Type == targetPull && task.SourceRepository == t.Repository && task.PullNumber.Valid &&
 		task.PullNumber.Int64 == int64(t.Number)
 	if !matches && !linked {
-		return task, errNotFound
+		return task, reject(errNotFound, "submitted target does not belong to this task")
 	}
 	setStoredTaskLogAttrs(ctx, task)
 	if err := s.checkTaskAdmission(ctx, q, task); err != nil {
 		return task, err
 	}
-	if !acceptsTaskEvent(task, request.Event) {
-		return task, errConflict
-	}
-	return task, nil
+	return task, checkTaskEvent(task, request.Event)
 }
 
 func findReceipt(ctx context.Context, q *db.Queries, request common.SubmitRequest, digest []byte) (common.ExecutionReceipt, error) {
@@ -193,7 +197,7 @@ func findReceipt(ctx context.Context, q *db.Queries, request common.SubmitReques
 		return common.ExecutionReceipt{}, err
 	}
 	if !hmac.Equal(execution.Receipt, digest) {
-		return common.ExecutionReceipt{}, errConflict
+		return common.ExecutionReceipt{}, reject(errConflict, "this event was already submitted with a different payload")
 	}
 	setTaskLogAttrs(ctx, execution.TaskID, execution.OriginRepository, execution.OriginType, execution.OriginNumber,
 		execution.SourceRepository, execution.PullNumber)

@@ -156,7 +156,7 @@ This defaults to `postgres` only for the caller `acme/api`. An authorized issue 
 
 ## Logs and recovery
 
-Match the request, task and execution IDs in the Actions log to the server journal. Check the HTTP status: `400` invalid input, `401` invalid key, `403` denied author or tag, `404` unknown target or event, `409` conflicting task or submission.
+If the server rejects a request, `abi-cli` prints the reason in the Actions log alongside the HTTP status and request ID. Check the HTTP status: `400` invalid input, `401` invalid key, `403` denied author or tag, `404` unknown target or event, `409` conflicting task, stale review, protected branch or full queue. Once the server accepts a request, check the issue or PR for the execution result.
 
 `init` saves the submission payload and `submit` retries once if the receipt is uncertain. Replay the same payload with `abi-cli submit --state ...` while the confirmed state file is available. The examples delete it when the job ends. For longer retention, keep it private on the runner, outside artifacts and logs.
 

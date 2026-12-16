@@ -107,11 +107,11 @@ func (s *Service) Handler() http.Handler {
 	return s.handler(rate.Every(time.Second))
 }
 
-func limitRequests(limiter *rate.Limiter, next http.Handler) http.Handler {
+func (s *Service) limitRequests(limiter *rate.Limiter, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !limiter.Allow() {
 			w.Header().Set("Retry-After", "1")
-			common.ErrorJSON(w, http.StatusTooManyRequests, "")
+			common.RejectRequest(s.logger, w, r, http.StatusTooManyRequests, "server request rate limit exceeded")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -121,10 +121,9 @@ func limitRequests(limiter *rate.Limiter, next http.Handler) http.Handler {
 func (s *Service) handler(limit rate.Limit) http.Handler {
 	authenticated := rate.NewLimiter(limit, 5)
 	rejected := rate.NewLimiter(limit, 5)
-	denied := limitRequests(rejected, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.logger.ErrorContext(r.Context(), "request authentication failed", common.LogStatus, http.StatusUnauthorized)
+	denied := s.limitRequests(rejected, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("WWW-Authenticate", "Bearer")
-		common.ErrorJSON(w, http.StatusUnauthorized, "")
+		common.RejectRequest(s.logger, w, r, http.StatusUnauthorized, "missing or invalid API key")
 	}))
 	protected := func(handler http.HandlerFunc) http.Handler {
 		logged := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -133,64 +132,100 @@ func (s *Service) handler(limit rate.Limit) http.Handler {
 			handler(w, r)
 			s.logger.DebugContext(r.Context(), "request handled", "duration_ms", time.Since(start).Milliseconds())
 		})
-		return common.BearerAuth(s.cfg.APIKey, limitRequests(authenticated, logged), denied)
+		return common.BearerAuth(s.cfg.APIKey, s.limitRequests(authenticated, logged), denied)
 	}
 	mux := http.NewServeMux()
 	mux.Handle("POST "+common.EndpointTasksInit, protected(s.initTask))
 	mux.Handle("POST "+common.EndpointTasks, protected(s.submitTask))
 	mux.Handle("POST "+common.EndpointTasksControl, protected(s.controlTask))
 	mux.Handle("POST "+common.EndpointTasksFinalize, protected(s.finalizeTask))
+	unknown := s.limitRequests(rejected, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probe := *r
+		probe.Method = http.MethodPost
+		if _, pattern := mux.Handler(&probe); pattern != "" {
+			w.Header().Set("Allow", http.MethodPost)
+			common.RejectRequest(s.logger, w, r, http.StatusMethodNotAllowed, "this endpoint requires POST")
+			return
+		}
+		common.RejectRequest(s.logger, w, r, http.StatusNotFound, "unknown server endpoint")
+	}))
 	dispatch := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler, pattern := mux.Handler(r)
 		if pattern == "" {
-			handler = limitRequests(rejected, handler)
+			handler = unknown
 		}
 		r.Pattern = pattern
 		common.LogAttrs(r.Context()).Route = pattern
 		handler.ServeHTTP(w, r)
 	})
-	return common.RequestID(common.Recover(s.logger, common.SoftTimeoutHandler(requestTimeout, dispatch)))
+	return common.RequestID(common.Recover(s.logger, common.SoftTimeoutHandler(s.logger, requestTimeout, dispatch)))
+}
+
+// Only server-defined reasons may cross the API boundary, never raw GitHub, database or decoder errors.
+type rejection struct {
+	kind   error
+	reason string
+}
+
+func (e rejection) Error() string { return e.reason }
+func (e rejection) Unwrap() error { return e.kind }
+
+func reject(kind error, reason string) error {
+	return rejection{
+		kind:   kind,
+		reason: reason,
+	}
 }
 
 func decodeRequest(w http.ResponseWriter, r *http.Request, request any) error {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(request); err != nil {
-		return errInvalidRequest
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			return reject(errInvalidRequest, "request exceeds 256 KiB")
+		}
+		if errors.Is(err, errInvalidRequest) {
+			return err
+		}
+		return reject(errInvalidRequest, "invalid JSON request body or unsupported field")
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
-		return errInvalidRequest
+		return reject(errInvalidRequest, "expected a single JSON request body")
 	}
 	return nil
 }
 
 func (s *Service) respondError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(r.Context().Err(), context.Canceled) {
-		s.logError(r.Context(), "request cancelled", err, common.LogStatus, http.StatusServiceUnavailable)
-		common.ErrorJSON(w, http.StatusServiceUnavailable, "")
-		return
-	}
 	status := http.StatusInternalServerError
-	message := ""
+	message := "internal server error"
 	switch {
+	case errors.Is(r.Context().Err(), context.Canceled):
+		status, message = http.StatusServiceUnavailable, "request cancelled"
+	case errors.Is(r.Context().Err(), context.DeadlineExceeded):
+		status, message = http.StatusGatewayTimeout, "server request timed out"
 	case errors.Is(err, errInvalidRequest):
 		status, message = http.StatusBadRequest, errInvalidRequest.Error()
 	case errors.Is(err, errNotAllowed):
 		status, message = http.StatusForbidden, errNotAllowed.Error()
 	case errors.Is(err, errTagNotAllowed):
 		status, message = http.StatusForbidden, errTagNotAllowed.Error()
+	case errors.Is(err, errTagUnavailable):
+		message = errTagUnavailable.Error()
 	case errors.Is(err, errNotFound), errors.Is(err, sql.ErrNoRows):
 		status, message = http.StatusNotFound, errNotFound.Error()
 	case errors.Is(err, errQueueFull):
 		status, message = http.StatusConflict, errQueueFull.Error()
-	case errors.Is(err, errConflict), errors.Is(err, errStaleReview),
-		errors.Is(err, errHeadNotWritable), errors.Is(err, errPublicationInvalid):
+	case errors.Is(err, errStaleReview):
+		status, message = http.StatusConflict, errStaleReview.Error()
+	case errors.Is(err, errConflict), errors.Is(err, errHeadNotWritable), errors.Is(err, errPublicationInvalid):
 		status, message = http.StatusConflict, errConflict.Error()
-	case errors.Is(r.Context().Err(), context.DeadlineExceeded):
-		status = http.StatusGatewayTimeout
 	case errors.Is(err, errGitHub):
 		status, message = http.StatusBadGateway, errGitHub.Error()
+	default:
+		s.logError(r.Context(), "request failed", err, common.LogStatus, status)
 	}
-	s.logError(r.Context(), "request rejected", err, common.LogStatus, status)
-	common.ErrorJSON(w, status, message)
+	if reason, ok := errors.AsType[rejection](err); ok && r.Context().Err() == nil {
+		message = reason.Error()
+	}
+	common.RejectRequest(s.logger, w, r, status, message)
 }

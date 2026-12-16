@@ -13,16 +13,16 @@ func TestControlPayloadValidation(t *testing.T) {
 			request := common.ControlRequest{
 				Command: command,
 			}
-			if !validControl(request) {
+			if validateControl(request) != nil {
 				t.Fatal("rejected standalone control")
 			}
 			request.Message = "extra"
-			if validControl(request) {
+			if validateControl(request) == nil {
 				t.Error("accepted unexpected message")
 			}
 			request.Message = ""
 			request.Context = "extra"
-			if validControl(request) {
+			if validateControl(request) == nil {
 				t.Error("accepted unexpected context")
 			}
 		})
@@ -48,7 +48,7 @@ func TestControlPayloadValidation(t *testing.T) {
 				Message: test.message,
 				Context: test.context,
 			}
-			if got := validControl(request); got != test.valid {
+			if got := validateControl(request) == nil; got != test.valid {
 				t.Fatalf("valid = %t, want %t", got, test.valid)
 			}
 		})

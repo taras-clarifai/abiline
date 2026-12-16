@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"strings"
 
 	"github.com/google/go-github/v93/github"
@@ -13,12 +12,15 @@ import (
 )
 
 var (
+	errPullNotOpen     = reject(errConflict, "pull request is not open")
+	errPullIdentity    = reject(errConflict, "linked pull request repository or branch changed")
+	errPullHeadInvalid = reject(errConflict, "pull request has an invalid head SHA")
 	errHeadNotWritable = errors.New("Pull request head is not writable")
-	errRepoArchived    = fmt.Errorf("%w: repository is archived", errHeadNotWritable)
-	errRepoDisabled    = fmt.Errorf("%w: repository is disabled", errHeadNotWritable)
-	errNoPushAccess    = fmt.Errorf("%w: missing repository push permission", errHeadNotWritable)
-	errDefaultBranch   = fmt.Errorf("%w: branch is the default branch", errHeadNotWritable)
-	errProtectedBranch = fmt.Errorf("%w: branch is protected", errHeadNotWritable)
+	errRepoArchived    = reject(errHeadNotWritable, "repository is archived")
+	errRepoDisabled    = reject(errHeadNotWritable, "repository is disabled")
+	errNoPushAccess    = reject(errHeadNotWritable, "missing repository push permission")
+	errDefaultBranch   = reject(errHeadNotWritable, "pull request branch is the default branch")
+	errProtectedBranch = reject(errHeadNotWritable, "pull request branch is protected")
 )
 
 func taskForTarget(ctx context.Context, q *db.Queries, t common.Target) (db.Task, error) {
@@ -45,10 +47,15 @@ func (s *Service) reservePull(ctx context.Context, request common.InitRequest) (
 		return common.InitResponse{}, err
 	}
 	head, base := pull.GetHead(), pull.GetBase()
-	if pull.GetState() != "open" || !strings.EqualFold(head.GetRepo().GetFullName(), t.Repository) ||
-		!validBranch(head.GetRef()) || !validBranch(base.GetRef()) || head.GetRef() == base.GetRef() ||
-		!commitSHA.MatchString(head.GetSHA()) {
-		return common.InitResponse{}, errConflict
+	switch {
+	case pull.GetState() != "open":
+		return common.InitResponse{}, errPullNotOpen
+	case !strings.EqualFold(head.GetRepo().GetFullName(), t.Repository):
+		return common.InitResponse{}, reject(errConflict, "pull request head must be in the same repository")
+	case !validBranch(head.GetRef()) || !validBranch(base.GetRef()) || head.GetRef() == base.GetRef():
+		return common.InitResponse{}, reject(errConflict, "pull request requires distinct valid head and base branches")
+	case !commitSHA.MatchString(head.GetSHA()):
+		return common.InitResponse{}, errPullHeadInvalid
 	}
 	if err := s.verifyTrigger(ctx, t, request.Event, head.GetSHA()); err != nil {
 		return common.InitResponse{}, err
@@ -71,13 +78,32 @@ func (s *Service) reservePull(ctx context.Context, request common.InitRequest) (
 	if pull.GetState() != "open" || !strings.EqualFold(pull.GetHead().GetRepo().GetFullName(), t.Repository) ||
 		pull.GetHead().GetRef() != head.GetRef() || pull.GetHead().GetSHA() != head.GetSHA() ||
 		pull.GetBase().GetRef() != base.GetRef() {
-		return common.InitResponse{}, errConflict
+		return common.InitResponse{}, reject(errConflict, "pull request changed during reservation; retry with the current head")
 	}
 	return s.insertReservation(ctx, request, pull)
 }
 
-func matchesCurrentPull(task db.Task, pull *github.PullRequest) bool {
-	return pull.GetState() == "open" && matchesPullIdentity(task, pull) && pull.GetHead().GetSHA() == task.PublishedSha
+func (s *Service) verifyCurrentPull(ctx context.Context, task db.Task, pull *github.PullRequest) error {
+	head, base := pull.GetHead(), pull.GetBase()
+	var err error
+	switch {
+	case pull.GetState() != "open":
+		err = errPullNotOpen
+	case !matchesPullIdentity(task, pull):
+		err = errPullIdentity
+	case !commitSHA.MatchString(head.GetSHA()):
+		err = errPullHeadInvalid
+	default:
+		return nil
+	}
+	s.logger.DebugContext(ctx, "linked pull request conflicts with task",
+		"expected_state", "open", "actual_state", pull.GetState(), "draft", pull.GetDraft(),
+		"expected_sha", task.PublishedSha, "actual_sha", head.GetSHA(),
+		"expected_branch", task.Branch, "actual_branch", head.GetRef(),
+		"expected_base_branch", task.BaseBranch, "actual_base_branch", base.GetRef(),
+		"expected_repository", task.SourceRepository, "actual_head_repository", head.GetRepo().GetFullName(),
+		"actual_base_repository", base.GetRepo().GetFullName())
+	return err
 }
 
 func (s *Service) getPull(ctx context.Context, repository string, number int) (*github.PullRequest, error) {
@@ -88,7 +114,7 @@ func (s *Service) getPull(ctx context.Context, repository string, number int) (*
 		return nil, s.githubValidationError(ctx, "get pull request", response, err)
 	}
 	if pull.GetNumber() != number || !strings.EqualFold(pull.GetBase().GetRepo().GetFullName(), repository) {
-		return nil, errNotFound
+		return nil, reject(errNotFound, "GitHub returned a different pull request or base repository")
 	}
 	return pull, nil
 }
@@ -105,7 +131,7 @@ func (s *Service) verifyWritableHead(ctx context.Context, repository string, hea
 	}
 	switch {
 	case !strings.EqualFold(repo.GetFullName(), repository):
-		return errPublicationInvalid
+		return reject(errPublicationInvalid, "GitHub returned a different pull request repository")
 	case repo.GetArchived():
 		return errRepoArchived
 	case repo.GetDisabled():
@@ -115,13 +141,14 @@ func (s *Service) verifyWritableHead(ctx context.Context, repository string, hea
 	case head.GetRef() == repo.GetDefaultBranch():
 		return errDefaultBranch
 	}
-	s.logger.DebugContext(ctx, "checking PR branch identity and protection", "expected_sha", head.GetSHA())
 	branch, response, err := s.github.Repositories.GetBranch(ctx, owner, name, head.GetRef(), 0)
 	if err != nil {
 		return s.githubValidationError(ctx, "get pull request branch", response, err)
 	}
+	s.logger.DebugContext(ctx, "checking PR branch identity and protection", "expected_sha", head.GetSHA(),
+		"actual_sha", branch.GetCommit().GetSHA(), "protected", branch.GetProtected())
 	if branch.GetName() != head.GetRef() || branch.GetCommit().GetSHA() != head.GetSHA() {
-		return errPublicationInvalid
+		return reject(errPublicationInvalid, "pull request head does not match the current branch; retry after GitHub updates")
 	}
 	if branch.GetProtected() {
 		return errProtectedBranch
@@ -129,24 +156,27 @@ func (s *Service) verifyWritableHead(ctx context.Context, repository string, hea
 	return nil
 }
 
-func (s *Service) verifyTaskTarget(ctx context.Context, task db.Task) error {
+func (s *Service) verifyTaskTarget(ctx context.Context, task db.Task) (string, error) {
 	s.logger.DebugContext(ctx, "verifying task target", "branch", task.Branch, "published_sha", task.PublishedSha)
 	if err := s.verifyOriginIssue(ctx, task); err != nil {
-		return err
+		return "", err
 	}
 	return s.verifyTaskPull(ctx, task)
 }
 
-func (s *Service) verifyTaskPull(ctx context.Context, task db.Task) error {
+func (s *Service) verifyTaskPull(ctx context.Context, task db.Task) (string, error) {
 	if !task.PullNumber.Valid {
-		return nil
+		return "", nil
 	}
 	pull, err := s.getPull(ctx, task.SourceRepository, int(task.PullNumber.Int64))
 	if err != nil {
-		return err
+		return "", err
 	}
-	if !matchesCurrentPull(task, pull) {
-		return errConflict
+	if err := s.verifyCurrentPull(ctx, task, pull); err != nil {
+		return "", err
 	}
-	return s.verifyWritableHead(ctx, task.SourceRepository, pull.GetHead())
+	if err := s.verifyWritableHead(ctx, task.SourceRepository, pull.GetHead()); err != nil {
+		return "", err
+	}
+	return pull.GetHead().GetSHA(), nil
 }

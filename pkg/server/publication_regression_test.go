@@ -19,6 +19,110 @@ import (
 	"gitlab.com/intmaker/abiline/pkg/db"
 )
 
+func TestIntegrationFollowupAfterExternalPush(t *testing.T) {
+	for _, mode := range []string{"rebase", "fast forward", "dirty", "unpublished commit", "fetch race"} {
+		t.Run(mode, func(t *testing.T) {
+			var reviewed atomic.Value
+			service, draft := publishedDraftFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != "/repos/owner/backend/pulls/12/reviews/300" {
+					return false
+				}
+				fmt.Fprintf(w, `{"id":300,"user":{"login":"maintainer"},"state":"COMMENTED",
+					"commit_id":%q,"submitted_at":"2026-01-01T00:00:00Z"}`, reviewed.Load())
+				return true
+			})
+			ctx := t.Context()
+			task := *draft.Load()
+			space := service.workspace(task)
+			remote := service.remoteURL("")
+			if mode == "fast forward" {
+				fixtureGit(t, remote, "checkout", "-b", "update", task.Branch)
+			}
+			if err := os.WriteFile(filepath.Join(remote, "README"), []byte("external\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			fixtureGit(t, remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-am", "External update")
+			fixtureGit(t, remote, "branch", "-f", task.Branch, "HEAD")
+			updated := task
+			var err error
+			updated.PublishedSha, err = space.RemoteHead(ctx, "")
+			if err != nil || updated.PublishedSha == task.PublishedSha {
+				t.Fatalf("external head: %q, %v", updated.PublishedSha, err)
+			}
+			draft.Store(&updated)
+			reviewed.Store(updated.PublishedSha)
+			handler := service.routes()
+			reserve := `{"target":{"repository":"owner/backend","type":"pull_request","number":12},
+				"event":{"type":"issue_comment","id":"200"}}`
+			if got := post(handler, "/tasks/init", "key", reserve); got.Code != http.StatusOK {
+				t.Fatalf("resolve updated PR: %d %s", got.Code, got.Body)
+			}
+			stale := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/backend","type":"pull_request","number":12},
+				"event":{"type":"pull_request_review","id":"300","head_sha":%q},"message":"Stale review"}`, task.ID, task.PublishedSha)
+			if got := post(handler, "/tasks", "key", stale); got.Code != http.StatusConflict || !strings.Contains(got.Body.String(), "review does not match") {
+				t.Fatalf("stale review: %d %s", got.Code, got.Body)
+			}
+			body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
+				"event":{"type":"issue_comment","id":"103"},"message":"Follow up"}`, task.ID)
+			if mode == "fast forward" {
+				body = strings.Replace(stale, task.PublishedSha, updated.PublishedSha, 1)
+			}
+			if got := post(handler, "/tasks", "key", body); got.Code != http.StatusAccepted {
+				t.Fatalf("submit follow-up: %d %s", got.Code, got.Body)
+			}
+			path := filepath.Join(space.Path, "README")
+			want := "changed\n"
+			switch mode {
+			case "dirty", "unpublished commit":
+				want = "private\n"
+				if err := os.WriteFile(path, []byte(want), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "unpublished commit" {
+					fixtureGit(t, space.Path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-am", "Unpublished")
+				}
+			case "fetch race":
+				fixtureGit(t, remote, "branch", "-f", task.Branch, task.PublishedSha)
+			}
+			setAgentScript(t, service, `test "$(cat README)" = external
+echo follow-up >> README`)
+			claim, err := service.claim(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := service.execute(ctx, claim.ID); err != nil {
+				t.Fatal(err)
+			}
+			stored, err := service.store.GetTaskByID(ctx, task.ID)
+			if err != nil || stored.SessionID != task.SessionID {
+				t.Fatalf("lost original session: %v", err)
+			}
+			execution, err := service.store.GetExecutionByID(ctx, claim.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode != "rebase" && mode != "fast forward" {
+				data, err := os.ReadFile(path)
+				if err != nil || string(data) != want || execution.Status != "failed" ||
+					stored.ExpectedSha != task.PublishedSha || stored.PublishedSha != task.PublishedSha {
+					t.Fatalf("failed sync did not preserve workspace: %q %s %v", data, execution.Status, err)
+				}
+				return
+			}
+			if stored.ExpectedSha != updated.PublishedSha || stored.PublishedSha != updated.PublishedSha || execution.Status != "publishing" {
+				t.Fatalf("sync failed: expected=%q published=%q status=%s", stored.ExpectedSha, stored.PublishedSha, execution.Status)
+			}
+			if err := service.publishPending(ctx, time.Now().Unix()); err != nil {
+				t.Fatal(err)
+			}
+			if head, err := space.RemoteHead(ctx, ""); err != nil || head != execution.CandidateSha {
+				t.Fatalf("follow-up was not pushed: %q %v", head, err)
+			}
+			fixtureGit(t, remote, "merge-base", "--is-ancestor", updated.PublishedSha, execution.CandidateSha)
+		})
+	}
+}
+
 func TestIntegrationReconcileExistingPull(t *testing.T) {
 	for _, mode := range []string{"stale head", "confirmed head", "changed base"} {
 		t.Run(mode, func(t *testing.T) { testReconcileExistingPull(t, mode) })

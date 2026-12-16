@@ -96,11 +96,16 @@ func (a *api) finalize(ctx context.Context, t common.Target, reason string) erro
 type responseError struct {
 	path       string
 	status     int
+	reason     string
 	retryAfter string
 }
 
 func (e responseError) Error() string {
-	return fmt.Sprintf("POST %s: HTTP %d %s", e.path, e.status, http.StatusText(e.status))
+	message := fmt.Sprintf("POST %s: HTTP %d %s", e.path, e.status, http.StatusText(e.status))
+	if e.reason != "" {
+		message += ": " + e.reason
+	}
+	return message
 }
 
 func retryAfter(value string) time.Duration {
@@ -154,17 +159,27 @@ func (a *api) postOnce(ctx context.Context, path string, body []byte, accepted [
 		return nil, fmt.Errorf("POST %s: %w", path, errTransport)
 	}
 	defer reply.Body.Close()
+	const responseLimit = 4 << 10
+	response, err := io.ReadAll(io.LimitReader(reply.Body, responseLimit+1))
 	fmt.Fprintf(a.log, "POST %s -> %d %s (%s, request_id=%q)\n", path, reply.StatusCode,
 		http.StatusText(reply.StatusCode), time.Since(start).Round(time.Millisecond), reply.Header.Get("X-Request-ID"))
 	if !slices.Contains(accepted, reply.StatusCode) {
+		var failure struct {
+			Reason string `json:"error"`
+		}
+		var reason string
+		if err == nil && len(response) <= responseLimit && json.Unmarshal(response, &failure) == nil &&
+			failure.Reason != "" && strings.IndexFunc(failure.Reason, func(r rune) bool { return r < ' ' || r > '~' }) < 0 {
+			reason = failure.Reason
+			fmt.Fprintf(a.log, "Server rejected request: %s\n", reason)
+		}
 		return nil, responseError{
 			path:       path,
 			status:     reply.StatusCode,
+			reason:     reason,
 			retryAfter: reply.Header.Get("Retry-After"),
 		}
 	}
-	const responseLimit = 4 << 10
-	response, err := io.ReadAll(io.LimitReader(reply.Body, responseLimit+1))
 	if err != nil || len(response) > responseLimit {
 		return nil, fmt.Errorf("POST %s: %w", path, errTransport)
 	}

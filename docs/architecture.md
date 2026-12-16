@@ -44,6 +44,8 @@ The controller checks the optional [task tag](server-installation.md#task-tags) 
 
 The scheduler runs up to `max_concurrent` executions, one at a time per task and branch. Controller Git fetches the base branch for a new issue or the existing head for a same-repository PR. Each task keeps its own branch, worktree and OpenCode session ID.
 
+When a PR branch changes between runs, the worker verifies the open PR, repository, branch names and push access, then fetches the exact head reported by GitHub. Controller Git sends the new objects to workspace Git on stdin. The worker updates a clean workspace and records both the expected and published head before continuing the same session. Local changes or unpublished commits block synchronization. Reviews still have to match the current head, and publication still checks for concurrent pushes.
+
 Before the first workspace hook, the controller runs the tag's setup command outside the worktree and encrypts its environment output. Follow-ups reuse this environment.
 
 For each execution, the controller starts `opencode run --standalone` in the worktree with the saved session ID. It sends the issue or PR prompt on stdin and reads the result as JSON events. OpenCode keeps the provider login and conversation history in its persistent home. Optional hooks run after worktree creation, before and after each run, and before publication.

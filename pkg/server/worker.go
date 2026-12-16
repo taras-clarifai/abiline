@@ -165,17 +165,34 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 		s.logError(ctx, "workspace preparation failed", err)
 		return outcome, safePhaseError(err, errWorkspace)
 	}
-	s.logger.DebugContext(ctx, "workspace ready", "branch", task.Branch, "expected_sha", task.ExpectedSha, "session_id", task.SessionID)
-	if err := s.verifyTaskTarget(ctx, task); err != nil {
+	head, err := s.verifyTaskTarget(ctx, task)
+	if err != nil {
 		return outcome, err
 	}
 	if _, err := s.verifiedReview(ctx, execution.TargetRepository, int(execution.TargetNumber), common.TriggerEvent{
 		Type:    execution.EventType,
 		ID:      execution.EventID,
 		HeadSHA: execution.ReviewedSha,
-	}, task.PublishedSha); err != nil {
+	}, head); err != nil {
 		return outcome, err
 	}
+	if head != "" && head != task.PublishedSha {
+		if task.ExpectedSha != task.PublishedSha {
+			return outcome, errUnpublishedWorkspace
+		}
+		s.logger.InfoContext(ctx, "synchronizing updated pull request", "branch", task.Branch,
+			"published_sha", task.PublishedSha, "actual_sha", head)
+		if err := space.SyncHead(ctx, s.cfg.GitHubPAT, head); err != nil {
+			s.logError(ctx, "pull request synchronization failed", err, "expected_sha", head)
+			return outcome, safePhaseError(err, errSyncHead)
+		}
+		if err := s.recordPublishedHead(ctx, task.ID, head); err != nil {
+			return outcome, err
+		}
+		task.ExpectedSha, task.PublishedSha = head, head
+		space = s.workspace(task)
+	}
+	s.logger.DebugContext(ctx, "workspace ready", "branch", task.Branch, "expected_sha", task.ExpectedSha, "session_id", task.SessionID)
 	s.logger.DebugContext(ctx, "preparing agent prompt and environment", "target_type", execution.TargetType)
 	prompt, err := s.renderPrompt(execution)
 	if err != nil {
@@ -444,6 +461,7 @@ func (s *Service) recordOutcome(ctx context.Context, q *db.Queries, taskID strin
 
 var (
 	errWorkspace                = errors.New("Workspace could not be prepared or verified.")
+	errSyncHead                 = errors.New("Could not synchronize the workspace with the updated pull request head.")
 	errTaskData                 = errors.New("Encrypted task data could not be read.")
 	errExecutionState           = errors.New("Execution state could not be updated.")
 	errTagSetup                 = errors.New("Task tag setup failed.")
@@ -492,6 +510,16 @@ func (s *Service) prepare(ctx context.Context, id string) (runner.Workspace, db.
 		}
 		return space, task, err
 	}
+	// A standalone PR may have moved while its first execution waited in the queue.
+	head, err := s.verifyTaskPull(ctx, task)
+	if err != nil {
+		return space, task, err
+	}
+	refresh := head != "" && head != task.PublishedSha
+	if refresh {
+		space.Expected, space.Published = head, head
+		task.PublishedSha = head
+	}
 	s.logger.DebugContext(ctx, "creating workspace", "fetch_branch", space.BaseBranch, "branch", task.Branch)
 	sha, err := space.Create(ctx, s.cfg.GitHubPAT)
 	if err != nil {
@@ -501,11 +529,21 @@ func (s *Service) prepare(ctx context.Context, id string) (runner.Workspace, db.
 	task.SessionID = "ses_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	s.logger.InfoContext(ctx, "OpenCode session ID generated", "session_id", task.SessionID)
 	space.Expected = sha
-	err = s.store.RecordWorkspace(ctx, db.RecordWorkspaceParams{
-		ID:          task.ID,
-		Branch:      task.Branch,
-		SessionID:   task.SessionID,
-		ExpectedSha: task.ExpectedSha,
+	err = s.store.Transaction(ctx, func(q *db.Queries) error {
+		if refresh {
+			if err := q.RecordPushedHead(ctx, db.RecordPushedHeadParams{
+				ID:  task.ID,
+				Sha: head,
+			}); err != nil {
+				return err
+			}
+		}
+		return q.RecordWorkspace(ctx, db.RecordWorkspaceParams{
+			ID:          task.ID,
+			Branch:      task.Branch,
+			SessionID:   task.SessionID,
+			ExpectedSha: task.ExpectedSha,
+		})
 	})
 	return space, task, err
 }

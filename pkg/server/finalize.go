@@ -28,9 +28,12 @@ func (s *Service) finalizeTask(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	t := request.Target
-	if !validateRequestTarget(ctx, &t) || t.Type == targetIssue && request.Reason != issueClosed ||
-		t.Type == targetPull && request.Reason != pullClosed {
-		s.respondError(w, r, errInvalidRequest)
+	if !validateRequestTarget(ctx, &t) {
+		s.respondError(w, r, reject(errInvalidRequest, "invalid target repository, type or number"))
+		return
+	}
+	if t.Type == targetIssue && request.Reason != issueClosed || t.Type == targetPull && request.Reason != pullClosed {
+		s.respondError(w, r, reject(errInvalidRequest, "closure reason does not match the target type"))
 		return
 	}
 	task, err := s.admittedTask(ctx, t)
@@ -74,8 +77,9 @@ func (s *Service) verifyClosed(ctx context.Context, t common.Target) error {
 	if err != nil {
 		return err
 	}
+	s.logger.DebugContext(ctx, "checking pull request state", "expected_state", "closed", "actual_state", pull.GetState())
 	if pull.GetState() != "closed" {
-		return errConflict
+		return reject(errConflict, "pull request must be closed to finalize the task")
 	}
 	return nil
 }
@@ -115,7 +119,7 @@ func (s *Service) expiry() sql.NullInt64 {
 
 func (s *Service) checkTaskAdmission(ctx context.Context, q *db.Queries, task db.Task) error {
 	if task.Lifecycle != lifecycleOpen {
-		return errConflict
+		return reject(errConflict, "task is finalizing or already finalized")
 	}
 	if task.ExpiresAt.Valid && task.ExpiresAt.Int64 <= time.Now().Unix() {
 		active, err := q.TaskHasActiveExecution(ctx, task.ID)
@@ -123,7 +127,7 @@ func (s *Service) checkTaskAdmission(ctx context.Context, q *db.Queries, task db
 			return err
 		}
 		if !active {
-			return errConflict
+			return reject(errConflict, "task expired due to inactivity")
 		}
 	}
 	_, err := s.cfg.taskTag(task.Tag, task.SourceRepository)

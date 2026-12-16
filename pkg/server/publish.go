@@ -273,7 +273,7 @@ func (s *Service) pushCandidate(ctx context.Context, task db.Task, execution *db
 	if err := s.workspace(task).Push(ctx, s.cfg.GitHubPAT, execution.ID, execution.CandidateSha, task.PublishedSha); err != nil {
 		return err
 	}
-	return s.recordPushedHead(ctx, task.ID, execution.CandidateSha)
+	return s.recordPublishedHead(ctx, task.ID, execution.CandidateSha)
 }
 
 func (s *Service) authorizePublicationWrite(ctx context.Context, execution *db.ListPendingPublicationsRow, write string) error {
@@ -343,7 +343,7 @@ func (s *Service) confirmPush(ctx context.Context, task db.Task, candidate strin
 	if err != nil || head != candidate {
 		return false, err
 	}
-	return true, s.recordPushedHead(ctx, task.ID, candidate)
+	return true, s.recordPublishedHead(ctx, task.ID, candidate)
 }
 
 func (s *Service) verifyPublicationHead(ctx context.Context, task db.Task, pull *github.PullRequest, candidate string) error {
@@ -377,17 +377,17 @@ func (s *Service) verifyPublicationHead(ctx context.Context, task db.Task, pull 
 	return s.verifyWritableHead(ctx, task.SourceRepository, head)
 }
 
-func (s *Service) recordPushedHead(ctx context.Context, taskID, head string) error {
+func (s *Service) recordPublishedHead(ctx context.Context, taskID, head string) error {
 	ctx, cancel := recordContext(ctx)
 	defer cancel()
 	if err := s.store.RecordPushedHead(ctx, db.RecordPushedHeadParams{
 		ID:  taskID,
 		Sha: head,
 	}); err != nil {
-		s.logError(ctx, "cannot record pushed head", err, "published_sha", head)
+		s.logError(ctx, "cannot record published head", err, "published_sha", head)
 		return errExecutionState
 	}
-	s.logger.DebugContext(ctx, "pushed head recorded", "published_sha", head)
+	s.logger.DebugContext(ctx, "published head recorded", "published_sha", head)
 	return nil
 }
 

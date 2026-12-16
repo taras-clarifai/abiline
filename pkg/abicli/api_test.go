@@ -19,6 +19,38 @@ func (transport retryTransport) RoundTrip(req *http.Request) (*http.Response, er
 	return transport(req)
 }
 
+func TestServerRejectionReason(t *testing.T) {
+	for _, test := range []struct {
+		body string
+		want string
+	}{
+		{`{"error":"pull request branch is protected","details":"private"}`, "pull request branch is protected"},
+		{`{"error":"denied\n::warning::private"}`, ""},
+		{`{"error":"` + strings.Repeat("private", 1024) + `"}`, ""},
+		{`<html>private proxy error</html>`, ""},
+	} {
+		var log strings.Builder
+		client := api{
+			baseURL: "http://localhost",
+			log:     &log,
+			http: &http.Client{
+				Transport: retryTransport(func(req *http.Request) (*http.Response, error) {
+					defer req.Body.Close()
+					return &http.Response{
+						StatusCode: http.StatusConflict,
+						Body:       io.NopCloser(strings.NewReader(test.body)),
+					}, nil
+				}),
+			},
+		}
+		err := client.queue(t.Context(), []byte("{}"), "task_42")
+		if err == nil || !strings.Contains(err.Error(), "HTTP 409 Conflict") || !strings.Contains(err.Error(), test.want) ||
+			!strings.Contains(log.String(), test.want) || strings.Contains(log.String()+err.Error(), "private") {
+			t.Fatalf("unexpected rejection: %v, log: %s", err, &log)
+		}
+	}
+}
+
 func TestServerRequestRetries(t *testing.T) {
 	const limited = http.StatusTooManyRequests
 	const full = http.StatusConflict

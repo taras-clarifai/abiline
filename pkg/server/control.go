@@ -28,8 +28,11 @@ func (s *Service) controlTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) applyControl(ctx context.Context, request common.ControlRequest) error {
-	if !validateRequestTarget(ctx, &request.Target) || !validTriggerEvent(request.Event, request.Target) || !validControl(request) {
-		return errInvalidRequest
+	if err := validateTrigger(ctx, &request.Target, request.Event); err != nil {
+		return err
+	}
+	if err := validateControl(request); err != nil {
+		return err
 	}
 	task, pinned, err := s.controlTarget(ctx, request)
 	if err != nil {
@@ -41,7 +44,7 @@ func (s *Service) applyControl(ctx context.Context, request common.ControlReques
 	}
 	command, message, _ := mention.Parse(verified.body, s.cfg.ControlBot, request.Target.Type == targetIssue)
 	if command != request.Command || message != request.Message {
-		return errInvalidRequest
+		return reject(errInvalidRequest, "control command or message does not match the GitHub event")
 	}
 	var status string
 	var interruption interruptResult
@@ -81,19 +84,26 @@ func (s *Service) controlTarget(ctx context.Context, request common.ControlReque
 	return task, s.currentRun(task.ID), nil
 }
 
-func validControl(request common.ControlRequest) bool {
+func validateControl(request common.ControlRequest) error {
 	if request.Event.Type == common.EventIssueOpened {
-		return false
+		return reject(errInvalidRequest, "issue opening events cannot control a task")
 	}
 	switch request.Command {
 	case common.ControlStatus, common.ControlStop, common.ControlFinish:
-		return request.Message == "" && request.Context == ""
+		if request.Message != "" || request.Context != "" {
+			return reject(errInvalidRequest, "only restart accepts a message or context")
+		}
 	case common.ControlRestart:
-		return strings.TrimSpace(request.Message) != "" &&
-			len(request.Message) <= common.MaxGitHubMessageBytes && len(request.Context) <= common.MaxGitHubContextBytes
+		if strings.TrimSpace(request.Message) == "" {
+			return reject(errInvalidRequest, "restart requires a nonempty message")
+		}
+		if len(request.Message) > common.MaxGitHubMessageBytes || len(request.Context) > common.MaxGitHubContextBytes {
+			return reject(errInvalidRequest, "restart message or context exceeds the size limit")
+		}
 	default:
-		return false
+		return reject(errInvalidRequest, "unknown task control command")
 	}
+	return nil
 }
 
 func (s *Service) currentRun(taskID string) *activeRun {
@@ -110,7 +120,11 @@ type interruptResult struct {
 func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun, request common.ControlRequest) (interruptResult, error) {
 	var result interruptResult
 	if pinned != nil && request.Command == common.ControlRestart {
-		if err := s.verifyTaskTarget(ctx, task); err != nil && s.currentRun(task.ID) == pinned {
+		head, err := s.verifyTaskTarget(ctx, task)
+		if err == nil && request.Event.Type == eventPullReview && request.Event.HeadSHA != head {
+			err = errReviewHead
+		}
+		if err != nil && s.currentRun(task.ID) == pinned {
 			return result, err
 		}
 	}
@@ -145,7 +159,7 @@ func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun
 			replacement, result.applied, err = s.enqueueRestart(ctx, q, task.ID, request)
 			return err
 		default:
-			return errInvalidRequest
+			return reject(errInvalidRequest, "unsupported task interruption command")
 		}
 	})
 	if err != nil {
