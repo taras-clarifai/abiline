@@ -220,8 +220,8 @@ func TestIntegrationTaskRouteLogs(t *testing.T) {
 	}
 	checkLog(init.Header().Get("X-Request-ID"), "/tasks/init", taskID, "")
 
-	// A repeated init learns the task ID even when admission is rejected.
-	duplicate := post(handler, "/tasks/init", "key", initIssue)
+	// A different event still logs the pending task ID when admission is rejected.
+	duplicate := post(handler, "/tasks/init", "key", strings.Replace(initIssue, `"100"`, `"103"`, 1))
 	if duplicate.Code != http.StatusConflict {
 		t.Fatalf("duplicate reservation: %d %s", duplicate.Code, duplicate.Body)
 	}

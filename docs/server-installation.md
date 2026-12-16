@@ -296,7 +296,7 @@ Follow `sudo journalctl -fu abiline.service`. After editing YAML or credentials,
 
 ## Recovery
 
-- **Missing receipt:** [Replay the saved submission](github-workflows.md#logs-and-recovery) if the state file contains a confirmed task ID. An unsubmitted reservation runs no tag commands and finalizes on closure or expiry.
+- **Missing receipt:** [Replay the saved submission](github-workflows.md#logs-and-recovery) if the state file contains a confirmed task ID. Otherwise rerun the original workflow to recover its reservation before closure or expiry. An unsubmitted reservation runs no tag commands.
 - **Interrupted setup:** Check the journal and the tag jail's records for the task ID. The server will not repeat setup. Restore missing commands or repository access before retrying cleanup.
 - **Interrupted execution:** After a reboot or verified restart of the same unit, the server marks interrupted runs failed, retries idempotent cleanup and resumes pending publication without rerunning OpenCode. It checks remote commits and draft PRs before repeating writes. An uncertain push can hold the branch and delay cleanup.
 - **Work on hold:** If the server cannot verify that prior processes stopped, it logs the affected IDs. Pause dispatch, verify inactivity and check GitHub for changes before intervening. Attempts without a recorded boot ID need manual reconciliation even after reboot. Preserve the database, private Git repository and worktree, including unpublished changes. Follow-ups require the expected clean branch.

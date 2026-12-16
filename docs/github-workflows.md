@@ -160,4 +160,4 @@ Match the request, task and execution IDs in the Actions log to the server journ
 
 `init` saves the submission payload and `submit` retries once if the receipt is uncertain. Replay the same payload with `abi-cli submit --state ...` while the confirmed state file is available. The examples delete it when the job ends. For longer retention, keep it private on the runner, outside artifacts and logs.
 
-If `init` lost its receipt or setup was interrupted, follow [server recovery](server-installation.md#recovery).
+If `init` lost its receipt or the queue filled before `submit`, rerun the original workflow once capacity is available. The same verified event can resume its open reservation with the saved task settings. Other events must wait for the first submission. For interrupted setup, follow [server recovery](server-installation.md#recovery).

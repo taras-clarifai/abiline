@@ -192,6 +192,13 @@ func (s *Service) insertReservation(ctx context.Context, request common.InitRequ
 	return reply, err
 }
 
+func acceptsTaskEvent(task db.Task, event common.TriggerEvent) bool {
+	if task.InitializedAt.Valid && event.Type != common.EventIssueOpened {
+		return true
+	}
+	return task.InitialEventType == event.Type && task.InitialEventID == event.ID
+}
+
 func (s *Service) existingReservation(ctx context.Context, request common.InitRequest, pull *github.PullRequest) (common.InitResponse, error) {
 	task, err := taskForTarget(ctx, s.store.Queries, request.Target)
 	if err != nil {
@@ -199,11 +206,7 @@ func (s *Service) existingReservation(ctx context.Context, request common.InitRe
 	}
 	setStoredTaskLogAttrs(ctx, task)
 	s.logger.DebugContext(ctx, "found existing task", "lifecycle", task.Lifecycle, "initialized", task.InitializedAt.Valid)
-	if !task.InitializedAt.Valid || pull != nil && !matchesCurrentPull(task, pull) {
-		return common.InitResponse{}, errConflict
-	}
-	if request.Event.Type == common.EventIssueOpened &&
-		(task.InitialEventType != request.Event.Type || task.InitialEventID != request.Event.ID) {
+	if !acceptsTaskEvent(task, request.Event) || pull != nil && !matchesCurrentPull(task, pull) {
 		return common.InitResponse{}, errConflict
 	}
 	source := request.Source

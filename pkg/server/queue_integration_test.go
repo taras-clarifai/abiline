@@ -92,6 +92,12 @@ func TestIntegrationExecutionQueueLimit(t *testing.T) {
 	if err != nil || claim.TaskID != taskIDs[accepted] {
 		t.Fatalf("claim: %+v (%v)", claim, err)
 	}
+	rerun := post(handler, "/tasks/init", "key", []string{initIssue, reserveSecond}[rejected])
+	var resumed common.InitResponse
+	if err := json.Unmarshal(rerun.Body.Bytes(), &resumed); err != nil || rerun.Code != http.StatusOK ||
+		resumed.TaskID != taskIDs[rejected] || resumed.Created == nil || *resumed.Created {
+		t.Fatalf("resume reservation after freeing a slot: %d %s (%v)", rerun.Code, rerun.Body, err)
+	}
 	if got := post(handler, "/tasks", "key", inputs[rejected]); got.Code != http.StatusAccepted {
 		t.Fatalf("claim did not free a queue slot: %d %s", got.Code, got.Body)
 	}

@@ -177,8 +177,7 @@ func (s *Service) acceptingTask(ctx context.Context, q *db.Queries, request comm
 	if err := s.checkTaskAdmission(ctx, q, task); err != nil {
 		return task, err
 	}
-	if (!task.InitializedAt.Valid || request.Event.Type == common.EventIssueOpened) &&
-		(task.InitialEventType != request.Event.Type || task.InitialEventID != request.Event.ID) {
+	if !acceptsTaskEvent(task, request.Event) {
 		return task, errConflict
 	}
 	return task, nil

@@ -61,24 +61,24 @@ func TestIntegrationReserveIssue(t *testing.T) {
 	}
 	group.Wait()
 	close(responses)
-	var granted, conflicted int
+	var created int
+	var taskID string
 	for response := range responses {
-		switch response.Code {
-		case 200:
-			var body common.InitResponse
-			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil ||
-				body.TaskID == "" || body.Created == nil || !*body.Created {
-				t.Fatalf("invalid reservation %s: %v", response.Body, err)
-			}
-			granted++
-		case 409:
-			conflicted++
-		default:
-			t.Fatalf("unexpected status %d: %s", response.Code, response.Body)
+		var body common.InitResponse
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != http.StatusOK ||
+			body.TaskID == "" || body.Created == nil {
+			t.Fatalf("invalid reservation %d %s: %v", response.Code, response.Body, err)
+		}
+		if taskID != "" && taskID != body.TaskID {
+			t.Fatalf("concurrent initializations returned different tasks: %s and %s", taskID, body.TaskID)
+		}
+		taskID = body.TaskID
+		if *body.Created {
+			created++
 		}
 	}
-	if granted != 1 || conflicted != 1 {
-		t.Fatalf("wanted one grant and one conflict, got %d and %d", granted, conflicted)
+	if created != 1 {
+		t.Fatalf("wanted one new reservation, got %d", created)
 	}
 	readOnly, _, _ := newIssueFixture(t, nil, func(w http.ResponseWriter, r *http.Request) bool {
 		if r.URL.Path != "/repos/owner/backend" {
@@ -148,10 +148,28 @@ func TestIntegrationIssueOpened(t *testing.T) {
 	if got := post(service.Handler(), "/tasks/control", "key", `{`+target+`,"command":"stop"}`); got.Code != http.StatusBadRequest {
 		t.Fatalf("issue origin as control: %d %s", got.Code, got.Body)
 	}
-	for range 2 {
-		if err := abicli.Run(t.Context(), []string{"submit", "--state", state}, io.Discard); err != nil {
-			t.Fatal(err)
-		}
+	if err := abicli.Run(t.Context(), []string{"submit", "--state", state}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.GetExecutionByEvent(t.Context(), db.GetExecutionByEventParams{
+		TargetRepository: "owner/tracker",
+		EventType:        "issue_opened",
+		EventID:          "9007199254740993",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := filepath.Join(t.TempDir(), "state.json")
+	if err := abicli.Run(t.Context(), []string{"init", "--state", fresh, "--base", "main"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	var log bytes.Buffer
+	if err := abicli.Run(t.Context(), []string{"submit", "--state", fresh}, &log); err != nil ||
+		!strings.Contains(log.String(), "Task "+first.TaskID+": execution "+first.ID+" is queued") {
+		t.Fatalf("workflow replay: %s (%v)", &log, err)
+	}
+	if count, err := store.CountQueuedExecutions(t.Context()); err != nil || count != 1 {
+		t.Fatalf("queued executions after replay: %d (%v)", count, err)
 	}
 	if reactions.Load() != 1 {
 		t.Fatalf("got %d reactions for one issue", reactions.Load())
