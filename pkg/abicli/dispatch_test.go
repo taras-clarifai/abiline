@@ -138,8 +138,8 @@ func TestControlsRequirePrefixAndWholeBody(t *testing.T) {
 	for _, body := range []string{
 		"@abi status", "@abi stop", "@abi cancel", "@abi abort", "@abi finish", "@abi restart", "@abi restart work",
 		"@abi task-finish <xyz>", "@abi task-finish <LoginForm />", "@abi task-finish <b>the migration</b>",
-		"@abi task-stop <worker>", "@abi task-cancel <!-- note -->", "@abi task-abort\ntag: db",
-		"@abi task-status\nrepo: a/b", "<!-- prefix --> @abi task-finish", "@abi <!-- note --> task-restart work",
+		"@abi task-stop <worker>", "@abi task-cancel <!-- note -->", "@abi task-abort\nabi-tag: db",
+		"@abi task-status\nabi-repo: a/b", "<!-- prefix --> @abi task-finish", "@abi <!-- note --> task-restart work",
 		"@abi task- finish", "@abi task-task-stop", "@abi task-restartable work",
 	} {
 		t.Run(body, func(t *testing.T) {
@@ -192,7 +192,7 @@ func TestRestartDispatch(t *testing.T) {
 	defer server.Close()
 	t.Setenv("ABI_SERVER_URL", server.URL)
 	t.Setenv("ABI_AGENT_API_KEY", "test-key")
-	for _, message := range []string{" \t@helper task-ReSTART\n  Use `Map<T>`\nKeep  spaces.\ntag: test\nrepo: a/b", "@helper task-restart \t"} {
+	for _, message := range []string{" \t@helper task-ReSTART\n  Use `Map<T>`\nKeep  spaces.\nabi-tag: test\nabi-repo: a/b", "@helper task-restart \t"} {
 		setEvent(t, "issue_comment", fmt.Sprintf(`{"action":"created","repository":{"full_name":"owner/repo"},
 			"issue":{"number":42,"body":"Issue details"},"comment":{"id":104,"body":%q,"user":{"login":"alice"}}}`, message))
 		path := filepath.Join(t.TempDir(), "state")
@@ -232,21 +232,21 @@ func TestIssueDispatch(t *testing.T) {
 		},
 		{
 			name:    "comment overrides configured repository",
-			body:    command + "\r\nrepo: Org/Backend  ",
+			body:    command + "\r\nabi-repo: Org/Backend  ",
 			source:  `,"new_issue_source":{"repository":"Org/Backend","base_branch":""}`,
 			args:    []string{"--source", "owner/default"},
 			created: true,
 		},
 		{
 			name:    "comment selects a task tag",
-			body:    command + "\ntag: postgres",
+			body:    command + "\nabi-tag: postgres",
 			source:  `,"new_issue_source":{"repository":"owner/repo","base_branch":""}`,
 			tag:     "postgres",
 			created: true,
 		},
 		{
 			name:    "comment overrides configured tag and repository",
-			body:    "@abi\r\ntag:  db-v2  \r\nrepo: Org/Backend\r\nfix pagination",
+			body:    "@abi\r\nabi-tag:  db-v2  \r\nabi-repo: Org/Backend\r\nfix pagination",
 			source:  `,"new_issue_source":{"repository":"Org/Backend","base_branch":"stable"}`,
 			args:    []string{"--tag", "cache", "--source", "owner/default", "--base", "stable"},
 			tag:     "db-v2",
@@ -261,11 +261,11 @@ func TestIssueDispatch(t *testing.T) {
 		},
 		{
 			name: "invalid directive on follow-up",
-			body: command + "\nrepo: https://github.com/owner/other",
+			body: command + "\nabi-repo: https://github.com/owner/other",
 		},
 		{
 			name: "invalid tag on follow-up",
-			body: command + "\ntag: db,cache",
+			body: command + "\nabi-tag: db,cache",
 			tag:  "postgres",
 		},
 		{
@@ -424,8 +424,8 @@ func TestInitTaskTag(t *testing.T) {
 
 func TestNewIssueRejectsInvalidDirective(t *testing.T) {
 	for _, directive := range []string{
-		"repo:", "repo: org/..", "repo: org/code\nrepo: org/other",
-		"tag:", "tag: ../db", "tag: db,cache", "tag: db\ntag: db", "tag: db\nrepo: org/code\ntag: cache",
+		"abi-repo:", "abi-repo: org/..", "abi-repo: org/code\nabi-repo: org/other",
+		"abi-tag:", "abi-tag: ../db", "abi-tag: db,cache", "abi-tag: db\nabi-tag: db", "abi-tag: db\nabi-repo: org/code\nabi-tag: cache",
 	} {
 		t.Run(directive, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -451,9 +451,9 @@ func TestNewIssueRejectsInvalidDirective(t *testing.T) {
 			t.Setenv("ABI_BOT_LOGIN", "abiline-bot")
 			statePath := filepath.Join(t.TempDir(), "state.json")
 			err := run(t.Context(), []string{"init", "--state", statePath}, io.Discard, githubTestClient(t, server.URL))
-			want := "repo: owner/repo"
-			if strings.HasPrefix(directive, "tag:") {
-				want = "tag: name"
+			want := "abi-repo: owner/repo"
+			if strings.HasPrefix(directive, "abi-tag:") {
+				want = "abi-tag: name"
 			}
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("init error = %v; want an error naming %q", err, want)
@@ -469,28 +469,32 @@ func TestIssueDirectivesRequireStandalonePlainText(t *testing.T) {
 		source  string
 	}{
 		{
-			body:    "@abi\nrepo: org/repo\nAdd tests",
+			body:    "@abi\nabi-repo: org/repo\nAdd tests",
 			message: "Add tests",
 			source:  "org/repo",
 		},
 		{
-			body:    "@abi show this example\n\n```yaml\nrepo: org/repo\ntag: db\n```",
-			message: "show this example\n\n```yaml\nrepo: org/repo\ntag: db\n```",
+			body:    "@abi keep these fields\nrepo: org/repo\ntag: db",
+			message: "keep these fields\nrepo: org/repo\ntag: db",
 		},
 		{
-			body:    "@abi document `config\nrepo: org/repo\ntag: db\n`",
-			message: "document `config\nrepo: org/repo\ntag: db\n`",
+			body:    "@abi show this example\n\n```yaml\nabi-repo: org/repo\nabi-tag: db\n```",
+			message: "show this example\n\n```yaml\nabi-repo: org/repo\nabi-tag: db\n```",
 		},
 		{
-			body:    "@abi repo: org/repo",
-			message: "repo: org/repo",
+			body:    "@abi document `config\nabi-repo: org/repo\nabi-tag: db\n`",
+			message: "document `config\nabi-repo: org/repo\nabi-tag: db\n`",
 		},
 		{
-			body:    "@abi tag: db\n\n> tag: cache\n\n  tag: indented",
-			message: "tag: db\n\n> tag: cache\n\n  tag: indented",
+			body:    "@abi abi-repo: org/repo",
+			message: "abi-repo: org/repo",
 		},
 		{
-			body:    "@abi add tests\n\n<!-- note\nrepo: org/repo\ntag: db\n-->",
+			body:    "@abi abi-tag: db\n\n> abi-tag: cache\n\n  abi-tag: indented",
+			message: "abi-tag: db\n\n> abi-tag: cache\n\n  abi-tag: indented",
+		},
+		{
+			body:    "@abi add tests\n\n<!-- note\nabi-repo: org/repo\nabi-tag: db\n-->",
 			message: "add tests",
 		},
 	}
@@ -518,7 +522,7 @@ func TestIssueDispatchSkipsWithoutCredentials(t *testing.T) {
 		{"alice", "@abigail do work"},
 		{"alice", "<details>@abi hidden</details>"},
 		{"alice", "@abi <!-- empty -->"},
-		{"alice", "@abi\ntag: postgres\nrepo: org/code"},
+		{"alice", "@abi\nabi-tag: postgres\nabi-repo: org/code"},
 		{"Abiline-Bot", "@abi do work"},
 	}
 	for _, tt := range tests {

@@ -23,7 +23,7 @@ type Directives struct {
 
 func splitIssueDirectives(body string) (string, Directives) {
 	var directives Directives
-	if !strings.Contains(body, "\nrepo:") && !strings.Contains(body, "\ntag:") {
+	if !strings.Contains(body, "\nabi-repo:") && !strings.Contains(body, "\nabi-tag:") {
 		return body, directives
 	}
 	document := markdownParser.Parse(text.NewReader([]byte(body)))
@@ -48,9 +48,9 @@ func splitIssueDirectives(body string) (string, Directives) {
 				continue
 			}
 			switch key {
-			case "repo":
+			case "abi-repo":
 				directives.Repos = append(directives.Repos, strings.TrimSpace(value))
-			case "tag":
+			case "abi-tag":
 				directives.Tags = append(directives.Tags, strings.TrimSpace(value))
 			default:
 				continue

@@ -32,7 +32,7 @@ Set these **repository Actions variables** under **Settings > Secrets and variab
 | `ABI_SOURCE_REPOSITORY` | Optional default [code repository](github-workflows.md#use-a-separate-code-repository) for new issue tasks. Defaults to the repository receiving the comment. |
 | `ABI_BASE_BRANCH` | Optional base branch for new issue tasks. Defaults to the selected repository's default branch. |
 | `ABI_SUBMODULES` | Set to `true` to check out submodules recursively for new tasks. Empty or `false` skips them. |
-| `ABI_TASK_TAG` | Optional default [server setup and cleanup tag](github-workflows.md#server-managed-task-tags), for example `postgres`. An issue comment can override it with a `tag:` line. |
+| `ABI_TASK_TAG` | Optional default [server setup and cleanup tag](github-workflows.md#server-managed-task-tags), for example `postgres`. An issue comment can override it with an `abi-tag:` line. |
 
 Match `ABI_ALLOWED_USERS` to `allowed_usernames` in the [server configuration](abiline.yaml). Both checks ignore case and match whole logins. An empty workflow list blocks all requests for work; an empty server list allows any verified author. Closure events do not require a mention or an allowed author.
 

@@ -24,8 +24,8 @@ var (
 	taskIDPattern     = regexp.MustCompile(`^task_[a-zA-Z0-9_-]{1,100}$`)
 	execIDPattern     = regexp.MustCompile(`^exec_[a-zA-Z0-9_-]{1,100}$`)
 	errIssueSource    = errors.New("issue source must be a GitHub owner/repo")
-	errIssueDirective = errors.New("use a single repo: owner/repo line to select the issue source")
-	errTagDirective   = errors.New("use a single tag: name line to select the task tag")
+	errIssueDirective = errors.New("use a single abi-repo: owner/repo line to select the issue source")
+	errTagDirective   = errors.New("use a single abi-tag: name line to select the task tag")
 	errSubmodules     = errors.New("ABI_SUBMODULES must be true or false")
 	errTaskTag        = errors.New("--tag or ABI_TASK_TAG must be a single valid task tag")
 	errInvalidInit    = errors.New("server returned an invalid init receipt")
@@ -106,11 +106,11 @@ func parseInitOptions(args []string, log io.Writer) (initOptions, error) {
 	flags.SetOutput(log)
 	flags.StringVar(&options.statePath, "state", "", "private state file to create")
 	flags.StringVar(&options.bot, "bot", mention.DefaultBot, "bot mention name without @")
-	flags.StringVar(&options.source, "source", "", "initial issue source repository (overridden by a repo: line)")
+	flags.StringVar(&options.source, "source", "", "initial issue source repository (overridden by an abi-repo: line)")
 	flags.StringVar(&options.base, "base", "", "initial issue source base branch (defaults to the source repository's default branch)")
 	options.tag = os.Getenv("ABI_TASK_TAG")
 	tagSet := false
-	flags.Func("tag", "task tag for server setup and cleanup (overridden by an issue tag: line)", func(value string) error {
+	flags.Func("tag", "task tag for server setup and cleanup (overridden by an abi-tag: line)", func(value string) error {
 		if tagSet {
 			return errTaskTag
 		}

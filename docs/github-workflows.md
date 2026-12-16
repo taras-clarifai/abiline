@@ -50,19 +50,19 @@ See [why a PR review takes two runs](client-installation.md#why-a-pr-review-take
 
 If issues and code live in different repositories, configure the `abi` environment, runner access and variables in both. Use the [standalone examples](#supported-events) instead of the standard pair: install `issue-comment.yml` and `issue-closed.yml` in the issue repository, and `pr-comment.yml`, `pr-review.yml`, `pr-review-dispatch.yml` and `pr-closed.yml` in the code repository.
 
-To override `ABI_SOURCE_REPOSITORY`, put `repo: owner/repo` on its own unindented line in the issue comment that starts the task:
+To override `ABI_SOURCE_REPOSITORY`, put `abi-repo: owner/repo` on its own unindented line in the issue comment that starts the task:
 
 ```text
 @abi Add pagination to the users endpoint
 
-repo: my-org/backend
+abi-repo: my-org/backend
 ```
 
-The CLI removes the `repo:` line from the prompt. The server verifies the repository and base branch and saves them on the task. The result goes to the original issue and the draft PR goes to `my-org/backend`. The server token needs access to both repositories.
+The CLI removes the `abi-repo:` line from the prompt. The server verifies the repository and base branch and saves them on the task. The result goes to the original issue and the draft PR goes to `my-org/backend`. The server token needs access to both repositories.
 
 In this example, commit `AGENTS.md` to the root of `my-org/backend`. OpenCode reads the same [project instructions](client-installation.md#project-instructions) for issue requests and PR follow-ups.
 
-Invalid or repeated `repo:` lines block new tasks. Follow-ups use the saved repository and base branch. PR comments and reviews use the PR's own repository and branch. To request server setup or cleanup, add a [`tag:` line](#server-managed-task-tags).
+Invalid or repeated `abi-repo:` lines block new tasks. Follow-ups use the saved repository and base branch. PR comments and reviews use the PR's own repository and branch. To request server setup or cleanup, add an [`abi-tag:` line](#server-managed-task-tags).
 
 ## Dispatch a command
 
@@ -81,17 +81,17 @@ For custom API clients, the event ID is the GitHub comment or review ID as a dec
 
 ## Server-managed task tags
 
-A workflow can select one [server-configured tag](server-installation.md#task-tags). It cannot supply scripts or task variables. To override the default on a new issue task, put `tag:` on its own unindented line, with or without `repo:`:
+A workflow can select one [server-configured tag](server-installation.md#task-tags). It cannot supply scripts or task variables. To override the default on a new issue task, put `abi-tag:` on its own unindented line, with or without `abi-repo:`:
 
 ```text
 @abi Add pagination tests
-repo: my-org/backend
-tag: postgres
+abi-repo: my-org/backend
+abi-tag: postgres
 ```
 
-The CLI removes both directives from the agent prompt. Quoted text, code examples and inline mentions of `tag:` do not select a tag. Empty, malformed or repeated `tag:` lines block new tasks. PR comments and reviews treat `tag:` as ordinary text.
+The CLI removes both directives from the agent prompt. Bare `repo:` and `tag:` lines are ordinary text. Quoted text, code examples and inline mentions of `abi-tag:` do not select a tag. Empty, malformed or repeated `abi-tag:` lines block new tasks. PR comments and reviews treat `abi-tag:` as ordinary text.
 
-For new tasks, the CLI uses the first available setting: issue `tag:`, `abi-cli init --tag`, then `ABI_TASK_TAG` from the calling repository's Actions variables. With none set, the task runs no tag commands. Follow-ups on the issue and its linked PR reuse the saved tag.
+For new tasks, the CLI uses the first available setting: issue `abi-tag:`, `abi-cli init --tag`, then `ABI_TASK_TAG` from the calling repository's Actions variables. With none set, the task runs no tag commands. Follow-ups on the issue and its linked PR reuse the saved tag.
 
 `POST /tasks/init` accepts `"tag":"postgres"`. Omit `tag` or use `""` for no tag. Unknown, repeated or null tags return `400`. A disallowed source repository returns `403`. The response contains `task_id`, `created` (true for a new reservation) and the saved `tag` for tagged tasks.
 
@@ -135,7 +135,7 @@ Set `ABI_TASK_TAG` in each calling repository or replace its entry under `env: &
 ABI_TASK_TAG: ${{ github.repository == 'acme/api' && 'postgres' || '' }}
 ```
 
-This defaults to `postgres` only for the caller `acme/api`. An authorized issue author can change the source with `repo:` or override the default tag with `tag:`. To restrict PostgreSQL to the code in `acme/api`, set `repositories: [acme/api]` on the server's `postgres` tag.
+This defaults to `postgres` only for the caller `acme/api`. An authorized issue author can change the source with `abi-repo:` or override the default tag with `abi-tag:`. To restrict PostgreSQL to the code in `acme/api`, set `repositories: [acme/api]` on the server's `postgres` tag.
 
 ## Logs and recovery
 

@@ -675,7 +675,7 @@ func TestIntegrationUnsafeRestartRequiresReconciliation(t *testing.T) {
 
 func TestIntegrationRestartOpenCode(t *testing.T) {
 	var reactions atomic.Int32
-	service := workerFixture(t, controlComment("103", "@abi task-restart Use pagination\nrepo: a/b"), func(w http.ResponseWriter, r *http.Request) bool {
+	service := workerFixture(t, controlComment("103", "@abi task-restart Use pagination\nabi-repo: a/b"), func(w http.ResponseWriter, r *http.Request) bool {
 		if r.URL.Path != "/repos/owner/tracker/issues/comments/103/reactions" {
 			return false
 		}
