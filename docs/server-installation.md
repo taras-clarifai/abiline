@@ -55,6 +55,38 @@ agent opencode models --standalone
 
 Choose a model available to that account and run the [standalone probe](testing.md#test-with-your-existing-opencode-profile) before enabling the service. A login in your host shell does not sign in the service jail. Preserve `/home/abiline/.jai/opencode.home` across upgrades. Abiline stores the session IDs, but OpenCode v2 keeps the provider login and conversations in its own database inside that home.
 
+### Optional: Add OpenCode skills inside jai
+
+Clone [addyosmani/agent-skills](https://github.com/addyosmani/agent-skills) once on the host. The `agent` helper copies the selected files into the jail's persistent home over stdin. The jail needs no access to the clone.
+
+```sh
+git clone https://github.com/addyosmani/agent-skills.git "$HOME/agent-skills"
+```
+
+Choose the [skill directories](https://github.com/addyosmani/agent-skills/tree/0.6.19/skills) after `--` or use `skills/` for the full set. Each install replaces `~/.config/opencode/skills/addyosmani/` inside jai, including any local edits there. Keep your own skills alongside that directory.
+
+```bash
+(
+  set -eo pipefail
+  git -C "$HOME/agent-skills" archive 0.6.19 -- skills/code-review-and-quality skills/test-driven-development |
+    agent bash -ec '
+      mkdir -p "$HOME/.config/opencode/skills"
+      cd "$HOME/.config/opencode/skills"
+      stage=$(mktemp -d .agent-skills.XXXXXXXX)
+      trap "rm -rf -- $stage" EXIT
+      tar -xf - -C "$stage" skills
+      if [ -d addyosmani ]; then mv addyosmani "$stage/old"; fi
+      mv "$stage/skills" addyosmani
+    '
+  agent env OPENCODE_LOG_LEVEL=DEBUG opencode models --standalone --print-logs 2>&1 |
+    grep "skill source loaded.*/opencode/skills"
+)
+```
+
+Look for `code-review-and-quality` and `test-driven-development` in the log. [OpenCode discovers these skills](https://opencode.ai/docs/skills) for every Abiline task and loads their instructions on demand. For example, comment `@abi Use the code-review-and-quality skill to review this PR.` For recurring requests, describe when to use each skill in your repository's `AGENTS.md`.
+
+**To update**, run `git -C "$HOME/agent-skills" fetch --tags origin`, review the [new tag](https://github.com/addyosmani/agent-skills/tags) and rerun the install block with `0.6.19` replaced by that tag. `git archive` reads the tag directly, so you do not need to switch branches. Reinstalling removes obsolete files and any skills you omit from the selection.
+
 ### Optional: Install RTK inside jai
 
 [RTK](https://github.com/rtk-ai/rtk) shortens the output of supported shell commands before OpenCode reads it. Use the `agent` helper above to install RTK alongside OpenCode on the jail's `PATH` and enable its plugin for all tasks. Both tools use the private `opencode.home` and need no extra jai directory grants.
