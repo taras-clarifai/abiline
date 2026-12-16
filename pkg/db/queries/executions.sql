@@ -4,6 +4,9 @@ SELECT e.id, e.task_id, e.receipt, e.message, e.status, e.comment_state,
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id
 WHERE e.target_repository = ? AND e.event_type = ? AND e.event_id = ?;
 
+-- name: CountQueuedExecutions :one
+SELECT count(*) FROM executions WHERE status = 'queued';
+
 -- name: EnqueueExecution :exec
 INSERT INTO executions (
     id, task_id, target_repository, target_type, target_number, event_type,

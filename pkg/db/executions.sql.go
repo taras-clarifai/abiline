@@ -139,6 +139,17 @@ func (q *Queries) ClaimExecution(ctx context.Context, arg ClaimExecutionParams) 
 	return i, err
 }
 
+const countQueuedExecutions = `-- name: CountQueuedExecutions :one
+SELECT count(*) FROM executions WHERE status = 'queued'
+`
+
+func (q *Queries) CountQueuedExecutions(ctx context.Context) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countQueuedExecutions)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const enqueueExecution = `-- name: EnqueueExecution :exec
 INSERT INTO executions (
     id, task_id, target_repository, target_type, target_number, event_type,

@@ -105,6 +105,9 @@ func (s *Service) enqueue(ctx context.Context, q *db.Queries, request common.Sub
 	if err != nil {
 		return reply, false, err
 	}
+	if err := s.requireQueueSpace(ctx, q); err != nil {
+		return reply, false, err
+	}
 	if !task.InitializedAt.Valid {
 		if err := q.CompleteInitialization(ctx, db.CompleteInitializationParams{
 			ID:        task.ID,
@@ -131,6 +134,21 @@ func (s *Service) enqueue(ctx context.Context, q *db.Queries, request common.Sub
 		return reply, false, err
 	}
 	return queuedReceipt(task.ID, id), true, nil
+}
+
+func (s *Service) requireQueueSpace(ctx context.Context, q *db.Queries) error {
+	queued, err := q.CountQueuedExecutions(ctx)
+	if err != nil {
+		return err
+	}
+	limit := s.cfg.Server.MaxQueued
+	if limit == 0 {
+		limit = defaultMaxQueued
+	}
+	if queued >= int64(limit) {
+		return errQueueFull
+	}
+	return nil
 }
 
 func (s *Service) acceptingTask(ctx context.Context, q *db.Queries, request common.SubmitRequest) (db.Task, error) {

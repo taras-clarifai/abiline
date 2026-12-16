@@ -4,6 +4,8 @@ server:
   host: 127.0.0.1
   # Match the port in the client's ABI_SERVER_URL (8765 by default).
   port: 8765
+  # Maximum number of executions waiting to start across all tasks.
+  max_queued: 100
 
 # Limit concurrent executions across tasks; each task still runs serially.
 max_concurrent: 2

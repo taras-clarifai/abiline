@@ -22,12 +22,16 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-const defaultPrompt = "{{ .UserRequest }}\n\n{{ .TaskContext }}"
+const (
+	defaultPrompt    = "{{ .UserRequest }}\n\n{{ .TaskContext }}"
+	defaultMaxQueued = 100
+)
 
 var (
 	errInvalidYAML     = errors.New("configuration must be a single YAML document with known fields")
 	errInvalidAddress  = errors.New("server requires a loopback host and a valid port")
 	errInvalidLimit    = errors.New("concurrency, timeouts and TTL must be positive and within range")
+	errInvalidQueue    = errors.New("server.max_queued must be positive")
 	errInvalidAgent    = errors.New("agent.name is required")
 	errInvalidBot      = errors.New("control_bot must be a bot mention name without @")
 	errOpenCodeCommand = errors.New("invalid or unavailable agent.opencode_command")
@@ -74,8 +78,9 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Host string `yaml:"host"`
-	Port int    `yaml:"port"`
+	Host      string `yaml:"host"`
+	Port      int    `yaml:"port"`
+	MaxQueued int    `yaml:"max_queued"`
 }
 
 type AgentConfig struct {
@@ -176,8 +181,9 @@ func (c *Config) taskTag(name, repository string) (TaskTagConfig, error) {
 func decodeConfig(input io.Reader) (*Config, error) {
 	cfg := Config{
 		Server: ServerConfig{
-			Host: "127.0.0.1",
-			Port: 8765,
+			Host:      "127.0.0.1",
+			Port:      8765,
+			MaxQueued: defaultMaxQueued,
 		},
 		MaxConcurrent: 2,
 		ControlBot:    mention.DefaultBot,
@@ -224,6 +230,9 @@ func LoadConfig(input io.Reader) (*Config, error) {
 	host, err := netip.ParseAddr(cfg.Server.Host)
 	if err != nil || !host.Unmap().IsLoopback() || host.Zone() != "" || cfg.Server.Port < 0 || cfg.Server.Port > 65535 {
 		return nil, errInvalidAddress
+	}
+	if cfg.Server.MaxQueued < 1 {
+		return nil, errInvalidQueue
 	}
 	if cfg.MaxConcurrent < 1 || !validSeconds(cfg.Agent.TimeoutSeconds) ||
 		!validSeconds(cfg.Hooks.TimeoutSeconds) || !validSeconds(cfg.Environment.TTLSeconds) {

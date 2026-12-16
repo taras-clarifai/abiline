@@ -165,7 +165,15 @@ func (s *Service) insertReservation(ctx context.Context, request common.InitRequ
 	}
 	params.TagSetup = len(tag.Setup) != 0
 	params.TagCleanup = len(tag.Cleanup) != 0
-	rows, err := s.store.ReserveTask(ctx, params)
+	var rows int64
+	err = s.store.Transaction(ctx, func(q *db.Queries) error {
+		var err error
+		rows, err = q.ReserveTask(ctx, params)
+		if err != nil || rows == 0 {
+			return err
+		}
+		return s.requireQueueSpace(ctx, q)
+	})
 	if err != nil {
 		return common.InitResponse{}, err
 	}

@@ -29,6 +29,9 @@ func TestLoadConfig(t *testing.T) {
 	if cfg.Address() != "127.0.0.1:8765" || cfg.MaxConcurrent != 2 || cfg.Agent.TimeoutSeconds != 3600 {
 		t.Fatalf("unexpected defaults: %s, %d, %d", cfg.Address(), cfg.MaxConcurrent, cfg.Agent.TimeoutSeconds)
 	}
+	if cfg.Server.MaxQueued != 100 {
+		t.Fatalf("default queue capacity = %d, want 100", cfg.Server.MaxQueued)
+	}
 	if cfg.ControlBot != "abi" {
 		t.Fatalf("default control bot: %q", cfg.ControlBot)
 	}
@@ -40,6 +43,7 @@ func TestLoadConfig(t *testing.T) {
 		t.Fatal("expected direct OpenCode, Git and shell commands and no task tags")
 	}
 	cfg, err = LoadConfig(strings.NewReader(`
+server: {max_queued: 12}
 control_bot: project-assistant
 agent: {opencode_command: [/bin/false, "one argument", --, opencode]}
 workspace: {git_command: [/usr/bin/env, git]}
@@ -51,6 +55,9 @@ task_tags:
 `))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.Server.MaxQueued != 12 {
+		t.Fatalf("configured queue capacity = %d, want 12", cfg.Server.MaxQueued)
 	}
 	if cfg.ControlBot != "project-assistant" {
 		t.Fatalf("configured control bot: %q", cfg.ControlBot)
@@ -92,6 +99,8 @@ task_tags:
 		"environment: {reserved_prefixes: [BOX_]}\nagent: {passthrough_environment: [BOX_CONFIG]}",
 		"agent: {passthrough_environment: [ABI_AGENT_API_KEY]}",
 		"max_concurrent: 0",
+		"server: {max_queued: 0}",
+		"server: {max_queued: -1}",
 		"unknown_field: true",
 		"---\n{}\n---\n{}",
 	} {

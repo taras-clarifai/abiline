@@ -21,7 +21,7 @@ func (transport retryTransport) RoundTrip(req *http.Request) (*http.Response, er
 
 func TestServerRequestRetries(t *testing.T) {
 	const limited = http.StatusTooManyRequests
-	const unavailable = http.StatusServiceUnavailable
+	const full = http.StatusConflict
 	tests := []struct {
 		name       string
 		statuses   []int
@@ -39,13 +39,13 @@ func TestServerRequestRetries(t *testing.T) {
 		},
 		{
 			name:       "does not retry a full queue",
-			statuses:   []int{unavailable},
-			wantStatus: unavailable,
+			statuses:   []int{full},
+			wantStatus: full,
 		},
 		{
 			name:       "stops retrying when the queue is full",
-			statuses:   []int{limited, unavailable},
-			wantStatus: unavailable,
+			statuses:   []int{limited, full},
+			wantStatus: full,
 		},
 		{
 			name:     "cancels the backoff",
@@ -94,11 +94,11 @@ func TestServerRequestRetries(t *testing.T) {
 					calls++
 					return &http.Response{
 						StatusCode: status,
-						Body:       io.NopCloser(strings.NewReader("reply")),
+						Body:       io.NopCloser(strings.NewReader(`{"task_id":"task_42","execution_id":"exec_42","status":"queued"}`)),
 					}, nil
 				})
 
-				reply, err := a.post(ctx, common.EndpointTasks, []byte(body), http.StatusAccepted)
+				err = a.queue(ctx, []byte(body), "task_42")
 				switch {
 				case tt.timeout != 0:
 					if !errors.Is(err, context.DeadlineExceeded) {
@@ -110,8 +110,8 @@ func TestServerRequestRetries(t *testing.T) {
 						t.Errorf("error = %v, want HTTP %d", err, tt.wantStatus)
 					}
 				default:
-					if err != nil || string(reply) != "reply" {
-						t.Errorf("response = %q, error = %v", reply, err)
+					if err != nil {
+						t.Errorf("submission error = %v", err)
 					}
 				}
 				if calls != len(tt.statuses) {

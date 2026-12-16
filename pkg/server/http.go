@@ -29,6 +29,7 @@ var (
 	errNotAllowed     = errors.New("trigger author is not allowed")
 	errNotFound       = errors.New("target or event not found")
 	errConflict       = errors.New("task state conflicts with the request")
+	errQueueFull      = errors.New("task queue is full")
 	errGitHub         = errors.New("GitHub validation unavailable")
 	admissionHash     = maphash.MakeSeed()
 )
@@ -167,6 +168,8 @@ func (s *Service) respondError(w http.ResponseWriter, r *http.Request, err error
 		status, message = http.StatusForbidden, errTagNotAllowed.Error()
 	case errors.Is(err, errNotFound), errors.Is(err, sql.ErrNoRows):
 		status, message = http.StatusNotFound, errNotFound.Error()
+	case errors.Is(err, errQueueFull):
+		status, message = http.StatusConflict, errQueueFull.Error()
 	case errors.Is(err, errConflict), errors.Is(err, errStaleReview),
 		errors.Is(err, errHeadNotWritable), errors.Is(err, errPublicationInvalid):
 		status, message = http.StatusConflict, errConflict.Error()
