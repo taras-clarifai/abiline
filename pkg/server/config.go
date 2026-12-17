@@ -26,7 +26,6 @@ import (
 const (
 	defaultPrompt    = "{{ .UserRequest }}\n\n{{ .TaskContext }}"
 	defaultMaxQueued = 100
-	defaultEffort    = "medium"
 )
 
 var (
@@ -35,7 +34,8 @@ var (
 	errInvalidLimit    = errors.New("concurrency, timeouts and TTL must be positive and within range")
 	errInvalidQueue    = errors.New("server.max_queued must be positive")
 	errInvalidAgent    = errors.New("agent.name is required")
-	errEffortLevels    = errors.New("agent.effort_levels requires easy, medium or hard entries with a model and optional reasoning_level, both without spaces or #")
+	errEffortLevels    = errors.New("agent.effort_levels accepts default, easy and hard entries with a model and optional reasoning_level, both without spaces or #")
+	errDefaultEffort   = errors.New("agent.effort_levels.default is required when configuring effort levels")
 	errInvalidBot      = errors.New("control_bot must be a bot mention name without @")
 	errOpenCodeCommand = errors.New("invalid or unavailable agent.opencode_command")
 	errGitCommand      = errors.New("invalid or unavailable workspace.git_command")
@@ -89,8 +89,6 @@ type ServerConfig struct {
 type AgentConfig struct {
 	Name                   string                       `yaml:"name"`
 	OpenCodeCommand        []string                     `yaml:"opencode_command"`
-	DefaultModel           string                       `yaml:"default_model"`
-	DefaultReasoningLevel  string                       `yaml:"default_reasoning_level"`
 	EffortLevels           map[string]EffortLevelConfig `yaml:"effort_levels"`
 	TimeoutSeconds         int64                        `yaml:"timeout_seconds"`
 	PassthroughEnvironment []string                     `yaml:"passthrough_environment"`
@@ -104,17 +102,14 @@ type EffortLevelConfig struct {
 }
 
 func (a AgentConfig) modelForEffort(effort string) string {
-	if effort == "" {
-		effort = defaultEffort
+	level, ok := a.EffortLevels[effort]
+	if !ok {
+		level = a.EffortLevels[common.DefaultEffort]
 	}
-	model, reasoning := a.DefaultModel, a.DefaultReasoningLevel
-	if level, ok := a.EffortLevels[effort]; ok {
-		model, reasoning = level.Model, level.ReasoningLevel
+	if level.Model != "" && level.ReasoningLevel != "" {
+		return level.Model + "#" + level.ReasoningLevel
 	}
-	if model != "" && reasoning != "" {
-		return model + "#" + reasoning
-	}
-	return model
+	return level.Model
 }
 
 type WorkspaceConfig struct {
@@ -291,6 +286,9 @@ func LoadConfig(input io.Reader) (*Config, error) {
 			strings.ContainsAny(level.Model, invalidChars) || strings.ContainsAny(level.ReasoningLevel, invalidChars) {
 			return nil, errEffortLevels
 		}
+	}
+	if _, ok := cfg.Agent.EffortLevels[common.DefaultEffort]; !ok && len(cfg.Agent.EffortLevels) != 0 {
+		return nil, errDefaultEffort
 	}
 	if !mention.ValidBot(cfg.ControlBot) {
 		return nil, errInvalidBot

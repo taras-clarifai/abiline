@@ -84,11 +84,12 @@ func (s *Service) initTask(w http.ResponseWriter, r *http.Request) {
 		request.InitRequest.Tag = *request.Tag.value
 	}
 	if request.Effort.value != nil {
-		if !common.ValidateEffort(*request.Effort.value) {
-			s.respondError(w, r, reject(errInvalidRequest, "effort must be easy, medium or hard"))
+		effort, ok := common.ParseEffort(*request.Effort.value)
+		if !ok {
+			s.respondError(w, r, reject(errInvalidRequest, "effort must be easy, default or hard"))
 			return
 		}
-		request.InitRequest.Effort = *request.Effort.value
+		request.InitRequest.Effort = effort
 	}
 	reply, err := s.reserve(r.Context(), request.InitRequest)
 	if err != nil {

@@ -26,7 +26,7 @@ var (
 	errIssueSource     = errors.New("issue source must be a GitHub owner/repo")
 	errIssueDirective  = errors.New("use a single abi-repo: owner/repo line to select the issue source")
 	errTagDirective    = errors.New("use a single abi-tag: name line to select the task tag")
-	errEffortDirective = errors.New("use a single abi-effort: line with easy, medium or hard")
+	errEffortDirective = errors.New("use a single abi-effort: line with easy, default or hard")
 	errSubmodules      = errors.New("ABI_SUBMODULES must be true or false")
 	errTaskTag         = errors.New("--tag or ABI_TASK_TAG must be a single valid task tag")
 	errInvalidInit     = errors.New("server returned an invalid init receipt")
@@ -248,10 +248,11 @@ func (d resolvedDispatch) reservation(options initOptions) (common.InitRequest, 
 		tag = directives.Tags[0]
 	}
 	if len(directives.Efforts) != 0 {
-		if len(directives.Efforts) != 1 || !common.ValidateEffort(directives.Efforts[0]) {
+		effort, ok := common.ParseEffort(directives.Efforts[0])
+		if len(directives.Efforts) != 1 || !ok {
 			return request, errEffortDirective
 		}
-		request.Effort = directives.Efforts[0]
+		request.Effort = effort
 	}
 	request.Tag = tag
 	request.NewIssueSource = &common.IssueSource{

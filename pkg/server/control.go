@@ -263,7 +263,7 @@ func (s *Service) taskStatus(ctx context.Context, target common.Target) (string,
 	text := fmt.Sprintf("Task `%s` | Lifecycle: %s | Age: %s", task.ID, task.Lifecycle,
 		time.Since(time.Unix(task.CreatedAt, 0)).Truncate(time.Second))
 	if task.Effort == "" {
-		text += " | Effort: " + defaultEffort
+		text += " | Effort: " + common.DefaultEffort
 	}
 	if execution.ID == "" {
 		return text + "\n\nAwaiting submission. OpenCode: inactive.", nil

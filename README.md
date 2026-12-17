@@ -8,7 +8,7 @@ Start with a comment on an issue:
 
 > @abi Add pagination to the users endpoint and update the API docs.
 
-Or put `@abi task-start` on its own line in the description when opening a new issue. The rest of the description is the request. You can also specify a [code repository](docs/github-workflows.md#use-a-separate-code-repository) with `abi-repo:`, a [task tag](docs/github-workflows.md#server-managed-task-tags) with `abi-tag:` and an [effort level](docs/github-workflows.md#choose-an-effort-level) with `abi-effort: easy`, `medium` (default) or `hard`.
+Or put `@abi task-start` on its own line in the description when opening a new issue. The rest of the description is the request. You can also specify a [code repository](docs/github-workflows.md#use-a-separate-code-repository) with `abi-repo:`, a [task tag](docs/github-workflows.md#server-managed-task-tags) with `abi-tag:` and an [effort level](docs/github-workflows.md#choose-an-effort-level) with `abi-effort: easy`, `default` or `hard`. Omit `abi-effort:` to use `default`.
 
 Abiline runs OpenCode on your server, posts a result on the issue and opens a draft pull request if there are changes. Review the diff and ask for a follow-up on the PR:
 

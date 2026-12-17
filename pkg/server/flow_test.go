@@ -833,7 +833,11 @@ func workerFixture(t *testing.T, extraHandlers ...func(http.ResponseWriter, *htt
 	service.cfg.Hooks.Command = []string{"/bin/sh", "-s"}
 	service.cfg.Hooks.TimeoutSeconds = 3
 	service.cfg.Agent.TimeoutSeconds = 5
-	service.cfg.Agent.DefaultModel = "openai/gpt-6-luna"
+	service.cfg.Agent.EffortLevels = map[string]EffortLevelConfig{
+		"default": {
+			Model: "openai/gpt-6-luna",
+		},
+	}
 	service.cfg.IssueTemplate = template.Must(template.New("issue").Parse(defaultPrompt))
 	service.cfg.PRTemplate = service.cfg.IssueTemplate
 	remote := localRepository(t)
@@ -848,6 +852,7 @@ func TestIntegrationTaskEffort(t *testing.T) {
 	}{
 		{"", "provider/standard#low"},
 		{"easy", "provider/small"},
+		{"default", "provider/standard#low"},
 		{"medium", "provider/standard#low"},
 		{"hard", "provider/standard#high"},
 	} {
@@ -858,7 +863,7 @@ func TestIntegrationTaskEffort(t *testing.T) {
 				"easy": {
 					Model: "provider/small",
 				},
-				"medium": {
+				"default": {
 					Model:          "provider/standard",
 					ReasoningLevel: "low",
 				},

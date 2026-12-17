@@ -41,7 +41,7 @@ printf '%s' 'Reply only OK. Do not use any tools.' |
     --format json --model "$ABILINE_LIVE_MODEL"
 ```
 
-Look for `text` and `step_finish`, no `error`, and exit status zero. The example requires OpenAI access in the jail. For another authorized model, substitute its exact `provider/model` ID before the probe. Live calls may incur charges. `ABILINE_LIVE_MODEL` selects the test model only; set `agent.default_model` separately in the installed YAML.
+Look for `text` and `step_finish`, no `error`, and exit status zero. The example requires OpenAI access in the jail. For another authorized model, substitute its exact `provider/model` ID before the probe. Live calls may incur charges. `ABILINE_LIVE_MODEL` selects the test model only; set `agent.effort_levels.default.model` separately in the installed YAML.
 
 ```sh
 make test-live-opencode

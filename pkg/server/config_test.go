@@ -42,14 +42,29 @@ func TestLoadConfig(t *testing.T) {
 		!slices.Equal(cfg.Hooks.Command, []string{"/bin/sh", "-s"}) || len(cfg.TaskTags) != 0 {
 		t.Fatal("expected direct OpenCode, Git and shell commands and no task tags")
 	}
+	if got := cfg.Agent.modelForEffort(""); got != "" {
+		t.Fatalf("model without effort configuration = %q, want OpenCode's default", got)
+	}
+
+	cfg, err = LoadConfig(strings.NewReader("agent: {effort_levels: {default: {model: provider/standard, reasoning_level: low}}}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, effort := range []string{"", "easy", "default", "hard"} {
+		if got := cfg.Agent.modelForEffort(effort); got != "provider/standard#low" {
+			t.Errorf("model for effort %q = %q, want provider/standard#low", effort, got)
+		}
+	}
+
 	cfg, err = LoadConfig(strings.NewReader(`
 server: {max_queued: 12}
 control_bot: project-assistant
 agent:
   opencode_command: [/bin/false, "one argument", --, opencode]
-  default_model: provider/standard
-  default_reasoning_level: low
   effort_levels:
+    default:
+      model: provider/standard
+      reasoning_level: low
     easy:
       model: provider/small
     hard:
@@ -93,12 +108,16 @@ task_tags:
 		"agent: {opencode_command: []}",
 		"agent: {opencode_command: [tools/opencode]}",
 		"agent: {opencode_command: [missing]}",
-		"agent: {effort_levels: {high: {model: provider/large}}}",
-		"agent: {effort_levels: {easy: {model: ''}}}",
-		"agent: {effort_levels: {hard: {reasoning_level: high}}}",
-		"agent: {effort_levels: {easy: {model: provider/small#low}}}",
-		"agent: {effort_levels: {hard: {model: provider/large, reasoning_level: 'high#low'}}}",
-		"agent: {effort_levels: {hard: {model: provider/large, reasoning_level: 'very high'}}}",
+		"agent: {default_model: provider/standard}",
+		"agent: {default_reasoning_level: low}",
+		"agent: {effort_levels: {default: {model: provider/standard}, medium: {model: provider/other}}}",
+		"agent: {effort_levels: {default: {model: provider/standard}, high: {model: provider/large}}}",
+		"agent: {effort_levels: {easy: {model: provider/small}}}",
+		"agent: {effort_levels: {default: {model: ''}}}",
+		"agent: {effort_levels: {default: {reasoning_level: high}}}",
+		"agent: {effort_levels: {default: {model: provider/small#low}}}",
+		"agent: {effort_levels: {default: {model: provider/large, reasoning_level: 'high#low'}}}",
+		"agent: {effort_levels: {default: {model: provider/large, reasoning_level: 'very high'}}}",
 		`agent: {opencode_command: [opencode, "arg\0"]}`,
 		"workspace: {git_command: []}",
 		"hooks: {command: [missing]}",

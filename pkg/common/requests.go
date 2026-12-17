@@ -30,8 +30,17 @@ type InitRequest struct {
 	Effort         string       `json:"effort,omitempty"`
 }
 
+const DefaultEffort = "default"
+
 func ValidateEffort(effort string) bool {
-	return effort == "easy" || effort == "medium" || effort == "hard"
+	return effort == "easy" || effort == DefaultEffort || effort == "hard"
+}
+
+func ParseEffort(effort string) (string, bool) {
+	if effort == "medium" {
+		effort = DefaultEffort
+	}
+	return effort, ValidateEffort(effort)
 }
 
 type InitResponse struct {

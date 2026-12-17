@@ -312,12 +312,19 @@ func TestIssueDispatch(t *testing.T) {
 			created: true,
 		},
 		{
+			name:    "legacy effort selects default",
+			body:    command + "\nabi-effort: medium",
+			source:  `,"new_issue_source":{"repository":"owner/repo","base_branch":""}`,
+			effort:  "default",
+			created: true,
+		},
+		{
 			name:    "comment overrides configured tag and repository",
-			body:    "@abi\r\nabi-tag:  db-v2  \r\nabi-effort: medium  \r\nabi-repo: Org/Backend\r\nfix pagination",
+			body:    "@abi\r\nabi-tag:  db-v2  \r\nabi-effort: default  \r\nabi-repo: Org/Backend\r\nfix pagination",
 			source:  `,"new_issue_source":{"repository":"Org/Backend","base_branch":"stable"}`,
 			args:    []string{"--tag", "cache", "--source", "owner/default", "--base", "stable"},
 			tag:     "db-v2",
-			effort:  "medium",
+			effort:  "default",
 			created: true,
 		},
 		{
