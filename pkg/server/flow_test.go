@@ -1050,7 +1050,7 @@ func testDraftPublication(t *testing.T, mode string) {
 func TestIntegrationReservePullRequest(t *testing.T) {
 	var sha, review string
 	var superseded, protected atomic.Bool
-	var reactions, comments atomic.Int32
+	var reactions, comments, branchChecks atomic.Int32
 	service := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
 		switch r.URL.Path {
 		case "/repos/owner/backend/issues/comments/200/reactions":
@@ -1075,6 +1075,7 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 		case "/repos/owner/backend":
 			fmt.Fprint(w, `{"full_name":"owner/backend","default_branch":"main","permissions":{"push":true}}`)
 		case "/repos/owner/backend/branches/topic":
+			branchChecks.Add(1)
 			fmt.Fprintf(w, `{"name":"topic","commit":{"sha":%q},"protected":%t}`, sha, protected.Load())
 		case "/repos/owner/backend/pulls/12/reviews/300":
 			fmt.Fprint(w, review)
@@ -1106,13 +1107,15 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 	if output, err := exec.CommandContext(ctx, "git", "-C", remote, "branch", "topic", "main").CombinedOutput(); err != nil {
 		t.Fatalf("create PR head: %s (%v)", output, err)
 	}
-	head, err := exec.CommandContext(ctx, "git", "-C", remote, "rev-parse", "refs/heads/topic").Output()
-	if err != nil {
-		t.Fatal(err)
+	readHead := func() string {
+		t.Helper()
+		head, err := exec.CommandContext(ctx, "git", "-C", remote, "rev-parse", "refs/heads/topic").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(head))
 	}
-	sha = strings.TrimSpace(string(head))
-	review = fmt.Sprintf(`{"id":300,"user":{"login":"maintainer","id":9},"state":"CHANGES_REQUESTED",
-		"commit_id":%q,"submitted_at":"2026-01-01T00:00:00Z"}`, sha)
+	sha = readHead()
 	handler := service.routes()
 	request := `{"target":{"repository":"owner/backend","type":"pull_request","number":12},
 		"source":{"repository":"ignore/this","base_branch":"other"},
@@ -1160,15 +1163,30 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 		t.Fatalf("existing PR with protected head resolved: %d %s", response.Code, response.Body)
 	}
 	protected.Store(false)
+	// Advance the standalone PR before the worker creates its first workspace.
+	fixtureGit(t, remote, "checkout", "topic")
+	if err := os.WriteFile(filepath.Join(remote, "README"), []byte("external\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-am", "External update")
+	fixtureGit(t, remote, "checkout", "main")
+	sha = readHead()
+	review = fmt.Sprintf(`{"id":300,"user":{"login":"maintainer","id":9},"state":"CHANGES_REQUESTED",
+		"commit_id":%q,"submitted_at":"2026-01-01T00:00:00Z"}`, sha)
 	feedback := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/backend","type":"pull_request","number":12},
 		"event":{"type":"pull_request_review","id":"300","head_sha":%q},"message":"address review feedback"}`, task.ID, sha)
+	stale := strings.Replace(feedback, sha, task.PublishedSha, 1)
+	if response := post(handler, "/tasks", "key", stale); response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "review does not match") {
+		t.Fatalf("stale review: %d %s", response.Code, response.Body)
+	}
 	if response := post(handler, "/tasks", "key", feedback); response.Code != 202 {
 		t.Fatalf("current review did not queue: %d %s", response.Code, response.Body)
 	}
 	if reactions.Load() != 1 || comments.Load() != 2 {
 		t.Fatalf("after review: got %d reactions and %d acknowledgments", reactions.Load(), comments.Load())
 	}
-	for _, script := range []string{":", "echo changed > README"} {
+	for i, script := range []string{`test "$(cat README)" = external`, "echo changed > README"} {
+		branchChecks.Store(0)
 		setAgentScript(t, service, script)
 		claim, err := service.claim(ctx)
 		if err != nil {
@@ -1177,11 +1195,20 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 		if err := service.execute(ctx, claim.ID); err != nil {
 			t.Fatal(err)
 		}
-		if script != ":" {
-			prepared, err := service.store.GetExecutionByID(ctx, claim.ID)
-			if err != nil || prepared.Status != "publishing" {
-				t.Fatalf("review was not staged for publication: %q, %v", prepared.Status, err)
+		prepared, err := service.store.GetExecutionByID(ctx, claim.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			stored, err := service.store.GetTaskByID(ctx, task.ID)
+			if err != nil || prepared.Status != "succeeded" || stored.ExpectedSha != sha || stored.PublishedSha != sha {
+				t.Fatalf("first run after push: status=%q expected=%q published=%q, %v", prepared.Status, stored.ExpectedSha, stored.PublishedSha, err)
 			}
+			if got := branchChecks.Load(); got != 1 {
+				t.Fatalf("checked branch protection %d times, want once", got)
+			}
+		} else if prepared.Status != "publishing" {
+			t.Fatalf("review was not staged for publication: %q", prepared.Status)
 		}
 	}
 	superseded.Store(true)

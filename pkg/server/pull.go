@@ -164,19 +164,27 @@ func (s *Service) verifyTaskTarget(ctx context.Context, task db.Task) (string, e
 	return s.verifyTaskPull(ctx, task)
 }
 
-func (s *Service) verifyTaskPull(ctx context.Context, task db.Task) (string, error) {
+func (s *Service) currentTaskHead(ctx context.Context, task db.Task) (*github.PullRequestBranch, error) {
 	if !task.PullNumber.Valid {
-		return "", nil
+		return nil, nil
 	}
 	pull, err := s.getPull(ctx, task.SourceRepository, int(task.PullNumber.Int64))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if err := s.verifyCurrentPull(ctx, task, pull); err != nil {
+		return nil, err
+	}
+	return pull.GetHead(), nil
+}
+
+func (s *Service) verifyTaskPull(ctx context.Context, task db.Task) (string, error) {
+	head, err := s.currentTaskHead(ctx, task)
+	if err != nil || head == nil {
 		return "", err
 	}
-	if err := s.verifyWritableHead(ctx, task.SourceRepository, pull.GetHead()); err != nil {
+	if err := s.verifyWritableHead(ctx, task.SourceRepository, head); err != nil {
 		return "", err
 	}
-	return pull.GetHead().GetSHA(), nil
+	return head.GetSHA(), nil
 }

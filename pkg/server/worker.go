@@ -511,10 +511,11 @@ func (s *Service) prepare(ctx context.Context, id string) (runner.Workspace, db.
 		return space, task, err
 	}
 	// A standalone PR may have moved while its first execution waited in the queue.
-	head, err := s.verifyTaskPull(ctx, task)
+	branch, err := s.currentTaskHead(ctx, task)
 	if err != nil {
 		return space, task, err
 	}
+	head := branch.GetSHA()
 	refresh := head != "" && head != task.PublishedSha
 	if refresh {
 		space.Expected, space.Published = head, head
