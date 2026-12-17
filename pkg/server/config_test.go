@@ -45,7 +45,13 @@ func TestLoadConfig(t *testing.T) {
 	cfg, err = LoadConfig(strings.NewReader(`
 server: {max_queued: 12}
 control_bot: project-assistant
-agent: {opencode_command: [/bin/false, "one argument", --, opencode]}
+agent:
+  opencode_command: [/bin/false, "one argument", --, opencode]
+  default_model: provider/standard
+  default_reasoning_level: low
+  effort_models:
+    easy: provider/small
+    hard: provider/large#high
 workspace: {git_command: [/usr/bin/env, git]}
 environment: {publishable_names: [CI_DATABASE_MODE, NODE_VERSION]}
 hooks: {command: [/bin/bash, -s]}
@@ -61,6 +67,10 @@ task_tags:
 	}
 	if cfg.ControlBot != "project-assistant" {
 		t.Fatalf("configured control bot: %q", cfg.ControlBot)
+	}
+	if cfg.Agent.modelForEffort("") != "provider/standard#low" || cfg.Agent.modelForEffort("easy") != "provider/small" ||
+		cfg.Agent.modelForEffort("hard") != "provider/large#high" {
+		t.Fatal("expected only unconfigured levels to use the default model and reasoning level")
 	}
 	if !slices.Equal(cfg.Agent.OpenCodeCommand, []string{"/bin/false", "one argument", "--", "opencode"}) ||
 		!slices.Equal(cfg.Workspace.GitCommand, []string{"/usr/bin/env", "git"}) ||
@@ -80,6 +90,8 @@ task_tags:
 		"agent: {opencode_command: []}",
 		"agent: {opencode_command: [tools/opencode]}",
 		"agent: {opencode_command: [missing]}",
+		"agent: {effort_models: {high: provider/large}}",
+		"agent: {effort_models: {easy: ''}}",
 		`agent: {opencode_command: [opencode, "arg\0"]}`,
 		"workspace: {git_command: []}",
 		"hooks: {command: [missing]}",

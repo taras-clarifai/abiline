@@ -18,9 +18,10 @@ Add pagination to the users endpoint and test the last page.
 @abi task-start
 abi-repo: my-org/backend
 abi-tag: postgres
+abi-effort: hard
 ```
 
-The CLI uses the description as the request after removing the trigger and optional `abi-repo:` and `abi-tag:` lines. If no request text remains, it uses the issue title. Include exactly one trigger line. Matching ignores case and surrounding whitespace. Quotes, code examples, hidden HTML and lines with extra text do not trigger work.
+The CLI uses the description as the request after removing the trigger and optional `abi-repo:`, `abi-tag:` and `abi-effort:` lines. If no request text remains, it uses the issue title. Include exactly one trigger line. Matching ignores case and surrounding whitespace. Quotes, code examples, hidden HTML and lines with extra text do not trigger work.
 
 Only opening the issue triggers this command. To start work on an existing issue, post a new `@abi` comment. Update the server, `abi-cli` and the issue workflow together. If you customize the mention, match `--bot` to the server's `control_bot` and update the workflow filter.
 
@@ -28,7 +29,7 @@ Only opening the issue triggers this command. To start work on an existing issue
 
 Task controls require the `task-` prefix. Unprefixed mentions such as `@abi finish` are ordinary work requests.
 
-Post `@abi task-status` on the issue or PR to see the task ID, lifecycle, age, active or most recent execution, elapsed time since submission and whether OpenCode is running. The reply goes to the thread where you asked. An untracked thread gets a no-task reply.
+Post `@abi task-status` on the issue or PR to see the task ID, lifecycle, age, active or most recent execution, elapsed time since submission and whether OpenCode is running. The reply includes `Effort: medium` only if you omitted [the effort level](#choose-an-effort-level). The reply goes to the thread where you asked. An untracked thread gets a no-task reply.
 
 Post `@abi task-stop` (also `@abi task-cancel` or `@abi task-abort`) to cancel the current OpenCode run. This leaves the task open and any queued follow-ups in place.
 
@@ -82,6 +83,19 @@ The CLI removes the `abi-repo:` line from the prompt. The server verifies the re
 In this example, commit `AGENTS.md` to the root of `my-org/backend`. OpenCode reads the same [project instructions](client-installation.md#project-instructions) for issue requests and PR follow-ups.
 
 Invalid or repeated `abi-repo:` lines block new tasks. Follow-ups use the saved repository and base branch. PR comments and reviews use the PR's own repository and branch. To request server setup or cleanup, add an [`abi-tag:` line](#server-managed-task-tags).
+
+## Choose an effort level
+
+Put `abi-effort:` on its own unindented line in the issue description or comment that starts the task. Choose `easy`, `medium` (default) or `hard` to select a [server-configured model](server-installation.md#effort-models).
+
+```text
+@abi Find the cause of the intermittent test failure and fix it.
+abi-effort: hard
+```
+
+The CLI removes the directive from the request. Empty, unknown or repeated levels block new tasks. Follow-ups and restarts reuse the original level, including on the linked PR. PR comments and reviews treat `abi-effort:` as ordinary text.
+
+Custom clients can send `"effort":"hard"` on `POST /tasks/init`. Omit `effort` for the default. Invalid, repeated or null values return `400`.
 
 ## Dispatch a command
 

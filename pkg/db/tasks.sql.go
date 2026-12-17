@@ -103,7 +103,7 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort
 FROM tasks WHERE id = ?
 `
 
@@ -147,6 +147,7 @@ func (q *Queries) GetTaskByID(ctx context.Context, id string) (Task, error) {
 		&i.Tag,
 		&i.TagSetup,
 		&i.TagCleanup,
+		&i.Effort,
 	)
 	return i, err
 }
@@ -157,7 +158,7 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort
 FROM tasks
 WHERE origin_repository = ? AND origin_type = ? AND origin_number = ?
 `
@@ -208,6 +209,7 @@ func (q *Queries) GetTaskByOrigin(ctx context.Context, arg GetTaskByOriginParams
 		&i.Tag,
 		&i.TagSetup,
 		&i.TagCleanup,
+		&i.Effort,
 	)
 	return i, err
 }
@@ -218,7 +220,7 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort
 FROM tasks WHERE source_repository = ? AND pull_number = ?
 `
 
@@ -267,6 +269,7 @@ func (q *Queries) GetTaskByPull(ctx context.Context, arg GetTaskByPullParams) (T
 		&i.Tag,
 		&i.TagSetup,
 		&i.TagCleanup,
+		&i.Effort,
 	)
 	return i, err
 }
@@ -574,8 +577,8 @@ const reserveTask = `-- name: ReserveTask :execrows
 INSERT INTO tasks (
     id, origin_type, origin_repository, origin_number,
     source_repository, base_branch, initial_event_type, initial_event_id, expires_at,
-    branch, pull_number, expected_sha, published_sha, submodules, tag, tag_setup, tag_cleanup
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    branch, pull_number, expected_sha, published_sha, submodules, tag, tag_setup, tag_cleanup, effort
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT DO NOTHING
 `
 
@@ -597,6 +600,7 @@ type ReserveTaskParams struct {
 	Tag              string
 	TagSetup         bool
 	TagCleanup       bool
+	Effort           string
 }
 
 func (q *Queries) ReserveTask(ctx context.Context, arg ReserveTaskParams) (int64, error) {
@@ -618,6 +622,7 @@ func (q *Queries) ReserveTask(ctx context.Context, arg ReserveTaskParams) (int64
 		arg.Tag,
 		arg.TagSetup,
 		arg.TagCleanup,
+		arg.Effort,
 	)
 	if err != nil {
 		return 0, err

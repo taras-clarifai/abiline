@@ -39,6 +39,12 @@ const initIssue = `{"target":{"repository":"Owner/Tracker","type":"issue","numbe
 
 func TestIntegrationReserveIssue(t *testing.T) {
 	handler, store := issueFixture(t, []string{"maintainer"})
+	for _, invalid := range []string{`""`, `"provider/model"`, `null`, `["hard"]`, `"easy","effort":"hard"`} {
+		body := strings.Replace(initIssue, "{", `{"effort":`+invalid+`,`, 1)
+		if reply := post(handler, "/tasks/init", "key", body); reply.Code != http.StatusBadRequest {
+			t.Fatalf("init with effort %s: %d", invalid, reply.Code)
+		}
+	}
 	for _, check := range []struct {
 		body string
 		key  string
@@ -104,7 +110,7 @@ func TestIntegrationReserveIssue(t *testing.T) {
 
 func TestIntegrationIssueOpened(t *testing.T) {
 	const issue = `{"id":9007199254740993,"number":42,"state":"open","user":{"login":"Maintainer"},
-		"title":"Fix API","body":"abi-repo: owner/backend\nFix pagination\n@abi task-start\nAdd tests\nabi-tag: db"}`
+		"title":"Fix API","body":"abi-repo: owner/backend\nFix pagination\n@abi task-start\nAdd tests\nabi-tag: db\nabi-effort: hard"}`
 	var reactions atomic.Int32
 	service, store, _ := newIssueFixture(t, []string{"maintainer"}, func(w http.ResponseWriter, r *http.Request) bool {
 		switch r.URL.Path {
@@ -184,9 +190,9 @@ func TestIntegrationIssueOpened(t *testing.T) {
 		t.Fatal(err)
 	}
 	task, err := store.GetTaskByID(t.Context(), claim.TaskID)
-	if err != nil || task.SourceRepository != "owner/backend" || task.Tag != "db" ||
+	if err != nil || task.SourceRepository != "owner/backend" || task.Tag != "db" || task.Effort != "hard" ||
 		task.InitialEventType != "issue_opened" || task.InitialEventID != "9007199254740993" {
-		t.Fatalf("unexpected issue reservation: %s %s %s %s (%v)", task.SourceRepository, task.Tag, task.InitialEventType, task.InitialEventID, err)
+		t.Fatalf("unexpected issue reservation: %s %s %s %s %s (%v)", task.SourceRepository, task.Tag, task.Effort, task.InitialEventType, task.InitialEventID, err)
 	}
 	execution, err := store.GetExecutionByID(t.Context(), claim.ID)
 	if err != nil {
@@ -833,6 +839,46 @@ func workerFixture(t *testing.T, extraHandlers ...func(http.ResponseWriter, *htt
 	remote := localRepository(t)
 	service.remoteURL = func(string) string { return remote }
 	return service
+}
+
+func TestIntegrationTaskEffort(t *testing.T) {
+	for _, tt := range []struct {
+		effort string
+		model  string
+	}{
+		{"", "provider/standard"},
+		{"easy", "provider/small"},
+		{"medium", "provider/standard"},
+		{"hard", "provider/large#high"},
+	} {
+		t.Run(tt.effort, func(t *testing.T) {
+			var reply atomic.Value
+			service := workerFixture(t, controlComment("103", "@abi task-status"), captureControlReply(t, &reply))
+			service.cfg.Agent.EffortModels = map[string]string{
+				"easy":   "provider/small",
+				"medium": "provider/standard",
+				"hard":   "provider/large#high",
+			}
+			setAgentScript(t, service, `[ "$7" = --model ] && [ "$8" = "`+tt.model+`" ] || exit 1`)
+			if tt.effort != "" {
+				body := strings.Replace(initIssue, "{", `{"effort":"`+tt.effort+`",`, 1)
+				if got := post(service.Handler(), "/tasks/init", "key", body); got.Code != http.StatusOK {
+					t.Fatalf("init: %d %s", got.Code, got.Body)
+				}
+				reopenFixture(t, service)
+			}
+			execution := executeIssueFixture(t, service)
+			if execution.Status != "succeeded" {
+				t.Fatalf("expected OpenCode model %s, execution %s", tt.model, execution.Status)
+			}
+			got := post(service.Handler(), "/tasks/control", "key", issueStatus)
+			text, _ := reply.Load().(string)
+			if got.Code != http.StatusNoContent || !strings.Contains(text, execution.ID) ||
+				strings.Contains(text, "Effort:") != (tt.effort == "") {
+				t.Fatalf("status: %d %q", got.Code, text)
+			}
+		})
+	}
 }
 
 func TestIntegrationRunIssueFollowup(t *testing.T) {

@@ -11,8 +11,9 @@ import (
 const DefaultBot = "abi"
 
 type Directives struct {
-	Repos []string
-	Tags  []string
+	Repos   []string
+	Tags    []string
+	Efforts []string
 }
 
 type issueMode int
@@ -89,7 +90,7 @@ func Parse(body, bot string, issue bool) (control, message string, directives Di
 		return control, "", directives
 	}
 	message = afterMention(PlainText(body), bot)
-	if issue && message != "" && (strings.Contains(body, "\nabi-repo:") || strings.Contains(body, "\nabi-tag:")) {
+	if issue && message != "" && strings.Contains(body, "\nabi-") {
 		text, parsed, _ := splitIssueLines(body, bot, issueComment)
 		directives = parsed
 		message = afterMention(text, bot)
@@ -118,6 +119,8 @@ func splitIssueLines(body, bot string, mode issueMode) (string, Directives, bool
 			directives.Repos = append(directives.Repos, PlainText(value))
 		case ok && key == "abi-tag":
 			directives.Tags = append(directives.Tags, PlainText(value))
+		case ok && key == "abi-effort":
+			directives.Efforts = append(directives.Efforts, PlainText(value))
 		case mode == issueDescription && taskCommand(line, bot) == "start":
 			starts++
 		default:

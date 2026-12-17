@@ -27,6 +27,11 @@ type InitRequest struct {
 	Event          TriggerEvent `json:"event"`
 	Submodules     bool         `json:"submodules,omitempty"`
 	Tag            string       `json:"tag,omitempty"`
+	Effort         string       `json:"effort,omitempty"`
+}
+
+func ValidateEffort(effort string) bool {
+	return effort == "easy" || effort == "medium" || effort == "hard"
 }
 
 type InitResponse struct {

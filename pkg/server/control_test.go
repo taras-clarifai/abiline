@@ -288,7 +288,7 @@ func TestIntegrationStatusControl(t *testing.T) {
 		t.Fatalf("status: %d %s", got.Code, got.Body)
 	}
 	text := last.Load().(string)
-	for _, want := range []string{id, "open", "queued", "Elapsed", "OpenCode: inactive", "<!-- abiline:status -->"} {
+	for _, want := range []string{id, "open", "Effort: medium", "queued", "Elapsed", "OpenCode: inactive", "<!-- abiline:status -->"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q in %q", want, text)
 		}

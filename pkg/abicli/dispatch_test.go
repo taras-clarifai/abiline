@@ -39,11 +39,11 @@ func TestNewReservationRejectsMismatchedTag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	options := initOptions{
-		statePath: filepath.Join(t.TempDir(), "state.json"),
-		tag:       "db",
+	reservation := common.InitRequest{
+		Tag: "db",
 	}
-	if err := client.reserve(t.Context(), options, common.SubmitRequest{}, nil); !errors.Is(err, errInvalidInit) {
+	state := filepath.Join(t.TempDir(), "state.json")
+	if err := client.reserve(t.Context(), state, common.SubmitRequest{}, reservation); !errors.Is(err, errInvalidInit) {
 		t.Fatalf("mismatched tag on new task: %v", err)
 	}
 }
@@ -281,6 +281,7 @@ func TestIssueDispatch(t *testing.T) {
 		source  string
 		args    []string
 		tag     string
+		effort  string
 		created bool
 	}{
 		{
@@ -304,11 +305,19 @@ func TestIssueDispatch(t *testing.T) {
 			created: true,
 		},
 		{
+			name:    "comment selects effort",
+			body:    command + "\nabi-effort: easy",
+			source:  `,"new_issue_source":{"repository":"owner/repo","base_branch":""}`,
+			effort:  "easy",
+			created: true,
+		},
+		{
 			name:    "comment overrides configured tag and repository",
-			body:    "@abi\r\nabi-tag:  db-v2  \r\nabi-repo: Org/Backend\r\nfix pagination",
+			body:    "@abi\r\nabi-tag:  db-v2  \r\nabi-effort: medium  \r\nabi-repo: Org/Backend\r\nfix pagination",
 			source:  `,"new_issue_source":{"repository":"Org/Backend","base_branch":"stable"}`,
 			args:    []string{"--tag", "cache", "--source", "owner/default", "--base", "stable"},
 			tag:     "db-v2",
+			effort:  "medium",
 			created: true,
 		},
 		{
@@ -358,6 +367,9 @@ func TestIssueDispatch(t *testing.T) {
 						`,"event":{"type":"issue_comment","id":"9007199254740993"}`
 					if tt.created && tt.tag != "" {
 						want += `,"tag":"` + tt.tag + `"`
+					}
+					if tt.effort != "" {
+						want += `,"effort":"` + tt.effort + `"`
 					}
 					want += "}"
 					if string(body) != want || r.Header.Get("Authorization") != "Bearer test-key" {
@@ -485,6 +497,7 @@ func TestNewIssueRejectsInvalidDirective(t *testing.T) {
 	for _, directive := range []string{
 		"abi-repo:", "abi-repo: org/..", "abi-repo: org/code\nabi-repo: org/other",
 		"abi-tag:", "abi-tag: ../db", "abi-tag: db,cache", "abi-tag: db\nabi-tag: db", "abi-tag: db\nabi-repo: org/code\nabi-tag: cache",
+		"abi-effort:", "abi-effort: high", "abi-effort: easy\nabi-effort: hard",
 	} {
 		t.Run(directive, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -513,6 +526,8 @@ func TestNewIssueRejectsInvalidDirective(t *testing.T) {
 			want := "abi-repo: owner/repo"
 			if strings.HasPrefix(directive, "abi-tag:") {
 				want = "abi-tag: name"
+			} else if strings.HasPrefix(directive, "abi-effort:") {
+				want = "abi-effort:"
 			}
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("init error = %v; want an error naming %q", err, want)
@@ -537,8 +552,8 @@ func TestIssueDirectivesRequireStandalonePlainText(t *testing.T) {
 			message: "keep these fields\nrepo: org/repo\ntag: db",
 		},
 		{
-			body:    "@abi show this example\n\n```yaml\nabi-repo: org/repo\nabi-tag: db\n```",
-			message: "show this example\n\n```yaml\nabi-repo: org/repo\nabi-tag: db\n```",
+			body:    "@abi show this example\n\n```yaml\nabi-repo: org/repo\nabi-tag: db\nabi-effort: hard\n```",
+			message: "show this example\n\n```yaml\nabi-repo: org/repo\nabi-tag: db\nabi-effort: hard\n```",
 		},
 		{
 			body:    "@abi document `config\nabi-repo: org/repo\nabi-tag: db\n`",

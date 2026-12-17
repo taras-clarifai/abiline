@@ -195,10 +195,7 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 	if err := s.hook(ctx, space, task.ID, "before_run", s.cfg.Hooks.BeforeRun, environment); err != nil {
 		return outcome, err
 	}
-	model := s.cfg.Agent.DefaultModel
-	if model != "" && s.cfg.Agent.DefaultReasoningLevel != "" {
-		model += "#" + s.cfg.Agent.DefaultReasoningLevel
-	}
+	model := s.cfg.Agent.modelForEffort(task.Effort)
 	run, err := s.startRun(ctx, task.ID, execution.ID)
 	if err != nil {
 		return outcome, err

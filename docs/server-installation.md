@@ -113,7 +113,7 @@ sudoedit /etc/abiline/abiline.yaml
 In the [annotated YAML](abiline.yaml):
 
 - Replace `your-github-login` in `allowed_usernames` with the GitHub accounts allowed to request work. The server checks authors across all repositories, ignoring case. An empty or omitted list allows any verified author.
-- Set `agent.default_model` to the model you selected, or omit it to use OpenCode's default.
+- Set `agent.default_model` to the model you selected, or omit it to use OpenCode's default. Optionally select [different models by effort](#effort-models).
 - Keep `JAI_` reserved and the strict launchers in place. Do not grant the jails access to the state root, worktree parent or other homes. Strict mode does not restrict networking.
 - Configure [task tags](#task-tags) for projects that need setup or cleanup. Untagged tasks run neither command.
 
@@ -161,6 +161,20 @@ sudo journalctl -u abiline.service -b -n 30 --no-pager
 ```
 
 Expect `active (running)`, `systemd restart recovery enabled`, `listening` and HTTP `401` without a key. Run the [jail checks](testing.md#test-all-four-jails) as the service user, then continue with [client installation](client-installation.md).
+
+## Effort models
+
+Map [issue effort levels](github-workflows.md#choose-an-effort-level) to OpenCode model IDs under `agent.effort_models`. Replace these examples with models available to the service account:
+
+```yaml
+agent:
+  effort_models:
+    easy: provider/small
+    medium: provider/standard
+    hard: provider/large#high
+```
+
+Tasks without an explicit level use `medium`. Each entry is the complete `--model` value, including an optional `#variant`. For any level you omit, Abiline uses `agent.default_model` with its optional `agent.default_reasoning_level`, or lets OpenCode choose if no default model is set.
 
 ## Execution commands
 

@@ -25,6 +25,7 @@ import (
 const (
 	defaultPrompt    = "{{ .UserRequest }}\n\n{{ .TaskContext }}"
 	defaultMaxQueued = 100
+	defaultEffort    = "medium"
 )
 
 var (
@@ -33,6 +34,7 @@ var (
 	errInvalidLimit    = errors.New("concurrency, timeouts and TTL must be positive and within range")
 	errInvalidQueue    = errors.New("server.max_queued must be positive")
 	errInvalidAgent    = errors.New("agent.name is required")
+	errEffortModels    = errors.New("agent.effort_models requires nonempty model IDs keyed by easy, medium or hard")
 	errInvalidBot      = errors.New("control_bot must be a bot mention name without @")
 	errOpenCodeCommand = errors.New("invalid or unavailable agent.opencode_command")
 	errGitCommand      = errors.New("invalid or unavailable workspace.git_command")
@@ -84,14 +86,28 @@ type ServerConfig struct {
 }
 
 type AgentConfig struct {
-	Name                   string   `yaml:"name"`
-	OpenCodeCommand        []string `yaml:"opencode_command"`
-	DefaultModel           string   `yaml:"default_model"`
-	DefaultReasoningLevel  string   `yaml:"default_reasoning_level"`
-	TimeoutSeconds         int64    `yaml:"timeout_seconds"`
-	PassthroughEnvironment []string `yaml:"passthrough_environment"`
-	IssuePrompt            string   `yaml:"issue_prompt"`
-	PRPrompt               string   `yaml:"pr_prompt"`
+	Name                   string            `yaml:"name"`
+	OpenCodeCommand        []string          `yaml:"opencode_command"`
+	DefaultModel           string            `yaml:"default_model"`
+	DefaultReasoningLevel  string            `yaml:"default_reasoning_level"`
+	EffortModels           map[string]string `yaml:"effort_models"`
+	TimeoutSeconds         int64             `yaml:"timeout_seconds"`
+	PassthroughEnvironment []string          `yaml:"passthrough_environment"`
+	IssuePrompt            string            `yaml:"issue_prompt"`
+	PRPrompt               string            `yaml:"pr_prompt"`
+}
+
+func (a AgentConfig) modelForEffort(effort string) string {
+	if effort == "" {
+		effort = defaultEffort
+	}
+	if model := a.EffortModels[effort]; model != "" {
+		return model
+	}
+	if a.DefaultModel != "" && a.DefaultReasoningLevel != "" {
+		return a.DefaultModel + "#" + a.DefaultReasoningLevel
+	}
+	return a.DefaultModel
 }
 
 type WorkspaceConfig struct {
@@ -240,6 +256,11 @@ func LoadConfig(input io.Reader) (*Config, error) {
 	}
 	if strings.TrimSpace(cfg.Agent.Name) == "" {
 		return nil, errInvalidAgent
+	}
+	for effort, model := range cfg.Agent.EffortModels {
+		if !common.ValidateEffort(effort) || model == "" || strings.ContainsAny(model, " \t\r\n\x00") {
+			return nil, errEffortModels
+		}
 	}
 	if !mention.ValidBot(cfg.ControlBot) {
 		return nil, errInvalidBot

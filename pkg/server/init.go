@@ -59,13 +59,13 @@ func validateTrigger(ctx context.Context, t *common.Target, e common.TriggerEven
 }
 
 // The JSON decoder calls UnmarshalJSON for each occurrence, including null.
-type singleTag struct {
+type singleString struct {
 	value *string
 }
 
-func (tag *singleTag) UnmarshalJSON(data []byte) error {
-	if tag.value != nil || json.Unmarshal(data, &tag.value) != nil || tag.value == nil {
-		return reject(errInvalidRequest, "task tag must be a single string")
+func (field *singleString) UnmarshalJSON(data []byte) error {
+	if field.value != nil || json.Unmarshal(data, &field.value) != nil || field.value == nil {
+		return reject(errInvalidRequest, "task tag and effort must each be a single string")
 	}
 	return nil
 }
@@ -73,7 +73,8 @@ func (tag *singleTag) UnmarshalJSON(data []byte) error {
 func (s *Service) initTask(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		common.InitRequest
-		Tag singleTag `json:"tag"`
+		Tag    singleString `json:"tag"`
+		Effort singleString `json:"effort"`
 	}
 	if err := decodeRequest(w, r, &request); err != nil {
 		s.respondError(w, r, err)
@@ -81,6 +82,13 @@ func (s *Service) initTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if request.Tag.value != nil {
 		request.InitRequest.Tag = *request.Tag.value
+	}
+	if request.Effort.value != nil {
+		if !common.ValidateEffort(*request.Effort.value) {
+			s.respondError(w, r, reject(errInvalidRequest, "effort must be easy, medium or hard"))
+			return
+		}
+		request.InitRequest.Effort = *request.Effort.value
 	}
 	reply, err := s.reserve(r.Context(), request.InitRequest)
 	if err != nil {
@@ -147,6 +155,7 @@ func (s *Service) insertReservation(ctx context.Context, request common.InitRequ
 		ExpiresAt:        s.expiry(),
 		Submodules:       request.Submodules,
 		Tag:              request.Tag,
+		Effort:           request.Effort,
 	}
 	if pull != nil {
 		params.SourceRepository = request.Target.Repository
