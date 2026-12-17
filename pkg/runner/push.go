@@ -36,10 +36,55 @@ func (w Workspace) RemoteHead(ctx context.Context, pat string) (string, error) {
 	return parts[0], nil
 }
 
-func (w Workspace) Push(ctx context.Context, pat, execution, candidate, expected string) error {
+func (w Workspace) verifyCandidate(ctx context.Context, execution, candidate string) error {
 	pinned, err := controllerGit(ctx, w.Repository, "", "rev-parse", "--verify", "refs/abiline/candidates/"+execution)
 	if err != nil || pinned != candidate || !shaPattern.MatchString(candidate) {
 		return errors.Join(ErrWorkspaceIdentity, err)
+	}
+	return nil
+}
+
+// SaveConflict keeps the exact validated candidate available to the next run. Never move a dirty checkout.
+func (w Workspace) SaveConflict(ctx context.Context, execution, candidate string) (string, error) {
+	if err := w.verifyCandidate(ctx, execution, candidate); err != nil {
+		return "", err
+	}
+	head, err := w.verifiedHead(ctx)
+	if err != nil {
+		return "", err
+	}
+	if w.Published != "" && w.Expected != w.Published {
+		return "", ErrUnpublishedWorkspace
+	}
+	ref := "refs/abiline/unpublished/" + execution
+	saved, err := w.localGit(ctx, "for-each-ref", "--format=%(symref)%(objectname)", ref)
+	if err != nil || saved != "" && saved != candidate {
+		return "", errors.Join(ErrWorkspaceIdentity, err)
+	}
+	// A previous attempt may have restored the checkout before the outcome was recorded.
+	if saved == candidate && head == w.Expected {
+		_, err = w.ReuseHead(ctx)
+		return ref, err
+	}
+	changed, err := w.hasFileChanges(ctx)
+	if err != nil || changed || head != candidate {
+		return "", errors.Join(ErrUnpublishedWorkspace, err)
+	}
+	if saved == "" {
+		if _, err := w.localGit(ctx, "update-ref", "--no-deref", ref, candidate, strings.Repeat("0", 40)); err != nil {
+			return "", err
+		}
+	}
+	if _, err := w.localGit(ctx, "checkout", "--no-overwrite-ignore", "--no-recurse-submodules", "-B", w.Branch, w.Expected, "--"); err != nil {
+		return "", err
+	}
+	_, err = w.ReuseHead(ctx)
+	return ref, err
+}
+
+func (w Workspace) Push(ctx context.Context, pat, execution, candidate, expected string) error {
+	if err := w.verifyCandidate(ctx, execution, candidate); err != nil {
+		return err
 	}
 	actual, err := w.RemoteHead(ctx, pat)
 	if err != nil {

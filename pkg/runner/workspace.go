@@ -125,40 +125,45 @@ func (w Workspace) create(ctx context.Context, pat string) (string, error) {
 }
 
 func (w Workspace) Verify(ctx context.Context) error {
-	if err := w.verifyIdentity(ctx); err != nil {
-		return err
-	}
-	if _, err := w.localGit(ctx, "merge-base", "--is-ancestor", w.Expected, "HEAD"); err != nil {
-		return errors.Join(ErrWorkspaceIdentity, err)
-	}
-	return nil
+	_, err := w.verifiedHead(ctx)
+	return err
 }
 
-func (w Workspace) verifyIdentity(ctx context.Context) error {
+func (w Workspace) verifiedHead(ctx context.Context) (string, error) {
+	head, err := w.identityHead(ctx)
+	if err != nil || head == w.Expected {
+		return head, err
+	}
+	if _, err := w.localGit(ctx, "merge-base", "--is-ancestor", w.Expected, head); err != nil {
+		return "", errors.Join(ErrWorkspaceIdentity, err)
+	}
+	return head, nil
+}
+
+func (w Workspace) identityHead(ctx context.Context) (string, error) {
 	path, err := filepath.EvalSymlinks(w.Path)
 	if err != nil || path != w.Path {
-		return ErrWorkspaceIdentity
+		return "", ErrWorkspaceIdentity
 	}
-	head, err := w.localGit(ctx, "symbolic-ref", "HEAD")
-	if err != nil || head != "refs/heads/"+w.Branch {
-		return errors.Join(ErrWorkspaceIdentity, err)
-	}
-	roots, err := w.localGit(ctx, "rev-parse", "--absolute-git-dir", "--show-toplevel")
-	if err != nil || roots != filepath.Join(w.Path, ".git")+"\n"+w.Path {
-		return errors.Join(ErrWorkspaceIdentity, err)
+	// Read both roots, the commit and the full branch ref in one workspace Git invocation.
+	identity, err := w.localGit(ctx, "rev-parse", "--absolute-git-dir", "--show-toplevel", "HEAD^{commit}", "--symbolic-full-name", "HEAD")
+	revs, ok := strings.CutPrefix(identity, filepath.Join(w.Path, ".git")+"\n"+w.Path+"\n")
+	head, branch, _ := strings.Cut(revs, "\n")
+	if err != nil || !ok || !shaPattern.MatchString(head) || branch != "refs/heads/"+w.Branch {
+		return "", errors.Join(ErrWorkspaceIdentity, err)
 	}
 	for _, direction := range [][]string{{}, {"--push"}} {
 		args := append([]string{"remote", "get-url", "--all"}, direction...)
 		remote, err := w.localGit(ctx, append(args, "origin")...)
 		if err != nil || remote != w.Remote {
-			return errors.Join(ErrWorkspaceIdentity, err)
+			return "", errors.Join(ErrWorkspaceIdentity, err)
 		}
 	}
-	return nil
+	return head, nil
 }
 
 func (w Workspace) HasChanges(ctx context.Context) (bool, error) {
-	head, err := w.localGit(ctx, "rev-parse", "--verify", "HEAD^{commit}")
+	head, err := w.verifiedHead(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -178,16 +183,9 @@ func (w Workspace) hasFileChanges(ctx context.Context) (bool, error) {
 	return false, err
 }
 
-func (w Workspace) verifiedChanges(ctx context.Context) (bool, error) {
-	if err := w.Verify(ctx); err != nil {
-		return false, err
-	}
-	return w.HasChanges(ctx)
-}
-
 // ShelveChanges keeps interrupted work local and restores the head expected by the next execution.
 func (w Workspace) ShelveChanges(ctx context.Context, executionID string) error {
-	changed, err := w.verifiedChanges(ctx)
+	changed, err := w.HasChanges(ctx)
 	if err != nil || !changed {
 		return err
 	}
@@ -211,7 +209,7 @@ func (w Workspace) ShelveChanges(ctx context.Context, executionID string) error 
 		return err
 	}
 	// Restoring .gitignore can expose previously ignored files.
-	changed, err = w.verifiedChanges(ctx)
+	changed, err = w.HasChanges(ctx)
 	if err != nil || !changed {
 		return err
 	}

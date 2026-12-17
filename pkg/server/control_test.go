@@ -38,10 +38,27 @@ func controlComment(id, body string, posted ...time.Time) func(http.ResponseWrit
 	}
 }
 
+func captureControlReply(t *testing.T, reply *atomic.Value) func(http.ResponseWriter, *http.Request) bool {
+	t.Helper()
+	return func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/repos/owner/tracker/issues/42/comments" || r.Method != http.MethodPost {
+			return false
+		}
+		var comment struct{ Body string }
+		if err := json.NewDecoder(r.Body).Decode(&comment); err != nil {
+			t.Error(err)
+		}
+		reply.Store(comment.Body)
+		fmt.Fprint(w, `{"id":123}`)
+		return true
+	}
+}
+
 func TestIntegrationDelayedControlsLeaveNewRunAlone(t *testing.T) {
 	earlier := time.Now().Add(-time.Minute)
+	var reply atomic.Value
 	service := workerFixture(t, controlComment("103", "@abi task-stop", earlier),
-		controlComment("104", "@abi task-restart Use pagination", earlier))
+		controlComment("104", "@abi task-restart Use pagination", earlier), captureControlReply(t, &reply))
 	claim, _ := startActiveRun(t, service, ":")
 	for _, body := range []string{
 		strings.Replace(issueStatus, "status", "stop", 1),
@@ -51,6 +68,9 @@ func TestIntegrationDelayedControlsLeaveNewRunAlone(t *testing.T) {
 		if got.Code != 204 || service.currentRun(claim.TaskID) == nil {
 			t.Fatalf("delayed control interrupted new run: %s (%d)", body, got.Code)
 		}
+	}
+	if text, _ := reply.Load().(string); !strings.Contains(text, "newer") || !strings.Contains(text, "task-restart") {
+		t.Fatalf("missing delayed restart explanation: %q", text)
 	}
 	if _, err := service.store.GetExecutionByEvent(t.Context(), db.GetExecutionByEventParams{
 		TargetRepository: "owner/tracker",
@@ -89,9 +109,14 @@ func TestIntegrationControlMustMatchVerifiedBody(t *testing.T) {
 
 func startActiveRun(t *testing.T, service *Service, script string) (db.ClaimExecutionRow, <-chan error) {
 	t.Helper()
+	queueIssueExecution(t, service)
+	return startQueuedRun(t, service, script)
+}
+
+func startQueuedRun(t *testing.T, service *Service, script string) (db.ClaimExecutionRow, <-chan error) {
+	t.Helper()
 	service.cfg.Agent.TimeoutSeconds = 30
 	setAgentScript(t, service, script+"\ntouch .git/started\nexec sleep 30")
-	queueIssueExecution(t, service)
 	ctx, cancel := context.WithCancel(t.Context())
 	claim, err := service.claim(ctx)
 	if err != nil {
@@ -585,7 +610,9 @@ func TestIntegrationFinishBeforePublication(t *testing.T) {
 }
 
 func TestIntegrationIgnoreControlOutsideOpenCode(t *testing.T) {
-	service := workerFixture(t, controlComment("103", "@abi task-stop"), controlComment("104", "@abi task-restart Use pagination"))
+	var reply atomic.Value
+	service := workerFixture(t, controlComment("103", "@abi task-stop"), controlComment("104", "@abi task-restart Use pagination"),
+		captureControlReply(t, &reply))
 	var logs strings.Builder
 	service.logger = common.NewLogger(&logs)
 	setAgentScript(t, service, "echo changed > README")
@@ -598,6 +625,9 @@ func TestIntegrationIgnoreControlOutsideOpenCode(t *testing.T) {
 		if got := post(handler, "/tasks/control", "key", body); got.Code != 204 {
 			t.Fatalf("control: %d %s", got.Code, got.Body)
 		}
+	}
+	if text, _ := reply.Load().(string); !strings.Contains(text, "new work comment") {
+		t.Fatalf("missing idle restart explanation: %q", text)
 	}
 	current, err := service.store.GetExecutionByID(t.Context(), execution.ID)
 	if err != nil || current.Status != "publishing" || current.CandidateSha != execution.CandidateSha ||

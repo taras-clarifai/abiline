@@ -44,9 +44,11 @@ The controller checks the optional [task tag](server-installation.md#task-tags) 
 
 The scheduler runs up to `max_concurrent` executions, one at a time per task and branch. Controller Git fetches the base branch for a new issue or the existing head for a same-repository PR. Each task keeps its own branch, worktree and OpenCode session ID.
 
+Before the first issue push, the worker checks that `agent/<task-id>` is free and fast-forwards a clean checkout if the base advanced. This updates the expected SHA and the controller's base for outgoing change checks, leaving the published SHA empty. After a confirmed push but before PR linkage, the worker checks branch ownership and write access and accepts only fast-forwards from the last confirmed head. A missing or replaced branch requires manual reconciliation.
+
 When a PR branch changes between runs, the worker verifies the open PR, repository, branch names and push access, then fetches the exact head reported by GitHub. Controller Git sends the new objects to workspace Git on stdin. The worker updates a clean workspace and records both the expected and published head before continuing the same session. Local changes or unpublished commits block synchronization. Reviews still have to match the current head, and publication still checks for concurrent pushes.
 
-Before checkout, controller Git pins the verified target in its private `refs/abiline/sync` ref. The worker clears the ref after recording both SHAs in SQLite. If interrupted, the next worker accepts only a clean checkout at the recorded or pinned commit, completes any outstanding state update and checks GitHub again. If a changed `.gitignore` exposes local files, move them out of the workspace before retrying.
+Before checkout, controller Git pins the verified target in its private `refs/abiline/sync` ref. The worker clears the ref after recording the new state in SQLite. If interrupted, the next worker accepts only a clean checkout at the recorded or pinned commit, completes any outstanding state update and checks GitHub again. If a changed `.gitignore` exposes local files, move them out of the workspace before retrying.
 
 Before the first workspace hook, the controller runs the tag's setup command outside the worktree and encrypts its environment output. Follow-ups reuse this environment.
 
@@ -59,6 +61,8 @@ For each execution, the controller starts `opencode run --standalone` in the wor
 Abiline automatically stages tracked edits, deletions and new files that Git does not ignore. Untracked files under `.abiline/` stay local. New files go through the same path, size and credential checks as tracked edits. If a file has both staged and unstaged changes, Abiline stops rather than overwrite the staged version.
 
 Workspace Git packages the candidate commit in a Git bundle. The controller checks the outgoing changes and expected remote head, then pushes the validated commit from its private repository. Only the controller has the GitHub write token. The first published change for an issue opens a draft PR.
+
+If the destination moves before publication, the controller keeps the validated candidate under `refs/abiline/candidates/<execution-id>`. A GitHub branch lookup returning 404 requires a separate Git check to confirm deletion. Before touching the workspace, the controller records the encrypted conflict reason and switches the execution to `reconciling` in one SQLite update. Recovery of that execution can only finish saving the work, even if the remote moves back. For a clean checkout at the exact candidate commit, workspace Git saves `refs/abiline/unpublished/<execution-id>` and restores the previous checkout. A dirty or unexpected checkout requires manual reconciliation. Abiline never force-pushes or automatically reapplies the saved commit.
 
 The controller posts the result on the issue or PR that received the command. It retries comment and progress label delivery independently of OpenCode.
 

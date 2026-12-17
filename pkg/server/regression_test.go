@@ -500,12 +500,13 @@ func emptyPullList(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func TestIntegrationExistingPRPublicationHead(t *testing.T) {
+	published := strings.Repeat("a", 40)
 	service, _, _ := newIssueFixture(t, nil, func(w http.ResponseWriter, r *http.Request) bool {
 		switch r.URL.Path {
 		case "/repos/owner/backend":
 			fmt.Fprint(w, `{"full_name":"owner/backend","default_branch":"main","permissions":{"push":true}}`)
 		case "/repos/owner/backend/branches/topic":
-			fmt.Fprint(w, `{"name":"topic","commit":{"sha":"published"}}`)
+			fmt.Fprintf(w, `{"name":"topic","commit":{"sha":%q}}`, published)
 		default:
 			return false
 		}
@@ -515,7 +516,7 @@ func TestIntegrationExistingPRPublicationHead(t *testing.T) {
 		SourceRepository: "owner/backend",
 		Branch:           "topic",
 		BaseBranch:       "main",
-		PublishedSha:     "published",
+		PublishedSha:     published,
 	}
 	repo := &github.Repository{
 		FullName: github.Ptr(task.SourceRepository),

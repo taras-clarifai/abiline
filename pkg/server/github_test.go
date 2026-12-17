@@ -66,11 +66,7 @@ func TestVerifyWritableHeadBoundsGitHubBranchRequest(t *testing.T) {
 		github: client,
 		logger: slog.New(slog.DiscardHandler),
 	}
-	head := &github.PullRequestBranch{
-		Ref: github.Ptr("topic"),
-		SHA: github.Ptr("fixture"),
-	}
-	if err := service.verifyWritableHead(t.Context(), "owner/backend", head); !errors.Is(err, errGitHub) {
+	if err := service.verifyWritableHead(t.Context(), "owner/backend", "topic", "fixture"); !errors.Is(err, errGitHub) {
 		t.Fatalf("branch timeout returned %v", err)
 	}
 }

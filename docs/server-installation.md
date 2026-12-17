@@ -305,6 +305,8 @@ Follow `sudo journalctl -fu abiline.service`. After editing YAML or credentials,
 
 ### Recover a rejected commit
 
+For a concurrent push, check the result comment first. If it names `refs/abiline/unpublished/<execution_id>`, the user can [retry in the same task](github-workflows.md#logs-and-recovery). If the issue branch already existed before the first confirmed push, verify who owns `agent/<task_id>` and preserve any existing work. Abiline will not adopt that branch by name. If a published branch disappeared or diverged before PR linkage, restore its confirmed history before retrying.
+
 The controller pins the validated commit in its private Git repository under `refs/abiline/candidates/<execution_id>`. For a failed PR update, inspect the changes from the last published head and export a bundle for review in a trusted checkout. Use the `task_id` and `execution_id` from the journal and the original PR head SHA as `base`. The bundle requires that base commit in the receiving checkout.
 
 ```bash

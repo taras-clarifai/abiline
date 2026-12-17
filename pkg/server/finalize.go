@@ -119,6 +119,9 @@ func (s *Service) expiry() sql.NullInt64 {
 
 func (s *Service) checkTaskAdmission(ctx context.Context, q *db.Queries, task db.Task) error {
 	if task.Lifecycle != lifecycleOpen {
+		if task.FinalizationReason.String == common.ControlFinish {
+			return reject(errConflict, "task-finish ended this task; start a new issue for further work")
+		}
 		return reject(errConflict, "task is finalizing or already finalized")
 	}
 	if task.ExpiresAt.Valid && task.ExpiresAt.Int64 <= time.Now().Unix() {

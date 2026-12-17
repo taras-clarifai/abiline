@@ -60,6 +60,16 @@ func (s *Service) applyControl(ctx context.Context, request common.ControlReques
 	if err != nil || interruption.duplicate {
 		return err
 	}
+	if request.Command == common.ControlRestart && !interruption.applied {
+		switch {
+		case task.ID != "" && task.Lifecycle != lifecycleOpen:
+			status = "No restart was queued. This task is finishing or already finished and cannot be restarted."
+		case interruption.superseded:
+			status = "No restart was queued because a newer OpenCode run is active. Post a new `task-restart` with instructions to replace it."
+		default:
+			status = "No restart was queued. `task-restart` only replaces a running OpenCode request. Post a new work comment to queue work."
+		}
+	}
 	s.acknowledgeControl(ctx, request, verified.reviewID, status, interruption.applied)
 	return nil
 }
@@ -113,8 +123,9 @@ func (s *Service) currentRun(taskID string) *activeRun {
 }
 
 type interruptResult struct {
-	applied   bool
-	duplicate bool
+	applied    bool
+	duplicate  bool
+	superseded bool
 }
 
 func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun, request common.ControlRequest) (interruptResult, error) {
@@ -148,7 +159,11 @@ func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun
 			result.applied = true
 			return markFinalizing(ctx, q, task.ID, common.ControlFinish, sql.NullInt64{})
 		}
-		if run == nil || run != pinned || run.ctx.Err() != nil {
+		if run == nil || run.ctx.Err() != nil {
+			return nil
+		}
+		if run != pinned {
+			result.superseded = true
 			return nil
 		}
 		switch request.Command {

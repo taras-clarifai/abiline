@@ -116,7 +116,7 @@ AND EXISTS (SELECT 1 FROM tasks WHERE id = executions.task_id AND lifecycle = 'o
 
 -- name: ListPendingPublications :many
 SELECT e.id, e.task_id, e.candidate_sha, e.publish_attempts, e.target_repository, e.target_number,
-       e.event_type, e.event_id, e.reviewed_sha, e.result, e.status, e.publication_write,
+       e.event_type, e.event_id, e.reviewed_sha, e.result, e.error, e.status, e.publication_write,
        t.origin_repository, t.origin_type, t.origin_number, t.source_repository, t.pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id
 WHERE e.status IN ('publishing', 'reconciling') AND e.publish_after <= ? AND e.publish_boot_id IS NULL
@@ -131,9 +131,9 @@ UPDATE executions SET publication_write = ?
 WHERE executions.id = ? AND executions.status = 'publishing'
 AND EXISTS (SELECT 1 FROM tasks WHERE id = executions.task_id AND lifecycle = 'open');
 
--- name: StartPublicationReconciliation :exec
-UPDATE executions SET status = 'reconciling', publish_attempts = 0
-WHERE id = ? AND status = 'publishing';
+-- name: StartPublicationReconciliation :execrows
+UPDATE executions SET status = 'reconciling', publish_attempts = 0, error = sqlc.narg(error)
+WHERE id = sqlc.arg(id) AND status = 'publishing';
 
 -- name: RetryPublication :exec
 UPDATE executions SET publish_boot_id = NULL, systemd_invocation = '', publish_after = ?

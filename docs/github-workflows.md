@@ -36,9 +36,11 @@ To replace the current request, include the new instructions after `task-restart
 
 > @abi task-restart Use cursor pagination instead. Test the last page.
 
-Abiline queues the text after `task-restart` with the same discussion context and task settings as a normal request. A bare `@abi task-restart` is skipped. Stop and restart only apply while OpenCode is running. Abiline logs and ignores them during setup, hooks, Git publication and PR creation. It ignores replays and events posted before the current run started, comparing timestamps to the second.
+Abiline queues the text after `task-restart` with the same discussion context and task settings as a normal request. It saves interrupted work locally and checks the latest branch before running the replacement in the same session. A bare `@abi task-restart` is skipped.
 
-Post `@abi task-finish` on the issue or PR to end the entire task without closing either on GitHub. This works even when OpenCode is idle. Abiline stops any active OpenCode run, cancels queued requests and rejects further work on the task. An issue and its linked PR share this decision.
+Stop and restart only apply while OpenCode is running. They cannot interrupt setup, hooks, Git publication or PR creation. Abiline ignores replays and events posted before the current run started, comparing timestamps to the second. If a delayed restart arrives during a newer run, Abiline explains why it left that run alone. Post a fresh `@abi task-restart` with instructions to replace it. For an idle, open task, post an ordinary `@abi` work comment.
+
+Post `@abi task-finish` on the issue or PR to end the entire task without closing either on GitHub. This works even when OpenCode is idle. Abiline stops any active OpenCode run, cancels queued requests and rejects further work on the task. The remote branch stays in place. Finish is permanent for the issue and its linked PR. Start a new issue for further work.
 
 Finish uses the same [cleanup process](architecture.md#publication-and-cleanup) as closure. Cleanup waits for active operations to settle, runs any required tag cleanup and clears the saved environment. Check `@abi task-status` for `finalizing` or `finalized`. Closing the issue or PR later does not repeat completed cleanup.
 
@@ -157,6 +159,12 @@ This defaults to `postgres` only for the caller `acme/api`. An authorized issue 
 ## Logs and recovery
 
 If the server rejects a request, `abi-cli` prints the reason in the Actions log alongside the HTTP status and request ID. Check the HTTP status: `400` invalid input, `401` invalid key, `403` denied author or tag, `404` unknown target or event, `409` conflicting task, stale review, protected branch or full queue. Once the server accepts a request, check the issue or PR for the execution result.
+
+If someone pushes while Abiline is working, Abiline stops publication and reports the saved commit's local ref in the thread. It never force-pushes or merges the changes automatically. To retry, post a new work comment using the exact ref from the reply, for example:
+
+> @abi Review refs/abiline/unpublished/exec_... against the latest branch. Reapply the changes that are still needed and run the tests.
+
+The ref lives in the task workspace. If the reply asks for manual reconciliation or a branch ownership check, ask the server operator to [inspect the saved work](server-installation.md#recover-a-rejected-commit) before retrying.
 
 `init` saves the submission payload and `submit` retries once if the receipt is uncertain. Replay the same payload with `abi-cli submit --state ...` while the confirmed state file is available. The examples delete it when the job ends. For longer retention, keep it private on the runner, outside artifacts and logs.
 

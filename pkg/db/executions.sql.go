@@ -505,7 +505,7 @@ func (q *Queries) ListPendingComments(ctx context.Context, commentAfter int64) (
 
 const listPendingPublications = `-- name: ListPendingPublications :many
 SELECT e.id, e.task_id, e.candidate_sha, e.publish_attempts, e.target_repository, e.target_number,
-       e.event_type, e.event_id, e.reviewed_sha, e.result, e.status, e.publication_write,
+       e.event_type, e.event_id, e.reviewed_sha, e.result, e.error, e.status, e.publication_write,
        t.origin_repository, t.origin_type, t.origin_number, t.source_repository, t.pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id
 WHERE e.status IN ('publishing', 'reconciling') AND e.publish_after <= ? AND e.publish_boot_id IS NULL
@@ -523,6 +523,7 @@ type ListPendingPublicationsRow struct {
 	EventID          string
 	ReviewedSha      string
 	Result           []byte
+	Error            []byte
 	Status           string
 	PublicationWrite string
 	OriginRepository string
@@ -552,6 +553,7 @@ func (q *Queries) ListPendingPublications(ctx context.Context, publishAfter int6
 			&i.EventID,
 			&i.ReviewedSha,
 			&i.Result,
+			&i.Error,
 			&i.Status,
 			&i.PublicationWrite,
 			&i.OriginRepository,
@@ -656,14 +658,22 @@ func (q *Queries) StartExecution(ctx context.Context, id string) (int64, error) 
 	return result.RowsAffected()
 }
 
-const startPublicationReconciliation = `-- name: StartPublicationReconciliation :exec
-UPDATE executions SET status = 'reconciling', publish_attempts = 0
-WHERE id = ? AND status = 'publishing'
+const startPublicationReconciliation = `-- name: StartPublicationReconciliation :execrows
+UPDATE executions SET status = 'reconciling', publish_attempts = 0, error = ?1
+WHERE id = ?2 AND status = 'publishing'
 `
 
-func (q *Queries) StartPublicationReconciliation(ctx context.Context, id string) error {
-	_, err := q.db.ExecContext(ctx, startPublicationReconciliation, id)
-	return err
+type StartPublicationReconciliationParams struct {
+	Error []byte
+	ID    string
+}
+
+func (q *Queries) StartPublicationReconciliation(ctx context.Context, arg StartPublicationReconciliationParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, startPublicationReconciliation, arg.Error, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const taskHasActiveExecution = `-- name: TaskHasActiveExecution :one

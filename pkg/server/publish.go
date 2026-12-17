@@ -44,14 +44,7 @@ func (s *Service) stagePublication(ctx context.Context, execution db.GetExecutio
 		return false, nil
 	}
 	if !treeChanged {
-		if err := s.store.RecordWorkspaceHead(ctx, db.RecordWorkspaceHeadParams{
-			ID:          execution.TaskID,
-			ExpectedSha: candidate,
-		}); err != nil {
-			s.logError(ctx, "cannot record workspace head", err)
-			return false, errExecutionState
-		}
-		return false, nil
+		return false, s.recordWorkspaceHead(ctx, execution.TaskID, candidate)
 	}
 	params := db.RecordPublicationIntentParams{
 		ID:           execution.ID,
@@ -100,14 +93,18 @@ func (s *Service) publishAttempt(ctx context.Context, execution db.ListPendingPu
 		return s.recordPublicationResult(ctx, execution, result, now)
 	}
 	s.logPublicationError(ctx, "publication attempt failed", execution, err)
-	switch {
-	case errors.Is(err, runner.ErrProcessActive):
+	if errors.Is(err, runner.ErrProcessActive) {
 		return nil
-	case ctx.Err() != nil:
+	}
+	branchConflict := errors.Is(err, runner.ErrRemoteChanged) || errors.Is(err, errBranchMoved) ||
+		errors.Is(err, errBranchOwner) || errors.Is(err, errBranchGone)
+	if ctx.Err() != nil && !branchConflict {
 		return s.retryPublication(ctx, execution, now)
 	}
 
-	_, stateErr := s.loadOpenTask(ctx, execution.TaskID)
+	record, cancel := recordContext(ctx)
+	task, stateErr := s.loadOpenTask(record, execution.TaskID)
+	cancel()
 	status := "failed"
 	var detail string
 	switch {
@@ -125,8 +122,14 @@ func (s *Service) publishAttempt(ctx context.Context, execution db.ListPendingPu
 	case execution.PublicationWrite == publicationDraft &&
 		(errors.Is(err, errDraftRejected) || errors.Is(err, runner.ErrRemoteChanged)):
 		return s.startPublicationReconciliation(ctx, execution, now)
+	case branchConflict:
+		if task.PublishedSha == execution.CandidateSha {
+			detail = "The branch changed after the push succeeded. The draft could not be confirmed."
+			break
+		}
+		execution.Error = s.cipher.Seal("executions", execution.ID, "error", branchConflictMessage(task, err))
+		return s.startPublicationReconciliation(ctx, execution, now)
 	case errors.Is(err, errPublicationInvalid), errors.Is(err, errStaleReview), errors.Is(err, errNotAllowed),
-		errors.Is(err, runner.ErrRemoteChanged),
 		errors.Is(err, runner.ErrWorkspaceIdentity), errors.Is(err, errNotFound):
 		detail = "Publication rejected. Changes were preserved."
 	case !retryableGitHub(err), execution.PublishAttempts+1 >= maxPublicationAttempts:
@@ -140,12 +143,65 @@ func (s *Service) publishAttempt(ctx context.Context, execution db.ListPendingPu
 	return s.finish(ctx, execution.ID, execution.TaskID, status, "", detail)
 }
 
+func branchConflictMessage(task db.Task, cause error) string {
+	switch {
+	case errors.Is(cause, errBranchOwner):
+		return errBranchOwner.Error()
+	case errors.Is(cause, errBranchGone):
+		return errBranchGone.Error()
+	case task.PublishedSha == "":
+		return runner.ErrBranchTaken.Error()
+	default:
+		return "The remote branch changed during publication."
+	}
+}
+
+func (s *Service) finishBranchConflict(ctx context.Context, execution db.ListPendingPublicationsRow, now int64) error {
+	if ctx.Err() != nil {
+		return s.retryPublication(ctx, execution, now)
+	}
+	task, err := s.store.GetTaskByID(ctx, execution.TaskID)
+	if err != nil {
+		return errors.Join(err, s.retryPublication(ctx, execution, now))
+	}
+	detail, err := s.cipher.Open("executions", execution.ID, "error", execution.Error)
+	if err != nil {
+		return s.finish(ctx, execution.ID, task.ID, "failed", "", errTaskData.Error())
+	}
+	restore, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	ref, err := s.workspace(task).SaveConflict(restore, execution.ID, execution.CandidateSha)
+	cancel()
+	if err != nil {
+		s.logError(ctx, "cannot restore workspace after branch conflict", err, "candidate_sha", execution.CandidateSha)
+		if errors.Is(err, runner.ErrProcessActive) {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return s.retryPublication(ctx, execution, now)
+		}
+		detail += " The controller preserved the commit for execution `" + execution.ID + "`. The workspace requires manual reconciliation."
+	} else {
+		detail += " Saved the prepared commit as `" + ref + "` in the task workspace."
+		if task.Lifecycle == lifecycleOpen {
+			detail += " When the branch is ready, post a new work comment to retry. Mention the saved ref to reapply those changes."
+		}
+	}
+	return s.finish(ctx, execution.ID, task.ID, "failed", "", detail)
+}
+
 func (s *Service) startPublicationReconciliation(ctx context.Context, execution db.ListPendingPublicationsRow, now int64) error {
 	s.logger.DebugContext(ctx, "switching to read-only publication reconciliation", "publication_write", execution.PublicationWrite)
 	record, cancel := recordContext(ctx)
-	err := s.store.StartPublicationReconciliation(record, execution.ID)
+	rows, err := s.store.StartPublicationReconciliation(record, db.StartPublicationReconciliationParams{
+		ID:    execution.ID,
+		Error: execution.Error,
+	})
 	cancel()
-	if err != nil {
+	if err := s.checkExecutionUpdate(ctx, "start publication reconciliation", rows, err); err != nil {
+		if execution.Error != nil {
+			return errors.Join(err, s.finish(ctx, execution.ID, execution.TaskID, "failed", "",
+				"Could not record the branch conflict. The workspace requires manual reconciliation."))
+		}
 		return errors.Join(err, s.retryPublication(ctx, execution, now))
 	}
 	s.notifyWorker()
@@ -154,6 +210,10 @@ func (s *Service) startPublicationReconciliation(ctx context.Context, execution 
 }
 
 func (s *Service) reconcilePublicationAttempt(ctx context.Context, execution db.ListPendingPublicationsRow, now int64) error {
+	// A persisted conflict is terminal for remote writes, even if the remote moves back during recovery.
+	if execution.Error != nil {
+		return s.finishBranchConflict(ctx, execution, now)
+	}
 	attempt, cancel := context.WithTimeout(ctx, requestTimeout)
 	result, err := s.reconcilePublication(attempt, execution)
 	cancel()
@@ -222,9 +282,22 @@ func (s *Service) publish(ctx context.Context, execution *db.ListPendingPublicat
 	}
 	pull, err := s.findPublicationPR(ctx, task)
 	if err != nil {
+		if !task.PullNumber.Valid && task.PublishedSha != candidate && errors.Is(err, errPublicationInvalid) {
+			return publicationResult{}, errBranchOwner
+		}
 		return publicationResult{}, err
 	}
 	err = s.verifyPublicationHead(ctx, task, pull, candidate)
+	if errors.Is(err, errBranchNotFound) {
+		// GitHub also returns 404 for insufficient access. Confirm deletion independently.
+		head, gitErr := s.workspace(task).RemoteHead(ctx, s.cfg.GitHubPAT)
+		if gitErr != nil {
+			return publicationResult{}, gitErr
+		}
+		if head == "" {
+			return publicationResult{}, errBranchGone
+		}
+	}
 	if errors.Is(err, errConflict) && task.PullNumber.Valid {
 		if err := s.requestFinalization(ctx, task.ID, pullClosed, sql.NullInt64{}); err != nil {
 			s.logError(ctx, "cannot finalize closed pull request", err)
@@ -348,8 +421,11 @@ func (s *Service) confirmPush(ctx context.Context, task db.Task, candidate strin
 
 func (s *Service) verifyPublicationHead(ctx context.Context, task db.Task, pull *github.PullRequest, candidate string) error {
 	if pull == nil {
-		if task.PublishedSha != candidate {
+		if task.PublishedSha == "" {
 			return nil
+		}
+		if task.PublishedSha != candidate {
+			return s.verifyWritableHead(ctx, task.SourceRepository, task.Branch, task.PublishedSha)
 		}
 		// A draft retry still needs the branch to point at the confirmed push.
 		head, err := s.workspace(task).RemoteHead(ctx, s.cfg.GitHubPAT)
@@ -372,9 +448,23 @@ func (s *Service) verifyPublicationHead(ctx context.Context, task db.Task, pull 
 		return nil
 	}
 	if head.GetSHA() != task.PublishedSha && head.GetSHA() != candidate {
-		return errPublicationInvalid
+		if !commitSHA.MatchString(head.GetSHA()) {
+			return errPublicationInvalid
+		}
+		return errBranchMoved
 	}
-	return s.verifyWritableHead(ctx, task.SourceRepository, head)
+	return s.verifyWritableHead(ctx, task.SourceRepository, head.GetRef(), head.GetSHA())
+}
+
+func (s *Service) recordWorkspaceHead(ctx context.Context, taskID, head string) error {
+	if err := s.store.RecordWorkspaceHead(ctx, db.RecordWorkspaceHeadParams{
+		ID:          taskID,
+		ExpectedSha: head,
+	}); err != nil {
+		s.logError(ctx, "cannot record workspace head", err)
+		return errExecutionState
+	}
+	return nil
 }
 
 func (s *Service) recordPublishedHead(ctx context.Context, taskID, head string) error {

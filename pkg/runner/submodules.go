@@ -29,7 +29,7 @@ func (w Workspace) stageSubmodules(ctx context.Context, pat, head string, update
 	if !w.Submodules {
 		return nil
 	}
-	diff, err := controllerGit(ctx, w.Repository, "", "diff", "--raw", "--no-renames", "--ignore-submodules=none", w.Published, head)
+	diff, err := controllerGit(ctx, w.Repository, "", "diff", "--raw", "--no-renames", "--ignore-submodules=none", w.Expected, head)
 	if err != nil {
 		return err
 	}

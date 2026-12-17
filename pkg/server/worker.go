@@ -232,13 +232,9 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 		return outcome, safePhaseError(err, runner.ErrAgentFailed)
 	}
 	s.logger.DebugContext(ctx, "verifying workspace after OpenCode")
-	if err := space.Verify(ctx); err != nil {
-		s.logError(ctx, "workspace verification failed", err)
-		return outcome, safePhaseError(err, errWorkspace)
-	}
 	changed, err := space.HasChanges(ctx)
 	if err != nil {
-		s.logError(ctx, "workspace change detection failed", err)
+		s.logError(ctx, "workspace verification failed", err)
 		return outcome, safePhaseError(err, errWorkspace)
 	}
 	s.logger.DebugContext(ctx, "workspace checked for changes", "changed", changed)
@@ -449,7 +445,7 @@ func (s *Service) recordOutcome(ctx context.Context, q *db.Queries, taskID strin
 
 var (
 	errWorkspace                = errors.New("Workspace could not be prepared or verified.")
-	errSyncHead                 = errors.New("Could not synchronize the workspace with the updated pull request head.")
+	errSyncHead                 = errors.New("Could not synchronize the workspace with the updated branch head.")
 	errTaskData                 = errors.New("Encrypted task data could not be read.")
 	errExecutionState           = errors.New("Execution state could not be updated.")
 	errTagSetup                 = errors.New("Task tag setup failed.")
@@ -464,7 +460,8 @@ func safePhaseError(cause, summary error) error {
 		errors.Is(cause, runner.ErrConflictingIndex) {
 		return cause
 	}
-	for _, safe := range []error{errUnpublishedWorkspace, runner.ErrSubmoduleRemoval, runner.ErrSubmodules} {
+	for _, safe := range []error{errUnpublishedWorkspace, runner.ErrSubmoduleRemoval, runner.ErrSubmodules,
+		runner.ErrBranchTaken, runner.ErrBranchReplaced} {
 		if errors.Is(cause, safe) {
 			return safe
 		}

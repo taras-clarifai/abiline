@@ -44,7 +44,7 @@ func TestIntegrationSyncSubmodules(t *testing.T) {
 		return head
 	}
 	head := moduleHead()
-	if err := space.SyncHead(ctx, "private-token", head); !errors.Is(err, runner.ErrSubmodules) {
+	if err := space.SyncHead(ctx, "private-token", syncTarget(task, head)); !errors.Is(err, runner.ErrSubmodules) {
 		t.Fatalf("local file submodule: %v", err)
 	}
 	if changed, err := space.HasChanges(ctx); err != nil || changed {
@@ -65,7 +65,7 @@ func TestIntegrationSyncSubmodules(t *testing.T) {
 	if err := os.WriteFile(private, []byte("local"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := space.SyncHead(ctx, "private-token", head); !errors.Is(err, runner.ErrUnpublishedWorkspace) {
+	if err := space.SyncHead(ctx, "private-token", syncTarget(task, head)); !errors.Is(err, runner.ErrUnpublishedWorkspace) {
 		t.Fatalf("existing ignored directory: %v", err)
 	}
 	if err := os.Remove(private); err != nil {
@@ -84,7 +84,7 @@ func TestIntegrationSyncSubmodules(t *testing.T) {
 			commit(remote)
 			head = moduleHead()
 		}
-		if err := space.SyncHead(ctx, "private-token", head); err != nil {
+		if err := space.SyncHead(ctx, "private-token", syncTarget(task, head)); err != nil {
 			t.Fatal(err)
 		}
 		for name, content := range map[string]string{"dep/README": want, "dep/dep/README": "base\n"} {
@@ -100,7 +100,7 @@ func TestIntegrationSyncSubmodules(t *testing.T) {
 	}
 	fixtureGit(t, remote, "rm", "-f", "dep")
 	commit(remote)
-	if err := space.SyncHead(ctx, "private-token", moduleHead()); !errors.Is(err, runner.ErrSubmoduleRemoval) {
+	if err := space.SyncHead(ctx, "private-token", syncTarget(task, moduleHead())); !errors.Is(err, runner.ErrSubmoduleRemoval) {
 		t.Fatalf("unexpected submodule removal result: %v", err)
 	}
 	if changed, err := space.HasChanges(ctx); err != nil || changed {
@@ -148,7 +148,7 @@ func TestIntegrationInterruptedHeadSync(t *testing.T) {
 			head := update("README", "external\n")
 			if mode == "unignored file" {
 				first := update(".gitignore", "cache\n")
-				if err := space.SyncHead(ctx, "", first); err != nil {
+				if err := space.SyncHead(ctx, "", syncTarget(task, first)); err != nil {
 					t.Fatal(err)
 				}
 				if err := service.recordPublishedHead(ctx, task.ID, first); err != nil {
@@ -160,7 +160,7 @@ func TestIntegrationInterruptedHeadSync(t *testing.T) {
 					t.Fatal(err)
 				}
 				head = update(".gitignore", "")
-				if err := space.SyncHead(ctx, "", head); err == nil {
+				if err := space.SyncHead(ctx, "", syncTarget(task, head)); err == nil {
 					t.Fatal("accepted newly visible file")
 				}
 				if _, _, err := service.prepare(ctx, task.ID); err == nil {
@@ -172,7 +172,7 @@ func TestIntegrationInterruptedHeadSync(t *testing.T) {
 				if err := os.Remove(cache); err != nil {
 					t.Fatal(err)
 				}
-			} else if err := space.SyncHead(ctx, "", head); err != nil {
+			} else if err := space.SyncHead(ctx, "", syncTarget(task, head)); err != nil {
 				t.Fatal(err)
 			}
 			// Reopen with checkout completed but the new head not yet recorded in SQLite.

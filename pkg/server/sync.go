@@ -2,31 +2,94 @@ package server
 
 import (
 	"context"
+	"errors"
 
 	"gitlab.com/intmaker/abiline/pkg/db"
+	"gitlab.com/intmaker/abiline/pkg/runner"
 )
 
+var (
+	errBranchCheck = errors.New("Could not verify the issue branch. Retry after checking GitHub access.")
+	errBranchGone  = errors.New("The published branch is missing. Ask a maintainer to restore it before retrying.")
+	errBranchOwner = errors.New("A pull request already exists for the issue branch but could not be verified. Ask a maintainer to check branch ownership before retrying.")
+)
+
+func (s *Service) issueBranchHead(ctx context.Context, task db.Task) (string, error) {
+	if task.PublishedSha == "" {
+		base, err := s.workspace(task).PendingBaseUpdate(ctx, s.cfg.GitHubPAT)
+		if err != nil {
+			s.logError(ctx, "cannot verify unpublished issue branch", err, "branch", task.Branch)
+			return "", safePhaseError(err, errBranchCheck)
+		}
+		return base, nil
+	}
+	head, err := s.workspace(task).RemoteHead(ctx, s.cfg.GitHubPAT)
+	if err != nil {
+		s.logError(ctx, "cannot inspect issue branch", err, "branch", task.Branch)
+		return "", safePhaseError(err, errBranchCheck)
+	}
+	if head == "" {
+		return "", errBranchGone
+	}
+	pull, err := s.findPublicationPR(ctx, task)
+	if err != nil {
+		s.logError(ctx, "cannot verify issue branch ownership", err, "branch", task.Branch)
+		if errors.Is(err, errPublicationInvalid) {
+			return "", errBranchOwner
+		}
+		return "", errBranchCheck
+	}
+	if pull != nil && (pull.GetState() != "open" || pull.GetHead().GetSHA() != head) {
+		return "", errBranchOwner
+	}
+	return head, s.verifyWritableHead(ctx, task.SourceRepository, task.Branch, head)
+}
+
+func syncTarget(task db.Task, head string) runner.SyncTarget {
+	branch := task.Branch
+	if task.PublishedSha == "" {
+		branch = task.BaseBranch
+	}
+	return runner.SyncTarget{
+		Branch:          branch,
+		SHA:             head,
+		FastForwardOnly: !task.PullNumber.Valid,
+	}
+}
+
 func (s *Service) syncWorkspace(ctx context.Context, task *db.Task, head string) error {
-	if head == "" || head == task.PublishedSha {
+	if !task.PullNumber.Valid {
+		var err error
+		head, err = s.issueBranchHead(ctx, *task)
+		if err != nil {
+			return err
+		}
+	}
+	if head == task.PublishedSha {
 		return nil
 	}
-	if task.ExpectedSha != task.PublishedSha {
-		return errUnpublishedWorkspace
-	}
-	s.logger.InfoContext(ctx, "synchronizing updated pull request", "branch", task.Branch,
+	target := syncTarget(*task, head)
+	s.logger.InfoContext(ctx, "synchronizing updated branch", "branch", target.Branch,
 		"published_sha", task.PublishedSha, "actual_sha", head)
-	if err := s.workspace(*task).SyncHead(ctx, s.cfg.GitHubPAT, head); err != nil {
-		s.logError(ctx, "pull request synchronization failed", err, "expected_sha", head)
+	if err := s.workspace(*task).SyncHead(ctx, s.cfg.GitHubPAT, target); err != nil {
+		s.logError(ctx, "branch synchronization failed", err, "expected_sha", head)
 		return safePhaseError(err, errSyncHead)
 	}
 	return s.completeSync(ctx, task, head)
 }
 
 func (s *Service) completeSync(ctx context.Context, task *db.Task, head string) error {
-	if err := s.recordPublishedHead(ctx, task.ID, head); err != nil {
-		return err
+	if task.PublishedSha == "" {
+		if err := s.recordWorkspaceHead(ctx, task.ID, head); err != nil {
+			return err
+		}
+	} else {
+		if err := s.recordPublishedHead(ctx, task.ID, head); err != nil {
+			return err
+		}
+		task.PublishedSha = head
 	}
-	task.ExpectedSha, task.PublishedSha = head, head
+	task.ExpectedSha = head
 	if err := s.workspace(*task).ClearSync(ctx, head); err != nil {
 		s.logError(ctx, "cannot clear workspace synchronization intent", err)
 		return safePhaseError(err, errSyncHead)

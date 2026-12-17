@@ -10,17 +10,50 @@ import (
 
 const syncRef = "refs/abiline/sync"
 
-// ReuseHead accepts only the recorded checkout or a clean checkout pinned by controller Git before a sync.
-func (w Workspace) ReuseHead(ctx context.Context) (string, error) {
-	if err := w.verifyIdentity(ctx); err != nil {
+var (
+	ErrBranchTaken    = errors.New("The issue branch already exists without a confirmed push from this task. Ask a maintainer to check branch ownership before retrying.")
+	ErrBranchReplaced = errors.New("The remote history has diverged from the saved commit. Ask a maintainer to reconcile the branch before retrying.")
+)
+
+// PendingBaseUpdate checks the base and the intended destination in one remote snapshot.
+func (w Workspace) PendingBaseUpdate(ctx context.Context, pat string) (string, error) {
+	base, branch := "refs/heads/"+w.BaseBranch, "refs/heads/"+w.Branch
+	refs, err := controllerGit(ctx, w.Repository, pat, "ls-remote", "--refs", w.Remote, base, branch)
+	if err != nil {
 		return "", err
 	}
-	head, err := w.localGit(ctx, "rev-parse", "--verify", "HEAD^{commit}")
-	if err != nil || !shaPattern.MatchString(head) {
-		return "", errors.Join(ErrWorkspaceIdentity, err)
+	var head string
+	for line := range strings.SplitSeq(refs, "\n") {
+		sha, ref, _ := strings.Cut(line, "\t")
+		if ref == branch {
+			return "", ErrBranchTaken
+		}
+		if ref != base || !shaPattern.MatchString(sha) || head != "" {
+			return "", ErrRemoteChanged
+		}
+		head = sha
+	}
+	if head == w.Expected {
+		return "", nil
+	}
+	previous, err := controllerGit(ctx, w.Repository, "", "rev-parse", "--verify", "refs/abiline/base^{commit}")
+	if err != nil || previous == head {
+		return "", err
+	}
+	if previous != w.Expected {
+		return "", ErrUnpublishedWorkspace
+	}
+	return head, nil
+}
+
+// ReuseHead accepts only the recorded checkout or a clean checkout pinned by controller Git before a sync.
+func (w Workspace) ReuseHead(ctx context.Context) (string, error) {
+	head, err := w.identityHead(ctx)
+	if err != nil {
+		return "", err
 	}
 	var target string
-	if w.Published != "" && w.Expected == w.Published {
+	if w.Published == "" || w.Expected == w.Published {
 		target, err = controllerGit(ctx, w.Repository, "", "for-each-ref", "--format=%(objectname)", syncRef)
 		if err != nil {
 			return "", err
@@ -49,27 +82,48 @@ func (w Workspace) ReuseHead(ctx context.Context) (string, error) {
 }
 
 func (w Workspace) ClearSync(ctx context.Context, target string) error {
+	// Advance the outgoing change scan's baseline only after SQLite records the new checkout.
+	if w.Published == "" && w.Expected == target {
+		if _, err := controllerGit(ctx, w.Repository, "", "update-ref", "refs/abiline/base", target); err != nil {
+			return err
+		}
+	}
 	_, err := controllerGit(ctx, w.Repository, "", "update-ref", "-d", syncRef, target)
 	return err
 }
 
-// SyncHead imports a verified PR tip without giving workspace Git the PAT or access to controller Git.
-func (w Workspace) SyncHead(ctx context.Context, pat, head string) (returnErr error) {
-	if !shaPattern.MatchString(head) || !shaPattern.MatchString(w.Published) || w.Expected != w.Published {
+type SyncTarget struct {
+	Branch          string
+	SHA             string
+	FastForwardOnly bool
+}
+
+// SyncHead imports a verified branch tip without giving workspace Git the PAT or access to controller Git.
+func (w Workspace) SyncHead(ctx context.Context, pat string, target SyncTarget) (returnErr error) {
+	head := target.SHA
+	if target.Branch == "" || !shaPattern.MatchString(head) || !shaPattern.MatchString(w.Expected) {
 		return ErrWorkspaceIdentity
+	}
+	if w.Published != "" && w.Published != w.Expected {
+		return ErrUnpublishedWorkspace
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	const incoming = "refs/abiline/incoming"
 	if _, err := controllerGit(ctx, w.Repository, pat, "fetch", "--no-tags", "--no-recurse-submodules",
-		w.Remote, "+refs/heads/"+w.Branch+":"+incoming); err != nil {
+		w.Remote, "+refs/heads/"+target.Branch+":"+incoming); err != nil {
 		return err
 	}
 	actual, err := controllerGit(ctx, w.Repository, "", "rev-parse", "--verify", incoming+"^{commit}")
 	if err != nil || actual != head {
 		return errors.Join(ErrRemoteChanged, err)
 	}
-	if err := w.importHead(ctx, w.Repository, ".", head+"\n^"+w.Published); err != nil {
+	if target.FastForwardOnly {
+		if _, err := controllerGit(ctx, w.Repository, "", "merge-base", "--is-ancestor", w.Expected, head); err != nil {
+			return errors.Join(ErrBranchReplaced, err)
+		}
+	}
+	if err := w.importHead(ctx, w.Repository, ".", head+"\n^"+w.Expected); err != nil {
 		return err
 	}
 	var update submoduleUpdate
@@ -81,7 +135,7 @@ func (w Workspace) SyncHead(ctx context.Context, pat, head string) (returnErr er
 	if err := w.stageSubmodules(ctx, pat, head, &update); err != nil {
 		return err
 	}
-	changed, err := w.verifiedChanges(ctx)
+	changed, err := w.HasChanges(ctx)
 	if err != nil || changed {
 		return errors.Join(ErrWorkspaceIdentity, err)
 	}
@@ -102,7 +156,7 @@ func (w Workspace) SyncHead(ctx context.Context, pat, head string) (returnErr er
 		}
 	}
 	w.Expected = head
-	changed, err = w.verifiedChanges(ctx)
+	changed, err = w.HasChanges(ctx)
 	if err != nil || changed {
 		return errors.Join(ErrWorkspaceIdentity, err)
 	}
