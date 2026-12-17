@@ -163,25 +163,40 @@ func (a *api) postOnce(ctx context.Context, path string, body []byte, accepted [
 	response, err := io.ReadAll(io.LimitReader(reply.Body, responseLimit+1))
 	fmt.Fprintf(a.log, "POST %s -> %d %s (%s, request_id=%q)\n", path, reply.StatusCode,
 		http.StatusText(reply.StatusCode), time.Since(start).Round(time.Millisecond), reply.Header.Get("X-Request-ID"))
-	if !slices.Contains(accepted, reply.StatusCode) {
-		var failure struct {
-			Reason string `json:"error"`
+	complete := err == nil && len(response) <= responseLimit
+	if slices.Contains(accepted, reply.StatusCode) {
+		if !complete {
+			return nil, fmt.Errorf("POST %s: %w", path, errTransport)
 		}
-		var reason string
-		if err == nil && len(response) <= responseLimit && json.Unmarshal(response, &failure) == nil &&
-			failure.Reason != "" && strings.IndexFunc(failure.Reason, func(r rune) bool { return r < ' ' || r > '~' }) < 0 {
-			reason = failure.Reason
-			fmt.Fprintf(a.log, "Server rejected request: %s\n", reason)
-		}
-		return nil, responseError{
-			path:       path,
-			status:     reply.StatusCode,
-			reason:     reason,
-			retryAfter: reply.Header.Get("Retry-After"),
+		return response, nil
+	}
+
+	var reason string
+	if complete {
+		reason = rejectionReason(response)
+	}
+	if reason != "" {
+		fmt.Fprintf(a.log, "Server rejected request: %s\n", reason)
+	}
+	return nil, responseError{
+		path:       path,
+		status:     reply.StatusCode,
+		reason:     reason,
+		retryAfter: reply.Header.Get("Retry-After"),
+	}
+}
+
+func rejectionReason(body []byte) string {
+	var failure struct {
+		Reason string `json:"error"`
+	}
+	if json.Unmarshal(body, &failure) != nil {
+		return ""
+	}
+	for _, r := range failure.Reason {
+		if r < ' ' || r > '~' {
+			return ""
 		}
 	}
-	if err != nil || len(response) > responseLimit {
-		return nil, fmt.Errorf("POST %s: %w", path, errTransport)
-	}
-	return response, nil
+	return failure.Reason
 }
