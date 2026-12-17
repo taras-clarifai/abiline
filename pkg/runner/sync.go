@@ -69,10 +69,8 @@ func (w Workspace) ReuseHead(ctx context.Context) (string, error) {
 	if changed {
 		return "", ErrUnpublishedWorkspace
 	}
-	if w.Submodules {
-		if err := w.verifySubmodules(ctx); err != nil {
-			return "", err
-		}
+	if err := w.verifySubmodules(ctx); err != nil {
+		return "", err
 	}
 	// A crash before checkout or after the SQLite update only leaves a stale intent.
 	if target != "" && head == w.Expected {
@@ -145,15 +143,11 @@ func (w Workspace) SyncHead(ctx context.Context, pat string, target SyncTarget) 
 	if _, err := w.localGit(ctx, "checkout", "--no-overwrite-ignore", "--no-recurse-submodules", "-B", w.Branch, head, "--"); err != nil {
 		return err
 	}
-	if len(update.pins) != 0 {
-		if err := w.installSubmodules(ctx, update); err != nil {
-			return errors.Join(ErrSubmodules, err)
-		}
+	if err := w.installSubmodules(ctx, update); err != nil {
+		return errors.Join(ErrSubmodules, err)
 	}
-	if w.Submodules {
-		if err := w.verifySubmodules(ctx); err != nil {
-			return err
-		}
+	if err := w.verifySubmodules(ctx); err != nil {
+		return err
 	}
 	w.Expected = head
 	changed, err = w.HasChanges(ctx)

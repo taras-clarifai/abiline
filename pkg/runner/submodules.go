@@ -127,33 +127,21 @@ func (w Workspace) changedPins(ctx context.Context, stage string) ([]submodulePi
 }
 
 func (w Workspace) installSubmodules(ctx context.Context, update submoduleUpdate) error {
+	if len(update.pins) == 0 {
+		return nil
+	}
 	for _, pin := range update.pins {
-		path := pin.path
-		source, dest := filepath.Join(update.stage, path), filepath.Join(w.Path, path)
-		if resolved, err := filepath.EvalSymlinks(dest); err != nil || resolved != dest {
-			return ErrSubmodules
-		}
-		if _, err := os.Lstat(filepath.Join(dest, ".git")); errors.Is(err, os.ErrNotExist) {
-			if _, err := w.localGit(ctx, "-C", path, "init", "--template="); err != nil {
-				return err
-			}
-			remote, err := controllerGit(ctx, source, "", "remote", "get-url", "origin")
-			if err != nil {
-				return err
-			}
-			if _, err := w.localGit(ctx, "-C", path, "remote", "add", "origin", remote); err != nil {
-				return err
-			}
-		} else if err != nil {
+		source := filepath.Join(update.stage, pin.path)
+		if err := w.prepareSubmodule(ctx, source, pin.path); err != nil {
 			return err
 		}
-		if err := w.importHead(ctx, source, path, pin.sha); err != nil {
+		if err := w.importHead(ctx, source, pin.path, pin.sha); err != nil {
 			return err
 		}
-		if _, err := w.localGit(ctx, "-C", path, "checkout", "--detach", "--no-overwrite-ignore", "--no-recurse-submodules", pin.sha); err != nil {
+		if _, err := w.localGit(ctx, "-C", pin.path, "checkout", "--detach", "--no-overwrite-ignore", "--no-recurse-submodules", pin.sha); err != nil {
 			return err
 		}
-		if _, err := w.localGit(ctx, "-C", path, "submodule", "init"); err != nil {
+		if _, err := w.localGit(ctx, "-C", pin.path, "submodule", "init"); err != nil {
 			return err
 		}
 	}
@@ -161,7 +149,29 @@ func (w Workspace) installSubmodules(ctx context.Context, update submoduleUpdate
 	return err
 }
 
+func (w Workspace) prepareSubmodule(ctx context.Context, source, path string) error {
+	dest := filepath.Join(w.Path, path)
+	if resolved, err := filepath.EvalSymlinks(dest); err != nil || resolved != dest {
+		return ErrSubmodules
+	}
+	if _, err := os.Lstat(filepath.Join(dest, ".git")); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if _, err := w.localGit(ctx, "-C", path, "init", "--template="); err != nil {
+		return err
+	}
+	remote, err := controllerGit(ctx, source, "", "remote", "get-url", "origin")
+	if err != nil {
+		return err
+	}
+	_, err = w.localGit(ctx, "-C", path, "remote", "add", "origin", remote)
+	return err
+}
+
 func (w Workspace) verifySubmodules(ctx context.Context) error {
+	if !w.Submodules {
+		return nil
+	}
 	status, err := w.localGit(ctx, "submodule", "status", "--recursive")
 	if err != nil {
 		return err
