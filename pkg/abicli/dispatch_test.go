@@ -271,7 +271,7 @@ func TestIssueOpenedEligibility(t *testing.T) {
 func TestIssueDispatch(t *testing.T) {
 	const eventFormat = `{
 	  "action":"created","repository":{"full_name":"owner/repo","default_branch":"main"},
-	  "issue":{"number":42,"title":"Fix API","body":"Visible <details><summary>Hide</summary> secret</details> description"},
+	  "issue":{"number":42,"title":"Fix API","body":"Visible <details><summary>Hide</summary> secret</details> description\n@abi task-start\nabi-tag: old-cache\n@abi task-restart Old instructions"},
 	  "comment":{"id":9007199254740993,"body":%q,"user":{"login":"alice"}}
 	}`
 	const command = "@ABI fix <span>hidden command</span> pagination"
@@ -363,6 +363,7 @@ func TestIssueDispatch(t *testing.T) {
 					fmt.Fprint(w, `[{"id":123,"body":"Earlier <!-- hidden --> discussion","user":{"login":"bob"}},
 						{"id":124,"body":"@abi task-stop"},{"id":125,"body":"@ABI task-cancel "},{"id":126,"body":"  @abi\ntask-abort"},
 						{"id":127,"body":" @abi\ttask-finish "},{"id":128,"body":"@abi task-finish the docs"},
+						{"id":129,"body":"@abi TASK-START"},{"id":130,"body":"@abi task-status\nKeep this discussion"},
 						{"id":9007199254740993,"body":"trigger duplicate","user":{"login":"alice"}}]`)
 				case "/tasks/init":
 					inits.Add(1)
@@ -445,13 +446,14 @@ func TestIssueDispatch(t *testing.T) {
 			if strings.Join(strings.Fields(submitted.Message), " ") != "fix pagination" {
 				t.Errorf("message = %q", submitted.Message)
 			}
-			for _, text := range []string{"Fix API", "Visible", "description", "Earlier", "discussion", "@abi task-finish the docs"} {
+			for _, text := range []string{"Fix API", "Visible", "description", "Earlier", "discussion", "@abi task-finish the docs", "Keep this discussion"} {
 				if !strings.Contains(submitted.Context, text) {
 					t.Errorf("missing %q in context %q", text, submitted.Context)
 				}
 			}
-			for _, text := range []string{"secret", "<", "hidden", "trigger duplicate", "task-stop", "task-cancel", "task-abort", "@abi\ttask-finish"} {
-				if strings.Contains(submitted.Context, text) {
+			for _, text := range []string{"secret", "<", "hidden", "trigger duplicate", "task-stop", "task-cancel", "task-abort",
+				"@abi\ttask-finish", "task-start", "task-restart", "Old instructions", "old-cache", "task-status"} {
+				if strings.Contains(strings.ToLower(submitted.Context), strings.ToLower(text)) {
 					t.Errorf("found %q in context %q", text, submitted.Context)
 				}
 			}

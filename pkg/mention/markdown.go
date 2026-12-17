@@ -2,6 +2,7 @@ package mention
 
 import (
 	"bytes"
+	"iter"
 	"strings"
 
 	"github.com/yuin/goldmark/ast"
@@ -29,6 +30,20 @@ func plainTextStarts(body string) []bool {
 		clear(starts[previous:])
 	}
 	return starts
+}
+
+func plainLines(body string, starts []bool) iter.Seq2[int, string] {
+	return func(yield func(int, string) bool) {
+		var offset int
+		for line := range strings.Lines(body) {
+			indent := len(line) - len(strings.TrimLeft(line, " "))
+			pos := offset + indent
+			if indent <= 3 && pos < len(starts) && starts[pos] && !yield(offset, line) {
+				return
+			}
+			offset += len(line)
+		}
+	}
 }
 
 func markTextStarts(node ast.Node, starts []bool) {

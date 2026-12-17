@@ -76,12 +76,32 @@ func ParseIssueStart(body, title, bot string) (string, Directives) {
 	return message, directives
 }
 
-// ParseIssueBody keeps ordinary descriptions intact for follow-up requests.
 func ParseIssueBody(body, bot string) (string, Directives, bool) {
 	if !strings.Contains(body, "@") {
 		return PlainText(body), Directives{}, false
 	}
 	return splitIssueLines(body, bot, issueDescription)
+}
+
+// ContextText removes task command lines without using them to decide what to dispatch.
+func ContextText(body, bot string, issueDescriptionBody bool) string {
+	if !strings.Contains(body, "@") {
+		return PlainText(body)
+	}
+	plain := plainTextStarts(body)
+	omit := make([]bool, len(body))
+	if issueDescriptionBody {
+		_, starts := omitIssueLines(body, bot, issueDescription, plain, omit)
+		if starts != 1 {
+			clear(omit)
+		}
+	}
+	for offset, line := range plainLines(body, plain) {
+		if taskCommand(line, bot) == "start" || Control(line, bot) != "" {
+			omitLine(omit[offset : offset+len(line)])
+		}
+	}
+	return plainText(body, omit)
 }
 
 func Parse(body, bot string, issue bool) (control, message string, directives Directives) {
@@ -102,17 +122,18 @@ func Parse(body, bot string, issue bool) (control, message string, directives Di
 }
 
 func splitIssueLines(body, bot string, mode issueMode) (string, Directives, bool) {
-	plain := plainTextStarts(body)
 	omit := make([]bool, len(body))
+	directives, starts := omitIssueLines(body, bot, mode, plainTextStarts(body), omit)
+	if mode == issueDescription && starts != 1 {
+		return PlainText(body), Directives{}, false
+	}
+	return plainText(body, omit), directives, starts == 1
+}
+
+func omitIssueLines(body, bot string, mode issueMode, plain, omit []bool) (Directives, int) {
 	var directives Directives
-	var starts, offset int
-	for line := range strings.Lines(body) {
-		indent := len(line) - len(strings.TrimLeft(line, " "))
-		pos := offset + indent
-		offset += len(line)
-		if indent > 3 || pos >= len(plain) || !plain[pos] {
-			continue
-		}
+	var starts int
+	for offset, line := range plainLines(body, plain) {
 		key, value, ok := strings.Cut(line, ":")
 		switch {
 		case ok && key == "abi-repo":
@@ -126,12 +147,13 @@ func splitIssueLines(body, bot string, mode issueMode) (string, Directives, bool
 		default:
 			continue
 		}
-		for i := offset - len(line); i < offset; i++ {
-			omit[i] = true
-		}
+		omitLine(omit[offset : offset+len(line)])
 	}
-	if mode == issueDescription && starts != 1 {
-		return PlainText(body), Directives{}, false
+	return directives, starts
+}
+
+func omitLine(omit []bool) {
+	for i := range omit {
+		omit[i] = true
 	}
-	return plainText(body, omit), directives, starts == 1
 }

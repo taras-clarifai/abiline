@@ -23,7 +23,7 @@ func TestPullDispatch(t *testing.T) {
 	const issue = `"issue":{"number":12,"pull_request":{"url":"https://api.github.com/repos/owner/repo/pulls/12"}}`
 	const review = `{"id":456,"body":"@abi fix <span>hidden</span> review feedback","state":"COMMENTED",
 	  "commit_id":"` + sha + `","submitted_at":"2026-10-17T12:00:00Z","user":{"id":7,"login":"reviewer"}}`
-	const pull = `{"number":12,"title":"Fix the API","body":"PR description","state":"open",
+	const pull = `{"number":12,"title":"Fix the API","body":"PR description\n@abi task-start","state":"open",
 	  "base":{"ref":"main","repo":{"full_name":"owner/repo"}},
 	  "head":{"ref":"topic","sha":"` + sha + `","repo":{"id":10,"full_name":"owner/repo"}}}`
 
@@ -102,13 +102,13 @@ func TestPullDispatch(t *testing.T) {
 					reviewFetches.Add(1)
 					fmt.Fprint(w, review)
 				case path + "/pulls/12/reviews":
-					fmt.Fprint(w, `[`+review+`,{"id":444,"body":"Previous review","state":"COMMENTED"},{"id":445,"body":"@abi task-status"}]`)
+					fmt.Fprint(w, `[`+review+`,{"id":444,"body":"Previous review\n@abi task-start","state":"COMMENTED"},{"id":445,"body":"@abi task-status"}]`)
 				case path + "/issues/12/comments":
 					fmt.Fprint(w, `[{"id":123,"body":"update PR"},{"id":222,"body":"Earlier discussion"},
 						{"id":223,"body":" \n@ABI\ttask-status \r\n"},{"id":224,"body":"@abi task-status page needs work"},
 						{"id":225,"body":"Control reply\n\n<!-- abiline:status -->"}]`)
 				case path + "/pulls/12/comments", path + "/pulls/12/reviews/456/comments":
-					fmt.Fprint(w, `[{"id":777,"pull_request_review_id":456,"path":"api.go","line":42,"body":"Inline <i>hidden</i> feedback"},
+					fmt.Fprint(w, `[{"id":777,"pull_request_review_id":456,"path":"api.go","line":42,"body":"Inline <i>hidden</i> feedback\n@abi task-start"},
 						{"id":778,"path":"api.go","body":"@abi TASK-STATUS"}]`)
 				case path + "/pulls/12/files":
 					if r.URL.Query().Get("page") == "2" {
@@ -149,7 +149,8 @@ func TestPullDispatch(t *testing.T) {
 						t.Errorf("trigger or HTML leaked into context: %q", body.Context)
 					}
 					if !strings.Contains(body.Context, "@abi task-status page needs work") ||
-						strings.Count(strings.ToLower(body.Context), "status") != 1 || strings.Contains(body.Context, "Control reply") {
+						strings.Count(strings.ToLower(body.Context), "status") != 1 || strings.Contains(body.Context, "Control reply") ||
+						strings.Contains(body.Context, "task-start") {
 						t.Errorf("incorrect control filtering: %q", body.Context)
 					}
 					w.WriteHeader(http.StatusAccepted)

@@ -28,15 +28,22 @@ func TestIssueStartFollowupContext(t *testing.T) {
 			Number:     42,
 		},
 	}
-	for _, description := range []string{"", "Fix pagination"} {
+	for _, tt := range []struct {
+		body, description string
+	}{
+		{"@abi task-start\nabi-tag: db", ""},
+		{"@abi task-start\nabi-tag: db\nFix pagination", "Fix pagination"},
+		{"@abi task-start\nFix pagination\n @ABI\tTASK-START \r\n@abi task-finish", "Fix pagination"},
+		{"@abi task-start\n\n```\n@abi task-stop\n```\n\n> @abi task-status", "```\n@abi task-stop\n```\n\n> @abi task-status"},
+	} {
 		issue := &github.Issue{
 			Title: new("Fix API"),
-			Body:  new("@abi task-start\nabi-tag: db\n" + description),
+			Body:  new(tt.body),
 		}
 		content, err := issueContext(t.Context(), githubTestClient(t, server.URL), tr, issue, io.Discard)
-		if err != nil || strings.Contains(content, "task-start") || strings.Contains(content, "abi-tag:") ||
-			!strings.Contains(content, description) || strings.Count(content, "Fix API") != 1 {
-			t.Errorf("unexpected follow-up context: %q (%v)", content, err)
+		_, got, ok := strings.Cut(content, "\nDescription:\n")
+		if err != nil || !ok || strings.TrimSuffix(got, "\n\nDiscussion:") != tt.description {
+			t.Errorf("body %q: unexpected follow-up context %q (%v)", tt.body, content, err)
 		}
 	}
 }

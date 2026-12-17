@@ -99,7 +99,7 @@ Custom clients can send `"effort":"hard"` on `POST /tasks/init`. Omit `effort` f
 
 ## Dispatch a command
 
-For comments and reviews, `abi-cli` takes the text after `@abi` as the request. It collects the description, prior discussion and, for PRs, reviews, inline comments and changed file names. This context excludes the triggering body but includes its inline comments. The CLI strips HTML comments and elements with their contents, preserving Markdown code and autolinks. Use backticks or code blocks around code containing angle brackets.
+For comments and reviews, `abi-cli` takes the text after `@abi` as the request. It collects the description, prior discussion and, for PRs, reviews, inline comments and changed file names. This context excludes the triggering body but includes its inline comments. The CLI omits standalone task command lines, including any `@abi task-start` markers left in the description, and keeps surrounding prose and Markdown examples. It strips HTML comments and elements with their contents, preserving Markdown code and autolinks. Use backticks or code blocks around code containing angle brackets.
 
 When adapting the examples, keep these steps in the same job and use a private temporary directory for `ABI_WORKDIR`. Pass the protected `ABI_AGENT_API_KEY` secret to each `abi-cli` step, including finalization:
 

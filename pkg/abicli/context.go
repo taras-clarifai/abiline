@@ -29,7 +29,7 @@ func issueContext(ctx context.Context, gh *github.Client, t trigger, issue *gith
 	if t.event.Type == common.EventIssueOpened {
 		return strings.TrimSpace(text.String()), nil
 	}
-	description, _, _ := mention.ParseIssueBody(issue.GetBody(), t.bot)
+	description := mention.ContextText(issue.GetBody(), t.bot, true)
 	fmt.Fprintf(&text, "\nDescription:\n%s\n", clipText(description, fieldLimit))
 	discussion, err := discussionContext(ctx, gh, t)
 	if err != nil {
@@ -81,7 +81,7 @@ func (t trigger) commentBody(body string) string {
 	if strings.HasSuffix(strings.TrimSpace(body), common.StatusMarker) || mention.Control(body, t.bot) != "" {
 		return ""
 	}
-	return contextField(body)
+	return clipText(mention.ContextText(body, t.bot, false), fieldLimit)
 }
 
 func recentContext[T any](operation string, list func(*github.ListOptions) ([]T, *github.Response, error), render func(T) string) ([]string, error) {

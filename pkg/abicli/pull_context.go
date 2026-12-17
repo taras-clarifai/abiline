@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/go-github/v93/github"
 	"gitlab.com/intmaker/abiline/pkg/common"
+	"gitlab.com/intmaker/abiline/pkg/mention"
 )
 
 func pullContext(ctx context.Context, gh *github.Client, t trigger, pull *github.PullRequest, log io.Writer) (string, error) {
@@ -38,8 +39,9 @@ func pullContext(ctx context.Context, gh *github.Client, t trigger, pull *github
 		len(discussion), len(reviews), len(currentInline)+len(otherInline), len(files))
 	var text strings.Builder
 	writeHeader(&text, "Pull request", t.target, pull.GetTitle(), pull.GetHTMLURL(), pull.GetUser(), pull.Labels)
+	description := clipText(mention.ContextText(pull.GetBody(), t.bot, false), fieldLimit)
 	fmt.Fprintf(&text, "Base: %s\nHead: %s\n\nDescription:\n%s\n", contextField(pull.GetBase().GetRef()),
-		contextField(pull.GetHead().GetRef()), contextField(pull.GetBody()))
+		contextField(pull.GetHead().GetRef()), description)
 	writeSection(&text, "Inline comments on this review", currentInline, 6<<10)
 	writeSection(&text, "Discussion", discussion, fieldLimit)
 	writeSection(&text, "Previous reviews", reviews, fieldLimit)
