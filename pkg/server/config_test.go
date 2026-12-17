@@ -147,6 +147,23 @@ task_tags:
 	}
 }
 
+func TestConfigYAMLDiagnostics(t *testing.T) {
+	for input, want := range map[string]string{
+		"server:\n  port: 80: 90":          "line 2: mapping values are not allowed",
+		"agent:\n  command: [opencode]":    "line 2: field command not found",
+		"server:\n  port: 80\n  port: 81":  `line 3: mapping key "port" already defined at line 2`,
+		"server:\n  port: secret":          "line 2: cannot unmarshal !!str into int",
+		"server:\n  port: !!int secret":    "cannot decode !!str as a !!int",
+		"---\n{}\n---\n{}":                 "line 3: unexpected second YAML document",
+		"{}\n---\nserver:\n  port: 80: 90": "line 4: mapping values are not allowed",
+	} {
+		_, err := LoadConfig(strings.NewReader(input))
+		if !errors.Is(err, errInvalidYAML) || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "secret") {
+			t.Errorf("config %q: expected %q without scalar values, got %v", input, want, err)
+		}
+	}
+}
+
 func TestSeparateWorktrees(t *testing.T) {
 	dir := t.TempDir()
 	state := filepath.Join(dir, "controller")

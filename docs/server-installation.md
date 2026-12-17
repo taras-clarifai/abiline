@@ -305,6 +305,7 @@ Follow `sudo journalctl -fu abiline.service`. After editing YAML or credentials,
 
 | Symptom | Check |
 |---|---|
+| `controller stopped` with `invalid YAML configuration` | Check the `error` field for the file path, reason and line number when the YAML parser provides one. |
 | `active` but connection refused just after start | `Type=exec` reports success when the controller starts. It opens the listener after database startup and recovery. Use the retrying probe above and look for `listening` in the current invocation. |
 | Startup loop or `NAMESPACE` failure | Check `sudo systemctl cat abiline.service`, the installed binary and `/home/abiline/.jai`. Credentials must be root-only (0600); YAML must be readable by `abiline`. Check the first error in the journal. |
 | `startup recovery failed for task` and `Encrypted task data could not be read` | Check that `TASK_ENCRYPTION_KEY` matches the database. Restore the original key from backup and restart. A new random key cannot decrypt existing tasks. |

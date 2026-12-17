@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -60,6 +61,9 @@ func run(ctx context.Context, args []string, output io.Writer) (returnErr error)
 	}
 	cfg, err := server.LoadConfig(input)
 	if err != nil {
+		if *configPath != "" {
+			return fmt.Errorf("%s: %w", *configPath, err)
+		}
 		return err
 	}
 	logger := common.NewLoggerAtLevel(output, slog.LevelDebug)

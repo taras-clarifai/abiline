@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -29,7 +30,7 @@ const (
 )
 
 var (
-	errInvalidYAML     = errors.New("configuration must be a single YAML document with known fields")
+	errInvalidYAML     = errors.New("invalid YAML configuration")
 	errInvalidAddress  = errors.New("server requires a loopback host and a valid port")
 	errInvalidLimit    = errors.New("concurrency, timeouts and TTL must be positive and within range")
 	errInvalidQueue    = errors.New("server.max_queued must be positive")
@@ -233,12 +234,33 @@ func decodeConfig(input io.Reader) (*Config, error) {
 	decoder := yaml.NewDecoder(input)
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&cfg); err != nil && err != io.EOF {
-		return nil, errInvalidYAML
+		return nil, configYAMLError(err)
 	}
-	if err := decoder.Decode(new(any)); err != io.EOF {
-		return nil, errInvalidYAML
+	var extra yaml.Node
+	if err := decoder.Decode(&extra); err == nil {
+		return nil, fmt.Errorf("%w: line %d: unexpected second YAML document", errInvalidYAML, extra.Line)
+	} else if err != io.EOF {
+		return nil, configYAMLError(err)
 	}
 	return &cfg, nil
+}
+
+func configYAMLError(err error) error {
+	var details []string
+	if typeErr, ok := errors.AsType[*yaml.TypeError](err); ok {
+		details = slices.Clone(typeErr.Errors)
+	} else {
+		details = []string{strings.TrimPrefix(err.Error(), "yaml: ")}
+	}
+	for i, detail := range details {
+		// yaml.v3 quotes the offending scalar in backticks, including any embedded backticks.
+		if before, rest, ok := strings.Cut(detail, " `"); ok {
+			if end := strings.LastIndexByte(rest, '`'); end >= 0 {
+				details[i] = before + rest[end+1:]
+			}
+		}
+	}
+	return fmt.Errorf("%w: %s", errInvalidYAML, strings.Join(details, "; "))
 }
 
 func LoadConfig(input io.Reader) (*Config, error) {
