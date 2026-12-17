@@ -20,6 +20,26 @@ func (transport githubTestTransport) RoundTrip(request *http.Request) (*http.Res
 	return transport(request)
 }
 
+func TestInvalidGitHubResponse(t *testing.T) {
+	transport := githubTestTransport(func(*http.Request) (*http.Response, error) {
+		response := httptest.NewRecorder()
+		fmt.Fprint(response, `{"private":`)
+		return response.Result(), nil
+	})
+	client, err := github.NewClient(github.WithTransport(transport))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{
+		github: client,
+		logger: slog.New(slog.DiscardHandler),
+	}
+	_, err = service.getPull(t.Context(), "owner/backend", 12)
+	if !errors.Is(err, errGitHub) || err.Error() != "get pull request: GitHub returned an invalid response" {
+		t.Fatalf("unexpected validation failure: %v", err)
+	}
+}
+
 func TestVerifyWritableHeadBoundsGitHubBranchRequest(t *testing.T) {
 	transport := githubTestTransport(func(r *http.Request) (*http.Response, error) {
 		response := httptest.NewRecorder()

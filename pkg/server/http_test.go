@@ -14,11 +14,12 @@ import (
 
 func TestHTTPRateLimitSharesBurstAndRefills(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		var logs strings.Builder
 		service := &Service{
 			cfg: &Config{
 				APIKey: "test-key",
 			},
-			logger: slog.New(slog.DiscardHandler),
+			logger: slog.New(slog.NewTextHandler(&logs, nil)),
 		}
 		handler := service.Handler()
 		check := func(path, key string, want int) {
@@ -30,9 +31,9 @@ func TestHTTPRateLimitSharesBurstAndRefills(t *testing.T) {
 			if res.Code != want {
 				t.Fatalf("POST %s = %d, want %d", path, res.Code, want)
 			}
-			if want == http.StatusTooManyRequests &&
-				(res.Header().Get("Retry-After") != "1" || res.Header().Get("X-Request-ID") == "") {
-				t.Fatalf("rate-limited response headers = %v", res.Header())
+			if want == http.StatusTooManyRequests && (res.Header().Get("Retry-After") != "1" ||
+				res.Header().Get("X-Request-ID") == "" || !strings.Contains(res.Body.String(), "server request rate limit exceeded")) {
+				t.Fatalf("rate-limited response = %v %s", res.Header(), res.Body)
 			}
 		}
 		for range 4 {
@@ -56,5 +57,9 @@ func TestHTTPRateLimitSharesBurstAndRefills(t *testing.T) {
 		check(common.EndpointTasks, "test-key", http.StatusTooManyRequests)
 		check("/unknown", "", http.StatusNotFound)
 		check(common.EndpointTasks, "invalid", http.StatusTooManyRequests)
+		// Three authenticated rejections and one warning per second for rejected traffic.
+		if got := strings.Count(logs.String(), "server request rate limit exceeded"); got != 5 {
+			t.Errorf("got %d rate limit warnings, want 5: %s", got, &logs)
+		}
 	})
 }

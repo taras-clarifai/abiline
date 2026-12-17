@@ -107,11 +107,16 @@ func (s *Service) Handler() http.Handler {
 	return s.handler(rate.Every(time.Second))
 }
 
-func (s *Service) limitRequests(limiter *rate.Limiter, next http.Handler) http.Handler {
+func (s *Service) limitRequests(limiter, warnings *rate.Limiter, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !limiter.Allow() {
+			const reason = "server request rate limit exceeded"
 			w.Header().Set("Retry-After", "1")
-			common.RejectRequest(s.logger, w, r, http.StatusTooManyRequests, "server request rate limit exceeded")
+			if warnings == nil || warnings.Allow() {
+				common.RejectRequest(s.logger, w, r, http.StatusTooManyRequests, reason)
+			} else {
+				common.WriteJSON(w, http.StatusTooManyRequests, map[string]string{"error": reason})
+			}
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -121,7 +126,8 @@ func (s *Service) limitRequests(limiter *rate.Limiter, next http.Handler) http.H
 func (s *Service) handler(limit rate.Limit) http.Handler {
 	authenticated := rate.NewLimiter(limit, 5)
 	rejected := rate.NewLimiter(limit, 5)
-	denied := s.limitRequests(rejected, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	rejectedWarnings := rate.NewLimiter(rate.Every(time.Second), 1)
+	denied := s.limitRequests(rejected, rejectedWarnings, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		common.RejectRequest(s.logger, w, r, http.StatusUnauthorized, "missing or invalid API key")
 	}))
@@ -132,14 +138,14 @@ func (s *Service) handler(limit rate.Limit) http.Handler {
 			handler(w, r)
 			s.logger.DebugContext(r.Context(), "request handled", "duration_ms", time.Since(start).Milliseconds())
 		})
-		return common.BearerAuth(s.cfg.APIKey, s.limitRequests(authenticated, logged), denied)
+		return common.BearerAuth(s.cfg.APIKey, s.limitRequests(authenticated, nil, logged), denied)
 	}
 	mux := http.NewServeMux()
 	mux.Handle("POST "+common.EndpointTasksInit, protected(s.initTask))
 	mux.Handle("POST "+common.EndpointTasks, protected(s.submitTask))
 	mux.Handle("POST "+common.EndpointTasksControl, protected(s.controlTask))
 	mux.Handle("POST "+common.EndpointTasksFinalize, protected(s.finalizeTask))
-	unknown := s.limitRequests(rejected, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	unknown := s.limitRequests(rejected, rejectedWarnings, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		probe := *r
 		probe.Method = http.MethodPost
 		if _, pattern := mux.Handler(&probe); pattern != "" {

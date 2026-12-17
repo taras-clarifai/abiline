@@ -356,6 +356,9 @@ func (s *Service) verifySource(ctx context.Context, source *common.IssueSource) 
 func (s *Service) githubValidationError(ctx context.Context, step string, response *github.Response, err error) error {
 	if response != nil && response.Response != nil {
 		s.logFailure(ctx, "GitHub validation failed", errGitHub.Error(), response.Response, "step", step)
+		if response.StatusCode >= 200 && response.StatusCode < 300 {
+			return reject(errGitHub, step+": GitHub returned an invalid response")
+		}
 		if response.StatusCode == http.StatusNotFound {
 			return reject(errNotFound, step+": GitHub returned 404; check the target and server token access")
 		}
