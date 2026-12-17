@@ -49,9 +49,12 @@ agent:
   opencode_command: [/bin/false, "one argument", --, opencode]
   default_model: provider/standard
   default_reasoning_level: low
-  effort_models:
-    easy: provider/small
-    hard: provider/large#high
+  effort_levels:
+    easy:
+      model: provider/small
+    hard:
+      model: provider/large
+      reasoning_level: high
 workspace: {git_command: [/usr/bin/env, git]}
 environment: {publishable_names: [CI_DATABASE_MODE, NODE_VERSION]}
 hooks: {command: [/bin/bash, -s]}
@@ -90,8 +93,12 @@ task_tags:
 		"agent: {opencode_command: []}",
 		"agent: {opencode_command: [tools/opencode]}",
 		"agent: {opencode_command: [missing]}",
-		"agent: {effort_models: {high: provider/large}}",
-		"agent: {effort_models: {easy: ''}}",
+		"agent: {effort_levels: {high: {model: provider/large}}}",
+		"agent: {effort_levels: {easy: {model: ''}}}",
+		"agent: {effort_levels: {hard: {reasoning_level: high}}}",
+		"agent: {effort_levels: {easy: {model: provider/small#low}}}",
+		"agent: {effort_levels: {hard: {model: provider/large, reasoning_level: 'high#low'}}}",
+		"agent: {effort_levels: {hard: {model: provider/large, reasoning_level: 'very high'}}}",
 		`agent: {opencode_command: [opencode, "arg\0"]}`,
 		"workspace: {git_command: []}",
 		"hooks: {command: [missing]}",

@@ -846,18 +846,26 @@ func TestIntegrationTaskEffort(t *testing.T) {
 		effort string
 		model  string
 	}{
-		{"", "provider/standard"},
+		{"", "provider/standard#low"},
 		{"easy", "provider/small"},
-		{"medium", "provider/standard"},
-		{"hard", "provider/large#high"},
+		{"medium", "provider/standard#low"},
+		{"hard", "provider/standard#high"},
 	} {
 		t.Run(tt.effort, func(t *testing.T) {
 			var reply atomic.Value
 			service := workerFixture(t, controlComment("103", "@abi task-status"), captureControlReply(t, &reply))
-			service.cfg.Agent.EffortModels = map[string]string{
-				"easy":   "provider/small",
-				"medium": "provider/standard",
-				"hard":   "provider/large#high",
+			service.cfg.Agent.EffortLevels = map[string]EffortLevelConfig{
+				"easy": {
+					Model: "provider/small",
+				},
+				"medium": {
+					Model:          "provider/standard",
+					ReasoningLevel: "low",
+				},
+				"hard": {
+					Model:          "provider/standard",
+					ReasoningLevel: "high",
+				},
 			}
 			setAgentScript(t, service, `[ "$7" = --model ] && [ "$8" = "`+tt.model+`" ] || exit 1`)
 			if tt.effort != "" {

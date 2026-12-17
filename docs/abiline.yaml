@@ -27,11 +27,16 @@ agent:
   # Optional variant appended as #variant to an explicit model that supports it.
   # default_reasoning_level: high
   # Optional overrides for abi-effort. Omitted effort selects medium.
-  # Use a complete provider/model or provider/model#variant for each override.
-  # effort_models:
-  #   easy: provider/small
-  #   medium: provider/standard
-  #   hard: provider/large#high
+  # Each override replaces both defaults. reasoning_level is optional.
+  # effort_levels:
+  #   easy:
+  #     model: provider/small
+  #   medium:
+  #     model: provider/standard
+  #     reasoning_level: low
+  #   hard:
+  #     model: provider/standard
+  #     reasoning_level: high
   # Stop a single OpenCode invocation after this many seconds.
   timeout_seconds: 3600
   # Optional service variables for OpenCode only, read on each run.

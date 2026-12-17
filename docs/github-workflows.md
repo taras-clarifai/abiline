@@ -86,7 +86,7 @@ Invalid or repeated `abi-repo:` lines block new tasks. Follow-ups use the saved 
 
 ## Choose an effort level
 
-Put `abi-effort:` on its own unindented line in the issue description or comment that starts the task. Choose `easy`, `medium` (default) or `hard` to select a [server-configured model](server-installation.md#effort-models).
+Put `abi-effort:` on its own unindented line in the issue description or comment that starts the task. Choose `easy`, `medium` (default) or `hard` to select the [model and reasoning level configured on the server](server-installation.md#effort-levels).
 
 ```text
 @abi Find the cause of the intermittent test failure and fix it.

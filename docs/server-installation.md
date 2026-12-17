@@ -113,7 +113,7 @@ sudoedit /etc/abiline/abiline.yaml
 In the [annotated YAML](abiline.yaml):
 
 - Replace `your-github-login` in `allowed_usernames` with the GitHub accounts allowed to request work. The server checks authors across all repositories, ignoring case. An empty or omitted list allows any verified author.
-- Set `agent.default_model` to the model you selected, or omit it to use OpenCode's default. Optionally select [different models by effort](#effort-models).
+- Set `agent.default_model` to the model you selected, or omit it to use OpenCode's default. Optionally set [models and reasoning by effort level](#effort-levels).
 - Keep `JAI_` reserved and the strict launchers in place. Do not grant the jails access to the state root, worktree parent or other homes. Strict mode does not restrict networking.
 - Configure [task tags](#task-tags) for projects that need setup or cleanup. Untagged tasks run neither command.
 
@@ -162,19 +162,28 @@ sudo journalctl -u abiline.service -b -n 30 --no-pager
 
 Expect `active (running)`, `systemd restart recovery enabled`, `listening` and HTTP `401` without a key. Run the [jail checks](testing.md#test-all-four-jails) as the service user, then continue with [client installation](client-installation.md).
 
-## Effort models
+## Effort levels
 
-Map [issue effort levels](github-workflows.md#choose-an-effort-level) to OpenCode model IDs under `agent.effort_models`. Replace these examples with models available to the service account:
+Under `agent.effort_levels`, set a `model` and an optional `reasoning_level` for each [issue effort level](github-workflows.md#choose-an-effort-level) you want to configure. You can use the same model with different reasoning levels:
 
 ```yaml
 agent:
-  effort_models:
-    easy: provider/small
-    medium: provider/standard
-    hard: provider/large#high
+  effort_levels:
+    easy:
+      model: provider/small
+    medium:
+      model: provider/standard
+      reasoning_level: low
+    hard:
+      model: provider/standard
+      reasoning_level: high
 ```
 
-Tasks without an explicit level use `medium`. Each entry is the complete `--model` value, including an optional `#variant`. For any level you omit, Abiline uses `agent.default_model` with its optional `agent.default_reasoning_level`, or lets OpenCode choose if no default model is set.
+Tasks without an explicit level use `medium`. If the selected level is missing from `effort_levels`, Abiline uses `agent.default_model` and `agent.default_reasoning_level`, or lets OpenCode choose if no default model is set.
+
+Each configured level replaces both defaults. For `easy` above, Abiline passes `--model provider/small` without a reasoning variant. For `hard`, it passes `--model provider/standard#high`. Use a variant supported by the model.
+
+If upgrading from `agent.effort_models`, rename it to `agent.effort_levels` and split each `provider/model#variant` value into `model: provider/model` and `reasoning_level: variant`.
 
 ## Execution commands
 
