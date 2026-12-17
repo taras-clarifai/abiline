@@ -57,6 +57,8 @@ Set the repository variable `ABI_SUBMODULES` to `true` or replace its line under
 
 Use HTTPS or relative submodule URLs. The server also converts `git@github.com:` URLs to HTTPS. For private GitHub submodules, grant the server's `GITHUB_PAT` read access to those repositories.
 
+Follow-ups fetch new and updated submodule pins in an isolated controller checkout and verify the recursive checkout before running hooks. An existing local path at a new submodule location blocks synchronization. Moving or removing a populated submodule requires manual reconciliation to preserve local files and history.
+
 ### Why a PR review takes two runs
 
 Ordinary issue and PR comments run against the default branch. A [submitted review](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_review) runs against the PR merge ref, where the proposed changes can modify the workflow itself. The protected `abi` environment only releases `ABI_AGENT_API_KEY` on the default branch.

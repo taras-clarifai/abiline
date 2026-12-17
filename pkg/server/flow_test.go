@@ -772,12 +772,7 @@ func TestIntegrationWorkspaceSubmodules(t *testing.T) {
 				if _, _, err := service.prepare(t.Context(), id); err == nil {
 					t.Fatal("controller accepted a local file submodule")
 				}
-				// Allow only local fixture repositories for the successful checkout.
-				dir := t.TempDir()
-				if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\nGIT_ALLOW_PROTOCOL=file exec /usr/bin/git \"$@\"\n"), 0700); err != nil {
-					t.Fatal(err)
-				}
-				t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+				allowFixtureSubmodules(t)
 			}
 			workspace, _, err := service.prepare(t.Context(), id)
 			if err != nil {
@@ -810,6 +805,15 @@ func TestIntegrationWorkspaceSubmodules(t *testing.T) {
 			}
 		})
 	}
+}
+
+func allowFixtureSubmodules(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\nGIT_ALLOW_PROTOCOL=file exec /usr/bin/git \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 }
 
 func workerFixture(t *testing.T, extraHandlers ...func(http.ResponseWriter, *http.Request) bool) *Service {

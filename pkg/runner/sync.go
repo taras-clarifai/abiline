@@ -36,6 +36,11 @@ func (w Workspace) ReuseHead(ctx context.Context) (string, error) {
 	if changed {
 		return "", ErrUnpublishedWorkspace
 	}
+	if w.Submodules {
+		if err := w.verifySubmodules(ctx); err != nil {
+			return "", err
+		}
+	}
 	// A crash before checkout or after the SQLite update only leaves a stale intent.
 	if target != "" && head == w.Expected {
 		return head, w.ClearSync(ctx, target)
@@ -49,7 +54,7 @@ func (w Workspace) ClearSync(ctx context.Context, target string) error {
 }
 
 // SyncHead imports a verified PR tip without giving workspace Git the PAT or access to controller Git.
-func (w Workspace) SyncHead(ctx context.Context, pat, head string) error {
+func (w Workspace) SyncHead(ctx context.Context, pat, head string) (returnErr error) {
 	if !shaPattern.MatchString(head) || !shaPattern.MatchString(w.Published) || w.Expected != w.Published {
 		return ErrWorkspaceIdentity
 	}
@@ -64,22 +69,37 @@ func (w Workspace) SyncHead(ctx context.Context, pat, head string) error {
 	if err != nil || actual != head {
 		return errors.Join(ErrRemoteChanged, err)
 	}
-	if err := w.importHead(ctx, head); err != nil {
+	if err := w.importHead(ctx, w.Repository, ".", head+"\n^"+w.Published); err != nil {
+		return err
+	}
+	var update submoduleUpdate
+	defer func() {
+		if update.stage != "" && !errors.Is(returnErr, ErrProcessActive) {
+			returnErr = errors.Join(returnErr, os.RemoveAll(update.stage))
+		}
+	}()
+	if err := w.stageSubmodules(ctx, pat, head, &update); err != nil {
 		return err
 	}
 	changed, err := w.verifiedChanges(ctx)
 	if err != nil || changed {
 		return errors.Join(ErrWorkspaceIdentity, err)
 	}
-	args := []string{"checkout", "--no-overwrite-ignore"}
-	if w.Submodules {
-		args = append(args, "--recurse-submodules")
-	}
 	if _, err := controllerGit(ctx, w.Repository, "", "update-ref", syncRef, head); err != nil {
 		return err
 	}
-	if _, err := w.localGit(ctx, append(args, "-B", w.Branch, head, "--")...); err != nil {
+	if _, err := w.localGit(ctx, "checkout", "--no-overwrite-ignore", "--no-recurse-submodules", "-B", w.Branch, head, "--"); err != nil {
 		return err
+	}
+	if len(update.pins) != 0 {
+		if err := w.installSubmodules(ctx, update); err != nil {
+			return errors.Join(ErrSubmodules, err)
+		}
+	}
+	if w.Submodules {
+		if err := w.verifySubmodules(ctx); err != nil {
+			return err
+		}
 	}
 	w.Expected = head
 	changed, err = w.verifiedChanges(ctx)
@@ -89,8 +109,8 @@ func (w Workspace) SyncHead(ctx context.Context, pat, head string) error {
 	return nil
 }
 
-func (w Workspace) importHead(ctx context.Context, head string) error {
-	importer, err := w.localCommand(ctx, "index-pack", "--stdin")
+func (w Workspace) importHead(ctx context.Context, source, destination, revisions string) error {
+	importer, err := w.localCommand(ctx, "-C", destination, "index-pack", "--stdin")
 	if err != nil {
 		return err
 	}
@@ -98,8 +118,8 @@ func (w Workspace) importHead(ctx context.Context, head string) error {
 	if err != nil {
 		return err
 	}
-	export := controllerCommand(ctx, w.Repository, "", "pack-objects", "--stdout", "--revs")
-	export.Stdin = strings.NewReader(head + "\n^" + w.Published + "\n")
+	export := controllerCommand(ctx, source, "", "pack-objects", "--stdout", "--revs")
+	export.Stdin = strings.NewReader(revisions + "\n")
 	export.Stdout = writer
 	importer.Stdin = reader
 	done := make(chan error, 1)

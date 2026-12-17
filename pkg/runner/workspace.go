@@ -117,8 +117,7 @@ func (w Workspace) create(ctx context.Context, pat string) (string, error) {
 	}
 	if w.Submodules {
 		w.debug(ctx, "checking out submodules")
-		if _, err := controllerGit(ctx, w.Path, pat, "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
-			"-c", "url.https://github.com/.insteadOf=git@github.com:", "submodule", "update", "--init", "--recursive", "--checkout"); err != nil {
+		if err := checkoutSubmodules(ctx, w.Path, pat); err != nil {
 			return "", err
 		}
 	}

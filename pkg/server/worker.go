@@ -460,9 +460,14 @@ var (
 
 func safePhaseError(cause, summary error) error {
 	if cause == nil || errors.Is(cause, runner.ErrProcessActive) || errors.Is(cause, errConflict) ||
-		errors.Is(cause, errHookUnresolved) || errors.Is(cause, errUnpublishedWorkspace) ||
+		errors.Is(cause, errHookUnresolved) ||
 		errors.Is(cause, runner.ErrConflictingIndex) {
 		return cause
+	}
+	for _, safe := range []error{errUnpublishedWorkspace, runner.ErrSubmoduleRemoval, runner.ErrSubmodules} {
+		if errors.Is(cause, safe) {
+			return safe
+		}
 	}
 	return summary
 }
