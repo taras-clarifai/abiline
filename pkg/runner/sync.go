@@ -8,6 +8,46 @@ import (
 	"time"
 )
 
+const syncRef = "refs/abiline/sync"
+
+// ReuseHead accepts only the recorded checkout or a clean checkout pinned by controller Git before a sync.
+func (w Workspace) ReuseHead(ctx context.Context) (string, error) {
+	if err := w.verifyIdentity(ctx); err != nil {
+		return "", err
+	}
+	head, err := w.localGit(ctx, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil || !shaPattern.MatchString(head) {
+		return "", errors.Join(ErrWorkspaceIdentity, err)
+	}
+	var target string
+	if w.Published != "" && w.Expected == w.Published {
+		target, err = controllerGit(ctx, w.Repository, "", "for-each-ref", "--format=%(objectname)", syncRef)
+		if err != nil {
+			return "", err
+		}
+	}
+	if head != w.Expected && head != target {
+		return "", ErrUnpublishedWorkspace
+	}
+	changed, err := w.hasFileChanges(ctx)
+	if err != nil {
+		return "", err
+	}
+	if changed {
+		return "", ErrUnpublishedWorkspace
+	}
+	// A crash before checkout or after the SQLite update only leaves a stale intent.
+	if target != "" && head == w.Expected {
+		return head, w.ClearSync(ctx, target)
+	}
+	return head, nil
+}
+
+func (w Workspace) ClearSync(ctx context.Context, target string) error {
+	_, err := controllerGit(ctx, w.Repository, "", "update-ref", "-d", syncRef, target)
+	return err
+}
+
 // SyncHead imports a verified PR tip without giving workspace Git the PAT or access to controller Git.
 func (w Workspace) SyncHead(ctx context.Context, pat, head string) error {
 	if !shaPattern.MatchString(head) || !shaPattern.MatchString(w.Published) || w.Expected != w.Published {
@@ -34,6 +74,9 @@ func (w Workspace) SyncHead(ctx context.Context, pat, head string) error {
 	args := []string{"checkout", "--no-overwrite-ignore"}
 	if w.Submodules {
 		args = append(args, "--recurse-submodules")
+	}
+	if _, err := controllerGit(ctx, w.Repository, "", "update-ref", syncRef, head); err != nil {
+		return err
 	}
 	if _, err := w.localGit(ctx, append(args, "-B", w.Branch, head, "--")...); err != nil {
 		return err

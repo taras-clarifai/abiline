@@ -16,10 +16,11 @@ import (
 )
 
 var (
-	ErrWorkspaceIdentity = errors.New("workspace identity changed")
-	errDirtyWorkspace    = errors.New("interrupted workspace is still dirty")
-	errGitCommand        = errors.New("Git command failed")
-	shaPattern           = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	ErrWorkspaceIdentity    = errors.New("workspace identity changed")
+	ErrUnpublishedWorkspace = errors.New("The workspace has unpublished changes that require reconciliation.")
+	errDirtyWorkspace       = errors.New("interrupted workspace is still dirty")
+	errGitCommand           = errors.New("Git command failed")
+	shaPattern              = regexp.MustCompile(`^[0-9a-f]{40}$`)
 )
 
 type Workspace struct {
@@ -125,6 +126,16 @@ func (w Workspace) create(ctx context.Context, pat string) (string, error) {
 }
 
 func (w Workspace) Verify(ctx context.Context) error {
+	if err := w.verifyIdentity(ctx); err != nil {
+		return err
+	}
+	if _, err := w.localGit(ctx, "merge-base", "--is-ancestor", w.Expected, "HEAD"); err != nil {
+		return errors.Join(ErrWorkspaceIdentity, err)
+	}
+	return nil
+}
+
+func (w Workspace) verifyIdentity(ctx context.Context) error {
 	path, err := filepath.EvalSymlinks(w.Path)
 	if err != nil || path != w.Path {
 		return ErrWorkspaceIdentity
@@ -144,9 +155,6 @@ func (w Workspace) Verify(ctx context.Context) error {
 			return errors.Join(ErrWorkspaceIdentity, err)
 		}
 	}
-	if _, err := w.localGit(ctx, "merge-base", "--is-ancestor", w.Expected, "HEAD"); err != nil {
-		return errors.Join(ErrWorkspaceIdentity, err)
-	}
 	return nil
 }
 
@@ -158,6 +166,10 @@ func (w Workspace) HasChanges(ctx context.Context) (bool, error) {
 	if head != w.Expected {
 		return true, nil
 	}
+	return w.hasFileChanges(ctx)
+}
+
+func (w Workspace) hasFileChanges(ctx context.Context) (bool, error) {
 	files, err := w.status(ctx, "--untracked-files=normal", "--ignore-submodules=none")
 	for _, line := range files {
 		if line != "" && !untrackedScratch(line) {

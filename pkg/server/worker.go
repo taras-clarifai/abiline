@@ -160,7 +160,7 @@ func (s *Service) endRun(ctx context.Context, task db.Task, run *activeRun, summ
 func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByIDRow) (agentOutcome, error) {
 	var outcome agentOutcome
 	s.logger.DebugContext(ctx, "preparing workspace", "repository", execution.SourceRepository)
-	space, task, err := s.prepare(ctx, execution.TaskID)
+	_, task, err := s.prepare(ctx, execution.TaskID)
 	if err != nil {
 		s.logError(ctx, "workspace preparation failed", err)
 		return outcome, safePhaseError(err, errWorkspace)
@@ -176,22 +176,10 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 	}, head); err != nil {
 		return outcome, err
 	}
-	if head != "" && head != task.PublishedSha {
-		if task.ExpectedSha != task.PublishedSha {
-			return outcome, errUnpublishedWorkspace
-		}
-		s.logger.InfoContext(ctx, "synchronizing updated pull request", "branch", task.Branch,
-			"published_sha", task.PublishedSha, "actual_sha", head)
-		if err := space.SyncHead(ctx, s.cfg.GitHubPAT, head); err != nil {
-			s.logError(ctx, "pull request synchronization failed", err, "expected_sha", head)
-			return outcome, safePhaseError(err, errSyncHead)
-		}
-		if err := s.recordPublishedHead(ctx, task.ID, head); err != nil {
-			return outcome, err
-		}
-		task.ExpectedSha, task.PublishedSha = head, head
-		space = s.workspace(task)
+	if err := s.syncWorkspace(ctx, &task, head); err != nil {
+		return outcome, err
 	}
+	space := s.workspace(task)
 	s.logger.DebugContext(ctx, "workspace ready", "branch", task.Branch, "expected_sha", task.ExpectedSha, "session_id", task.SessionID)
 	s.logger.DebugContext(ctx, "preparing agent prompt and environment", "target_type", execution.TargetType)
 	prompt, err := s.renderPrompt(execution)
@@ -467,7 +455,7 @@ var (
 	errTagSetup                 = errors.New("Task tag setup failed.")
 	errInitializationUnresolved = errors.New("Task initialization did not complete previously.")
 	errHookUnresolved           = errors.New("A previous hook left workspace changes that require reconciliation.")
-	errUnpublishedWorkspace     = errors.New("The workspace has unpublished changes that require reconciliation.")
+	errUnpublishedWorkspace     = runner.ErrUnpublishedWorkspace
 )
 
 func safePhaseError(cause, summary error) error {
@@ -501,14 +489,13 @@ func (s *Service) prepare(ctx context.Context, id string) (runner.Workspace, db.
 	space := s.workspace(task)
 	if task.SessionID != "" {
 		s.logger.DebugContext(ctx, "checking existing workspace", "branch", task.Branch, "expected_sha", task.ExpectedSha)
-		if err := space.Verify(ctx); err != nil {
+		head, err := space.ReuseHead(ctx)
+		if err != nil || head == task.ExpectedSha {
 			return space, task, err
 		}
-		changed, err := space.HasChanges(ctx)
-		if err == nil && changed {
-			err = errUnpublishedWorkspace
-		}
-		return space, task, err
+		s.logger.InfoContext(ctx, "recovering synchronized workspace", "published_sha", task.PublishedSha, "actual_sha", head)
+		err = s.completeSync(ctx, &task, head)
+		return s.workspace(task), task, err
 	}
 	// A standalone PR may have moved while its first execution waited in the queue.
 	branch, err := s.currentTaskHead(ctx, task)

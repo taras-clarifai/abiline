@@ -46,6 +46,8 @@ The scheduler runs up to `max_concurrent` executions, one at a time per task and
 
 When a PR branch changes between runs, the worker verifies the open PR, repository, branch names and push access, then fetches the exact head reported by GitHub. Controller Git sends the new objects to workspace Git on stdin. The worker updates a clean workspace and records both the expected and published head before continuing the same session. Local changes or unpublished commits block synchronization. Reviews still have to match the current head, and publication still checks for concurrent pushes.
 
+Before checkout, controller Git pins the verified target in its private `refs/abiline/sync` ref. The worker clears the ref after recording both SHAs in SQLite. If interrupted, the next worker accepts only a clean checkout at the recorded or pinned commit, completes any outstanding state update and checks GitHub again. If a changed `.gitignore` exposes local files, move them out of the workspace before retrying.
+
 Before the first workspace hook, the controller runs the tag's setup command outside the worktree and encrypts its environment output. Follow-ups reuse this environment.
 
 For each execution, the controller starts `opencode run --standalone` in the worktree with the saved session ID. It sends the issue or PR prompt on stdin and reads the result as JSON events. OpenCode keeps the provider login and conversation history in its persistent home. Optional hooks run after worktree creation, before and after each run, and before publication.
