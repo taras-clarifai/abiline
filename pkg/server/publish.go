@@ -277,33 +277,7 @@ func (s *Service) publish(ctx context.Context, execution *db.ListPendingPublicat
 			task.PublishedSha = candidate
 		}
 	}
-	if err := s.verifyOriginIssue(ctx, task); err != nil {
-		return publicationResult{}, err
-	}
-	pull, err := s.findPublicationPR(ctx, task)
-	if err != nil {
-		if !task.PullNumber.Valid && task.PublishedSha != candidate && errors.Is(err, errPublicationInvalid) {
-			return publicationResult{}, errBranchOwner
-		}
-		return publicationResult{}, err
-	}
-	err = s.verifyPublicationHead(ctx, task, pull, candidate)
-	if errors.Is(err, errBranchNotFound) {
-		// GitHub also returns 404 for insufficient access. Confirm deletion independently.
-		head, gitErr := s.workspace(task).RemoteHead(ctx, s.cfg.GitHubPAT)
-		if gitErr != nil {
-			return publicationResult{}, gitErr
-		}
-		if head == "" {
-			return publicationResult{}, errBranchGone
-		}
-	}
-	if errors.Is(err, errConflict) && task.PullNumber.Valid {
-		if err := s.requestFinalization(ctx, task.ID, pullClosed, sql.NullInt64{}); err != nil {
-			s.logError(ctx, "cannot finalize closed pull request", err)
-			return publicationResult{}, errExecutionState
-		}
-	}
+	pull, err := s.verifiedPublicationTarget(ctx, task, candidate)
 	if err != nil {
 		return publicationResult{}, err
 	}
@@ -328,6 +302,40 @@ func (s *Service) publish(ctx context.Context, execution *db.ListPendingPublicat
 		return publicationResult{}, err
 	}
 	return confirmedPullResult(task, pull, candidate)
+}
+
+func (s *Service) verifiedPublicationTarget(ctx context.Context, task db.Task, candidate string) (*github.PullRequest, error) {
+	if err := s.verifyOriginIssue(ctx, task); err != nil {
+		return nil, err
+	}
+	pull, err := s.findPublicationPR(ctx, task)
+	if err != nil {
+		if !task.PullNumber.Valid && task.PublishedSha != candidate && errors.Is(err, errPublicationInvalid) {
+			return nil, errBranchOwner
+		}
+		return nil, err
+	}
+	err = s.verifyPublicationHead(ctx, task, pull, candidate)
+	if err == nil {
+		return pull, nil
+	}
+	if errors.Is(err, errBranchNotFound) {
+		// GitHub also returns 404 for insufficient access. Confirm deletion independently.
+		head, gitErr := s.workspace(task).RemoteHead(ctx, s.cfg.GitHubPAT)
+		if gitErr != nil {
+			return nil, gitErr
+		}
+		if head == "" {
+			return nil, errBranchGone
+		}
+	}
+	if errors.Is(err, errConflict) && task.PullNumber.Valid {
+		if err := s.requestFinalization(ctx, task.ID, pullClosed, sql.NullInt64{}); err != nil {
+			s.logError(ctx, "cannot finalize closed pull request", err)
+			return nil, errExecutionState
+		}
+	}
+	return nil, err
 }
 
 func (s *Service) pushCandidate(ctx context.Context, task db.Task, execution *db.ListPendingPublicationsRow) error {
