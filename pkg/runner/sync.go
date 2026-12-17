@@ -125,7 +125,7 @@ func (w Workspace) SyncHead(ctx context.Context, pat string, target SyncTarget) 
 	if _, err := controllerGit(ctx, w.Repository, "", "update-ref", syncRef, target.SHA); err != nil {
 		return err
 	}
-	if _, err := w.localGit(ctx, "checkout", "--no-overwrite-ignore", "--no-recurse-submodules", "-B", w.Branch, target.SHA, "--"); err != nil {
+	if err := w.checkoutBranchAt(ctx, target.SHA); err != nil {
 		return err
 	}
 	if err := w.installSubmodules(ctx, update); err != nil {

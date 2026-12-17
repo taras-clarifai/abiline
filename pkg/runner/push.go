@@ -75,7 +75,7 @@ func (w Workspace) SaveConflict(ctx context.Context, execution, candidate string
 			return "", err
 		}
 	}
-	if _, err := w.localGit(ctx, "checkout", "--no-overwrite-ignore", "--no-recurse-submodules", "-B", w.Branch, w.Expected, "--"); err != nil {
+	if err := w.checkoutBranchAt(ctx, w.Expected); err != nil {
 		return "", err
 	}
 	_, err = w.ReuseHead(ctx)

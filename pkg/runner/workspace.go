@@ -124,6 +124,11 @@ func (w Workspace) create(ctx context.Context, pat string) (string, error) {
 	return sha, nil
 }
 
+func (w Workspace) checkoutBranchAt(ctx context.Context, sha string) error {
+	_, err := w.localGit(ctx, "checkout", "--no-overwrite-ignore", "--no-recurse-submodules", "-B", w.Branch, sha, "--")
+	return err
+}
+
 func (w Workspace) Verify(ctx context.Context) error {
 	_, err := w.verifiedHead(ctx)
 	return err
