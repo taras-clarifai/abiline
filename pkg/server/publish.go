@@ -89,9 +89,13 @@ func (s *Service) publishAttempt(ctx context.Context, execution db.ListPendingPu
 	attempt, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	result, err := s.publish(attempt, &execution)
 	cancel()
-	if err == nil {
-		return s.recordPublicationResult(ctx, execution, result, now)
+	if err != nil {
+		return s.handlePublicationFailure(ctx, execution, now, previousWrite, err)
 	}
+	return s.recordPublicationResult(ctx, execution, result, now)
+}
+
+func (s *Service) handlePublicationFailure(ctx context.Context, execution db.ListPendingPublicationsRow, now int64, previousWrite string, err error) error {
 	s.logPublicationError(ctx, "publication attempt failed", execution, err)
 	if errors.Is(err, runner.ErrProcessActive) {
 		return nil
@@ -105,14 +109,13 @@ func (s *Service) publishAttempt(ctx context.Context, execution db.ListPendingPu
 	record, cancel := recordContext(ctx)
 	task, stateErr := s.loadOpenTask(record, execution.TaskID)
 	cancel()
-	status := "failed"
 	var detail string
 	switch {
 	case errors.Is(err, errConflict), errors.Is(stateErr, errConflict):
 		if execution.PublicationWrite != "" {
 			return s.startPublicationReconciliation(ctx, execution, now)
 		}
-		status, detail = "cancelled", "Execution stopped before publication."
+		return s.finish(ctx, execution.ID, execution.TaskID, "cancelled", "", "Execution stopped before publication.")
 	case stateErr != nil:
 		return errors.Join(stateErr, s.retryPublication(ctx, execution, now))
 	case errors.Is(err, errHeadNotWritable), errors.Is(err, runner.ErrPushRejected):
@@ -122,11 +125,9 @@ func (s *Service) publishAttempt(ctx context.Context, execution db.ListPendingPu
 	case execution.PublicationWrite == publicationDraft &&
 		(errors.Is(err, errDraftRejected) || errors.Is(err, runner.ErrRemoteChanged)):
 		return s.startPublicationReconciliation(ctx, execution, now)
+	case branchConflict && task.PublishedSha == execution.CandidateSha:
+		detail = "The branch changed after the push succeeded. The draft could not be confirmed."
 	case branchConflict:
-		if task.PublishedSha == execution.CandidateSha {
-			detail = "The branch changed after the push succeeded. The draft could not be confirmed."
-			break
-		}
 		execution.Error = s.cipher.Seal("executions", execution.ID, "error", branchConflictMessage(task, err))
 		return s.startPublicationReconciliation(ctx, execution, now)
 	case errors.Is(err, errPublicationInvalid), errors.Is(err, errStaleReview), errors.Is(err, errNotAllowed),
@@ -140,7 +141,7 @@ func (s *Service) publishAttempt(ctx context.Context, execution db.ListPendingPu
 	default:
 		return s.retryPublication(ctx, execution, now)
 	}
-	return s.finish(ctx, execution.ID, execution.TaskID, status, "", detail)
+	return s.finish(ctx, execution.ID, execution.TaskID, "failed", "", detail)
 }
 
 func branchConflictMessage(task db.Task, cause error) string {
