@@ -27,13 +27,13 @@ const (
 
 var commitSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-func validateRequestTarget(ctx context.Context, t *common.Target) bool {
+func validateRequestTarget(ctx context.Context, t *common.Target) error {
 	t.Repository = strings.ToLower(t.Repository)
 	if (t.Type != targetIssue && t.Type != targetPull) || t.Number <= 0 || !common.ValidateGitHubRepository(t.Repository) {
-		return false
+		return reject(errInvalidRequest, "invalid target repository, type or number")
 	}
 	setGitHubTarget(common.LogAttrs(ctx), t.Repository, t.Type, int64(t.Number))
-	return true
+	return nil
 }
 
 func validateIssueSource(source *common.IssueSource, allowDefaultBranch bool) bool {
@@ -43,8 +43,8 @@ func validateIssueSource(source *common.IssueSource, allowDefaultBranch bool) bo
 }
 
 func validateTrigger(ctx context.Context, t *common.Target, e common.TriggerEvent) error {
-	if !validateRequestTarget(ctx, t) {
-		return reject(errInvalidRequest, "invalid target repository, type or number")
+	if err := validateRequestTarget(ctx, t); err != nil {
+		return err
 	}
 	id, err := strconv.ParseInt(e.ID, 10, 64)
 	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != e.ID {

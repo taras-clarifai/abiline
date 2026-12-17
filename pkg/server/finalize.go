@@ -28,8 +28,8 @@ func (s *Service) finalizeTask(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	t := request.Target
-	if !validateRequestTarget(ctx, &t) {
-		s.respondError(w, r, reject(errInvalidRequest, "invalid target repository, type or number"))
+	if err := validateRequestTarget(ctx, &t); err != nil {
+		s.respondError(w, r, err)
 		return
 	}
 	if t.Type == targetIssue && request.Reason != issueClosed || t.Type == targetPull && request.Reason != pullClosed {
