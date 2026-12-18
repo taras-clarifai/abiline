@@ -172,6 +172,10 @@ func (s *Service) resolveGitLabCommand(ctx context.Context, g *gitLabHost, t com
 			return cmd, nil
 		}
 		cmd.control, cmd.message, cmd.directives = mention.Parse(comment.body, s.cfg.ControlBot, t.Type == targetIssue)
+		switch cmd.control {
+		case common.ControlStatus, common.ControlStop, common.ControlFinish:
+			return cmd, nil
+		}
 	}
 	title, body := issue.title, issue.body
 	if t.Type == targetIssue {

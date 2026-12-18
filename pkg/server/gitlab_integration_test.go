@@ -27,7 +27,11 @@ func TestIntegrationGitLabNoteFeedback(t *testing.T) {
 		case path == "user":
 			fmt.Fprint(w, `{"id":99}`)
 		case path == "projects/7":
-			fmt.Fprint(w, `{"id":7,"path_with_namespace":"team/code","namespace":{"kind":"group"}}`)
+			fmt.Fprint(w, `{"id":7,"path_with_namespace":"team/code","namespace":{"kind":"group"},"default_branch":"main","permissions":{"group_access":{"access_level":30}}}`)
+		case path == "projects/7/repository/branches/main":
+			fmt.Fprintf(w, `{"name":"main","commit":{"id":%q}}`, strings.Repeat("a", 40))
+		case path == "projects/7/issues/5/discussions":
+			fmt.Fprint(w, `[]`)
 		case path == "projects/7/issues/5":
 			if closed.Load() {
 				fmt.Fprint(w, `{"id":123,"project_id":7,"iid":5,"state":"closed"}`)
@@ -58,7 +62,7 @@ func TestIntegrationGitLabNoteFeedback(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		case strings.HasPrefix(path, "projects/7/issues/5/notes/"):
 			id := strings.TrimPrefix(path, "projects/7/issues/5/notes/")
-			body := map[string]string{"91": "@abi task-status", "92": "hey @ABI!", "93": "@abi task-stop", "94": "@abi", "95": "thanks", "96": "@abi task-status"}[id]
+			body := map[string]string{"91": "@abi task-status", "92": "hey @ABI!", "93": "@abi task-stop", "94": "@abi", "95": "thanks", "96": "@abi fix it\nabi-repo: team/code"}[id]
 			fmt.Fprintf(w, `{"id":%s,"noteable_iid":5,"project_id":7,"noteable_type":"Issue","body":%q,"author":{"id":1,"username":"alice"},"created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`, id, body)
 		default:
 			t.Errorf("unexpected GitLab request: %s", path)
@@ -88,13 +92,13 @@ func TestIntegrationGitLabNoteFeedback(t *testing.T) {
 			t.Errorf("missing reaction fallback: %q", reply)
 		}
 	}
-	const status = `{"project_id":7,"target":"issue","number":5,"event":"issue_comment","id":96}`
+	const work = `{"project_id":7,"target":"issue","number":5,"event":"issue_comment","id":96}`
 	closed.Store(true)
-	if got := post(s.routes(), "/events", "key", status); got.Code != 409 {
+	if got := post(s.routes(), "/events", "key", work); got.Code != 409 {
 		t.Fatal(got.Code)
 	}
 	closed.Store(false)
-	if got := post(s.routes(), "/events", "key", status); got.Code != 204 ||
+	if got := post(s.routes(), "/events", "key", work); got.Code != 202 ||
 		!strings.Contains(reply, "#note_96") || !strings.Contains(reply, "Accepted on retry") {
 		t.Fatalf("missing correction without delete permission: %d %q", got.Code, reply)
 	}
