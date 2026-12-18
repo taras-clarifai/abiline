@@ -8,7 +8,13 @@ Start with a comment on an issue:
 
 > @abi Add pagination to the users endpoint and update the API docs.
 
-Or put `@abi task-start` on its own line in the description when opening a new issue. The rest of the description is the request. You can also [choose a code repository, task tag or effort level](docs/tasks.md#choose-a-repository-task-tag-or-effort-level).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:329007e63aa62209769e5eda4049c4649ca764e6ed70cf434cd0aa09d0582486 -->
+
+On GitHub, you can also put `@abi task-start` on its own line in the description when opening a new issue. The rest of the description is the request. You can also [choose a code repository, task tag or effort level](docs/tasks.md#choose-a-repository-task-tag-or-effort-level).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Abiline runs OpenCode on your server, posts the result on the issue and opens a draft pull request (PR) on GitHub or merge request (MR) on GitLab if there are changes. Review the diff and ask for a follow-up right there:
 

@@ -12,7 +12,11 @@ Abiline tries to react with `:eyes:` when it verifies your request. If it takes 
 
 Abiline retries failed acknowledgments after temporary provider errors without rerunning the command. If a previously rejected request succeeds on retry, Abiline corrects the reply and tries to remove the sleeping reaction. If `abi-cli` cannot reach the server to report a failure, check the CI job log.
 
-To start work when you open an issue, put `@abi task-start` on a line by itself in the description:
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7a0e62559932a25e1925f3d8a9c72df47dba5b2e6c27ae433499e997994e6e93 -->
+
+On GitHub, you can start work when you open an issue by putting `@abi task-start` on a line by itself in the description:
 
 ```text
 Add pagination to the users endpoint and test the last page.
@@ -20,7 +24,9 @@ Add pagination to the users endpoint and test the last page.
 @abi task-start
 ```
 
-Use exactly one trigger line, outside quotes, code blocks and HTML comments. Abiline uses the rest of the description as the request, or the title if there is no other text. Editing an issue or comment does not start work.
+Use exactly one trigger line, outside quotes, code blocks and HTML comments. Abiline uses the rest of the description as the request, or the title if there is no other text. On GitLab, put your request in a new comment on the issue. Editing an issue or comment does not start work.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Keep requests within 8 KiB. Put code containing angle brackets in backticks or fenced code blocks so it isn't stripped as HTML.
 

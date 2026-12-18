@@ -263,30 +263,20 @@ func (g *gitLabHost) issue(ctx context.Context, repo string, number int) (issueI
 	if err != nil {
 		return issueInfo{}, err
 	}
-	// Avoid inheriting Issue.UnmarshalJSON, which would discard the extended author.
-	type issueFields gitlab.Issue
-	var issue struct {
-		issueFields
-		Author gitlab.User `json:"author"`
-	}
-	path := fmt.Sprintf("projects/%d/issues/%d", project.ID, number)
-	if err := gitLabError(g.get(path, nil, &issue, gitlab.WithContext(ctx))); err != nil {
+	issue, err := gitLabResult(g.client.Issues.GetIssue(project.ID, int64(number), gitlab.WithContext(ctx)))
+	if err != nil {
 		return issueInfo{}, err
 	}
 	if issue.ID <= 0 || issue.IID != int64(number) || issue.ProjectID != project.ID || issue.Confidential ||
 		issue.IssueType != nil && *issue.IssueType != "" && *issue.IssueType != "issue" {
 		return issueInfo{}, errNotFound
 	}
-	// GitLab identifies the opener, not the editor. Updated issues still accept new comments.
-	if issue.Author.ID <= 0 || issue.Author.Bot || !gitLabOriginal(issue.CreatedAt, issue.UpdatedAt) {
-		issue.Author.Username = ""
-	}
+	// GitLab returns the opener, who may not have written the current text.
 	return issueInfo{
-		id:     issue.ID,
-		author: issue.Author.Username,
-		title:  issue.Title,
-		body:   issue.Description,
-		state:  gitLabState(issue.State),
+		id:    issue.ID,
+		title: issue.Title,
+		body:  issue.Description,
+		state: gitLabState(issue.State),
 	}, nil
 }
 

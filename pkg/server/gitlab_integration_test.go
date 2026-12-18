@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"gitlab.com/intmaker/abiline/pkg/common"
 )
 
 func TestIntegrationGitLabNoteFeedback(t *testing.T) {
@@ -129,18 +131,25 @@ func TestIntegrationGitLabGroupBoundary(t *testing.T) {
 			fmt.Fprint(w, `{"id":4,"path_with_namespace":"team/project","namespace":{"kind":"group"}}`)
 		case "5":
 			fmt.Fprint(w, `{"id":5,"path_with_namespace":"team/sub/tracker","namespace":{"kind":"group"}}`)
+		case "/api/v4/user":
+			fmt.Fprint(w, `{"id":99}`)
 		case "5/issues/1", "5/issues/2":
-			source := "other/repo"
 			issue := strings.TrimPrefix(path, "5/issues/")
+			fmt.Fprintf(w, `{"id":4%s,"project_id":5,"iid":%s,"state":"opened"}`, issue, issue)
+		case "5/issues/1/notes/41", "5/issues/2/notes/42":
+			issue := string(path[len(path)-1])
+			source := "other/repo"
 			if issue == "2" {
 				source = "team/code"
 			}
-			fmt.Fprintf(w, `{"id":4%s,"project_id":5,"iid":%s,"state":"opened","author":{"id":1,"username":"alice"},"description":"@abi task-start\nFix it\nabi-repo: %s","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`, issue, issue, source)
+			fmt.Fprintf(w, `{"id":4%s,"project_id":5,"noteable_iid":%s,"noteable_type":"Issue","author":{"id":1,"username":"alice"},"body":"@abi Fix it\nabi-repo: %s","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`, issue, issue, source)
+		case "5/issues/1/discussions", "5/issues/2/discussions":
+			fmt.Fprint(w, "[]")
 		case "team%2Fcode":
 			fmt.Fprint(w, `{"id":6,"path_with_namespace":"team/different","namespace":{"kind":"group"}}`)
-		case "5/issues/1/award_emoji", "5/issues/2/award_emoji":
+		case "5/issues/1/notes/41/award_emoji", "5/issues/2/notes/42/award_emoji":
 			reactions.Add(1)
-			if path == "5/issues/1/award_emoji" {
+			if path == "5/issues/1/notes/41/award_emoji" {
 				w.WriteHeader(http.StatusForbidden)
 			} else {
 				w.WriteHeader(http.StatusNoContent)
@@ -152,7 +161,7 @@ func TestIntegrationGitLabGroupBoundary(t *testing.T) {
 				want = "not found"
 			}
 			if err := json.NewDecoder(r.Body).Decode(&note); err != nil || !strings.Contains(note.Body, want) ||
-				strings.Contains(note.Body, "#note_") {
+				!strings.Contains(note.Body, "#note_") {
 				t.Errorf("invalid issue feedback: %+v %v", note, err)
 			}
 			replies.Add(1)
@@ -170,7 +179,7 @@ func TestIntegrationGitLabGroupBoundary(t *testing.T) {
 	for _, tt := range []struct{ project, issue, want int }{
 		{0, 1, 400}, {1, 1, 403}, {2, 1, 403}, {3, 1, 404}, {5, 1, 400}, {5, 2, 404},
 	} {
-		body := fmt.Sprintf(`{"project_id":%d,"target":"issue","number":%d,"event":"issue_opened","id":4%d}`, tt.project, tt.issue, tt.issue)
+		body := fmt.Sprintf(`{"project_id":%d,"target":"issue","number":%d,"event":"issue_comment","id":4%d}`, tt.project, tt.issue, tt.issue)
 		if got := post(handler, "/events", "key", body); got.Code != tt.want {
 			t.Errorf("%s: got %d %s", body, got.Code, got.Body)
 		}
@@ -213,7 +222,13 @@ func TestIntegrationGitLabSourceIdentity(t *testing.T) {
 			fmt.Fprintf(w, `{"name":"main","commit":{"id":%q}}`, head)
 		case "7/issues/5":
 			fmt.Fprint(w, `{"id":123,"project_id":7,"iid":5,"title":"Fix it","state":"opened","author":{"id":1,"username":"alice"},"description":"@abi task-start","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`)
-		case "7/issues/5/award_emoji":
+		case "/api/v4/user":
+			fmt.Fprint(w, `{"id":99}`)
+		case "7/issues/5/notes/49":
+			fmt.Fprint(w, `{"id":49,"project_id":7,"noteable_iid":5,"noteable_type":"Issue","author":{"id":1,"username":"alice"},"body":"@abi Fix it","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`)
+		case "7/issues/5/discussions":
+			fmt.Fprint(w, "[]")
+		case "7/issues/5/notes/49/award_emoji":
 			fmt.Fprint(w, `{}`)
 		default:
 			t.Errorf("unexpected request %s", r.URL)
@@ -224,7 +239,7 @@ func TestIntegrationGitLabSourceIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.remoteURL = fixture.remoteURL
-	body := `{"project_id":7,"target":"issue","number":5,"event":"issue_opened","id":123}`
+	body := `{"project_id":7,"target":"issue","number":5,"event":"issue_comment","id":49}`
 	if got := post(s.routes(), "/events", "key", body); got.Code != 202 {
 		t.Fatalf("dispatch: %d %s", got.Code, got.Body)
 	}
@@ -300,7 +315,14 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 		case path == "9":
 			fmt.Fprint(w, `{"id":9,"path_with_namespace":"team-other/tracker","namespace":{"kind":"group"}}`)
 		case path == "7/issues/5" && r.Method == "GET":
-			fmt.Fprint(w, `{"id":123,"project_id":7,"iid":5,"title":"Fix it","state":"opened","author":{"id":1,"username":"alice"},"description":"@abi task-start\nabi-repo: team/sub/code\nabi-effort: hard","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`)
+			fmt.Fprint(w, `{"id":123,"project_id":7,"iid":5,"title":"Fix it","state":"opened","author":{"id":1,"username":"alice"},"description":"@abi task-start\nabi-repo: team/sub/other\nabi-effort: easy","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`)
+		case path == "7/issues/5/notes/48", path == "7/issues/5/notes/49":
+			id := strings.TrimPrefix(path, "7/issues/5/notes/")
+			author := "alice"
+			if id == "48" {
+				author = "mallory"
+			}
+			fmt.Fprintf(w, `{"id":%s,"project_id":7,"noteable_iid":5,"noteable_type":"Issue","author":{"id":1,"username":%q},"body":"@abi Fix it\nabi-repo: team/sub/code\nabi-effort: hard","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`, id, author)
 		case path == "7/issues/5/notes/50":
 			fmt.Fprint(w, `{"id":50,"project_id":7,"noteable_iid":5,"noteable_type":"Issue","author":{"id":1,"username":"alice"},"body":"@abi check the test","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`)
 		case path == "7/issues/5/notes/51":
@@ -363,7 +385,7 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 			}
 			switch path {
 			case "8/merge_requests/5/notes/40/award_emoji", "8/merge_requests/5/notes/41/award_emoji",
-				"7/issues/5/award_emoji", "7/issues/5/notes/51/award_emoji":
+				"7/issues/5/notes/49/award_emoji", "7/issues/5/notes/51/award_emoji":
 				if emoji.Name != "eyes" {
 					t.Errorf("wrong reaction: %s %q", path, emoji.Name)
 				}
@@ -431,12 +453,22 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 	}
 	send(strings.Replace(open, `{`, `{"message":"injected",`, 1), 400)
 	send(strings.Replace(open, `"project_id":7`, `"project_id":9`, 1), 403)
-	calls.Store(0)
-	first := send(open, 202)
-	t.Logf("opening command: %d GitLab requests", calls.Load())
-	if n := calls.Load(); n > 6 {
-		t.Errorf("opening command used %d GitLab requests", n)
+	// Opening events cannot authorize the current description, even when GitLab
+	// returns an allowlisted opener and matching creation and update times.
+	if body := send(open, 403); !strings.Contains(body, "new command comment") {
+		t.Fatalf("missing comment guidance: %s", body)
 	}
+	const start = `{"project_id":7,"target":"issue","number":5,"event":"issue_comment","id":49}`
+	send(strings.Replace(start, "49", "48", 1), 403)
+	target := common.Target{
+		Repository: "team/issues/tracker",
+		Type:       targetIssue,
+		Number:     5,
+	}
+	if _, err := taskForTarget(ctx, s.store.Queries, target); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unexpected task after rejected events: %v", err)
+	}
+	first := send(start, 202)
 	claim, err := s.claim(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -464,11 +496,11 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 	cfg.GitLab.AllowedGroups = []string{"team/issues"}
 	send(followIssue, 403)
 	if reactions.Load() != 3 {
-		t.Fatalf("expected opening eyes and rejected follow-up eyes + zzz, got %d", reactions.Load())
+		t.Fatalf("expected start comment eyes and rejected follow-up eyes + zzz, got %d", reactions.Load())
 	}
 	cfg.GitLab.AllowedGroups = []string{"team"}
 	calls.Store(0)
-	if replay := send(open, 202); replay != first || calls.Load() != 0 {
+	if replay := send(start, 202); replay != first || calls.Load() != 0 {
 		t.Fatal("replayed delivery changed receipt")
 	}
 	send(strings.Replace(note, "40", "42", 1), 403)

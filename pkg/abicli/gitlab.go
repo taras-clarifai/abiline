@@ -82,12 +82,12 @@ func gitLabReference(data []byte, bot string) (common.EventReference, string, er
 		switch attr.Action {
 		case "open":
 			if message, _ := mention.ParseIssueStart(attr.Description, attr.Title, bot); message != "" {
-				ref.Event, ref.ID = common.EventIssueOpened, attr.ID
+				return ref, "issue description commands are disabled; post a new command comment", nil
 			}
 		case "close":
 			ref.Event = "closed"
 		case "update":
-			return ref, "issue update (only open and close are actionable)", nil
+			return ref, "issue update (only close is actionable)", nil
 		}
 	case *gitlab.MergeEvent:
 		attr := e.ObjectAttributes

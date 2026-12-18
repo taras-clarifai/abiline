@@ -91,6 +91,10 @@ func (s *Service) dispatchGitLab(ctx context.Context, g *gitLabHost, t common.Ta
 		return empty, err
 	}
 
+	if e.Type == common.EventIssueOpened {
+		return empty, reject(errNotAllowed, "start GitLab issue tasks with a new command comment")
+	}
+
 	project, err := g.verifiedProject(ctx, t.Repository)
 	if err != nil {
 		return empty, err
@@ -198,14 +202,6 @@ func (s *Service) resolveGitLabCommand(ctx context.Context, g *gitLabHost, t com
 	}
 	title, body := issue.title, issue.body
 	if t.Type == targetIssue {
-		if e.Type == common.EventIssueOpened {
-			cmd.message, cmd.directives, err = s.issueStart(issue, e)
-			if err != nil {
-				return cmd, err
-			}
-			cmd.mentioned = true
-			body = ""
-		}
 		if issue.state != "open" {
 			return cmd, reject(errConflict, "issue must be open")
 		}
@@ -234,9 +230,6 @@ func (g *gitLabHost) taskContext(ctx context.Context, t common.Target, e common.
 	var text strings.Builder
 	fmt.Fprintf(&text, "%s/%s/-/%s\n%s\n%s\n", g.cfg.GitLab.URL, t.Repository, gitLabTargetPath(t),
 		mention.PlainText(title), truncateComment(mention.PlainText(body), 8192))
-	if e.Type == common.EventIssueOpened {
-		return text.String(), nil
-	}
 	project, err := g.verifiedProject(ctx, t.Repository)
 	if err != nil {
 		return "", err

@@ -46,7 +46,7 @@ func TestGitLabDispatch(t *testing.T) {
 		{`"object_kind":"note","user":{"username":"alice"},"issue":{"iid":4},"object_attributes":{"id":94,"noteable_type":"Issue","action":"create","note":"hey @ABI!"}`, `{"project_id":7,"target":"issue","number":4,"event":"issue_comment","id":94}`},
 		{`"object_kind":"note","user":{"username":"alice"},"issue":{"iid":4},"object_attributes":{"id":95,"noteable_type":"Issue","action":"create","note":"@abi\nabi-tag: db"}`, `{"project_id":7,"target":"issue","number":4,"event":"issue_comment","id":95}`},
 		{`"object_kind":"note","object_attributes":{"action":"create","noteable_type":"Issue","note":"@abigail and user@abi.com"}`, ""},
-		{`"object_kind":"issue","object_attributes":{"id":101,"iid":4,"action":"open","description":"private\n@abi task-start"}`, `{"project_id":7,"target":"issue","number":4,"event":"issue_opened","id":101}`},
+		{`"object_kind":"issue","object_attributes":{"id":101,"iid":4,"action":"open","description":"private\n@abi task-start"}`, ""},
 		{`"object_kind":"merge_request","object_attributes":{"iid":3,"action":"merge"}`, `{"project_id":7,"target":"pull_request","number":3,"event":"closed"}`},
 		{`"object_kind":"issue","object_attributes":{"iid":4,"action":"close"}`, `{"project_id":7,"target":"issue","number":4,"event":"closed"}`},
 		{`"object_kind":"note","object_attributes":{"action":"update","note":"@abi task-stop"}`, ""},
@@ -126,7 +126,7 @@ func TestGitLabReportsFailedDispatchOnlyForMentions(t *testing.T) {
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
-		if ref.Event != "issue_opened" || ref.ID != 101 || ref.SkipReason != "dispatch_failed" {
+		if ref.Event != "issue_comment" || ref.ID != 101 || ref.SkipReason != "dispatch_failed" {
 			t.Errorf("unexpected failure report: %+v", ref)
 		}
 		reports++
@@ -136,9 +136,11 @@ func TestGitLabReportsFailedDispatchOnlyForMentions(t *testing.T) {
 	t.Setenv("ABI_SERVER_URL", server.URL)
 	t.Setenv("ABI_AGENT_API_KEY", "key")
 	path := filepath.Join(t.TempDir(), "payload")
-	for _, action := range []string{"open", "close"} {
-		payload := `{"object_kind":"issue","project":{"id":7},"object_attributes":{"id":101,"iid":4,"action":"` +
-			action + `","description":"Fix it\n@abi task-start"}}`
+	for _, action := range []string{"create", "close"} {
+		payload := `{"object_kind":"issue","project":{"id":7},"object_attributes":{"iid":4,"action":"close"}}`
+		if action == "create" {
+			payload = `{"object_kind":"note","project":{"id":7},"issue":{"iid":4},"object_attributes":{"id":101,"action":"create","noteable_type":"Issue","note":"@abi Fix it"}}`
+		}
 		if err := os.WriteFile(path, []byte(payload), 0600); err != nil {
 			t.Fatal(err)
 		}

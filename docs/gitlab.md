@@ -151,14 +151,19 @@ Enable **Comments**, **Issues** (or **Work item** events for issues) and **Merge
 
 ## Try it
 
-1. As an allowed user, open an issue with the following description, substituting a code project in an allowed group. Omit `abi-repo` to work in the issue project.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:be9e599d0902c3723383170843f0556875dda02c201796624e347324d3a07389 -->
+
+1. As an allowed user, post the following as a new comment on an open issue, substituting a code project in an allowed group. Omit `abi-repo` to work in the issue project.
 
    ```text
-   @abi task-start
-   Add a short usage example to the README.
+   @abi Add a short usage example to the README.
    abi-repo: example/team/backend
    abi-effort: easy
    ```
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 2. Check the dispatch pipeline and the issue for an eyes reaction, progress label and result. If there are changes, follow the link to the draft MR. Retry the original dispatch job to verify it does not queue a second execution.
 3. Leave an unresolved diff comment. A direct `@abi` mention on a diff gets `:eyes:` and `:zzz:` but does not start work. Post `@abi Address the review feedback.` as a **new top-level MR comment**. For large discussions or diffs, include essential details in the request.
@@ -168,8 +173,12 @@ Enable **Comments**, **Issues** (or **Work item** events for issues) and **Merge
 
 GitLab still creates a pipeline for the automation account's comments. If you see `Skipped: note from an automation account`, match `note_id` to the comment in GitLab. The runner skips notes when the webhook sets `user.bot` to `true` or `user.username` matches `ABI_BOT_LOGIN` (default `abi`). Set `ABI_BOT_LOGIN` to the token owner's username. The server rejects commands from its own token owner even if the username is allowlisted.
 
-Opening commands and comment commands require matching GitLab creation and update timestamps. If an issue changed before dispatch, post a new ordinary `@abi ...` comment instead. Confidential issues, internal notes, fork MRs and direct diff-thread commands are unsupported. Abiline does not group formal reviews, reply in threads or resolve discussions.
+<!-- coderabbit-ai-generated:v1 -->
 
-Adding a progress label triggers another issue webhook. Its `object_attributes.action` is `update` even when `state` is `opened` and the description still contains `@abi task-start`. The CLI skips that update. Check the original `open` job for `POST /events -> 202 Accepted`.
+<!-- coderabbit-ai-generated-section:v1:4d3f69ed0eb03b4771dadd69481adf37c1994a0b389193e9e27d9ea6d4761651 -->
+
+Post a new ordinary `@abi ...` comment to start work on an issue. Opening and updating an issue do not start work. GitLab identifies the opener on the issue, and a project owner can change the description and its update timestamp. Comment commands require matching GitLab creation and update timestamps. Confidential issues, internal notes, fork MRs and direct diff-thread commands are unsupported. Abiline does not group formal reviews, reply in threads or resolve discussions.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Webhook success confirms pipeline creation only. If work does not start, check the dispatch job, then the service log using the CLI's request ID. For `event=issue_comment`, match the logged `id` to `object_attributes.id` in the webhook to identify the exact note. Irrelevant events finish successfully without contacting Abiline. For transient failures, retry the original job. The server deduplicates work by project and event identity and checks current state before finalizing.
