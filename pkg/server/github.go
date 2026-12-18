@@ -274,6 +274,21 @@ func (s *githubHost) findPull(ctx context.Context, task db.Task) (*pullRequest, 
 	return matched, nil
 }
 
+func (*githubHost) feedbackAnchor(e common.TriggerEvent) string {
+	if e.Type == eventPullReview {
+		return "#pullrequestreview-" + e.ID
+	}
+	return "#issuecomment-" + e.ID
+}
+
+func (s *githubHost) editFeedback(ctx context.Context, t common.Target, id int64, body string) error {
+	owner, repo, _ := strings.Cut(t.Repository, "/")
+	_, _, err := s.feedback.Issues.UpdateComment(ctx, owner, repo, id, github.IssueCommentRequest{
+		Body: body,
+	})
+	return err
+}
+
 func (s *githubHost) react(ctx context.Context, t common.Target, e common.TriggerEvent, reviewID string) error {
 	owner, repo, _ := strings.Cut(t.Repository, "/")
 	switch e.Type {

@@ -91,7 +91,8 @@ func (s *Service) verifyClosed(ctx context.Context, t common.Target) error {
 func (s *Service) requestFinalization(ctx context.Context, id, reason string, before sql.NullInt64) error {
 	s.logger.DebugContext(ctx, "requesting task finalization", "reason", reason)
 	err := s.store.Transaction(ctx, func(q *db.Queries) error {
-		return markFinalizing(ctx, q, id, reason, before)
+		_, err := markFinalizing(ctx, q, id, reason, before)
+		return err
 	})
 	if err == nil {
 		s.notify()
@@ -99,19 +100,19 @@ func (s *Service) requestFinalization(ctx context.Context, id, reason string, be
 	return err
 }
 
-func markFinalizing(ctx context.Context, q *db.Queries, id, reason string, before sql.NullInt64) error {
+func markFinalizing(ctx context.Context, q *db.Queries, id, reason string, before sql.NullInt64) (bool, error) {
 	rows, err := q.RequestFinalization(ctx, db.RequestFinalizationParams{
 		ID:            id,
 		Reason:        sql.NullString{String: reason, Valid: true},
 		ExpiredBefore: before,
 	})
 	if err != nil || rows == 0 {
-		return err
+		return false, err
 	}
 	if err := q.CancelQueuedExecutions(ctx, id); err != nil {
-		return err
+		return false, err
 	}
-	return q.FinalizeIdleTask(ctx, id)
+	return true, q.FinalizeIdleTask(ctx, id)
 }
 
 func (s *Service) expiry() sql.NullInt64 {

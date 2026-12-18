@@ -89,8 +89,10 @@ func (s *Service) initTask(w http.ResponseWriter, r *http.Request) {
 		}
 		request.InitRequest.Effort = effort
 	}
-	reply, err := s.reserve(r.Context(), request.InitRequest)
+	var verified verifiedControl
+	reply, err := s.reserve(r.Context(), request.InitRequest, &verified)
 	if err != nil {
+		s.acknowledgeRejection(r.Context(), request.Target, request.Event, verified)
 		s.respondError(w, r, err)
 		return
 	}
@@ -99,7 +101,7 @@ func (s *Service) initTask(w http.ResponseWriter, r *http.Request) {
 	common.WriteJSON(w, http.StatusOK, reply)
 }
 
-func (s *Service) reserve(ctx context.Context, request common.InitRequest) (common.InitResponse, error) {
+func (s *Service) reserve(ctx context.Context, request common.InitRequest, verified *verifiedControl) (common.InitResponse, error) {
 	if err := s.validateTrigger(ctx, &request.Target, request.Event); err != nil {
 		return common.InitResponse{}, err
 	}
@@ -108,13 +110,13 @@ func (s *Service) reserve(ctx context.Context, request common.InitRequest) (comm
 	if t.Type == targetPull {
 		request.Source = nil
 		request.NewIssueSource = nil
-		return s.reservePull(ctx, request)
+		return s.reservePull(ctx, request, verified)
 	}
 	source := request.Source
 	if source != nil && (request.NewIssueSource != nil || !s.validateIssueSource(source, false)) {
 		return common.InitResponse{}, reject(errInvalidRequest, "source requires a repository and base branch and cannot be combined with new_issue_source")
 	}
-	if err := s.verifyIssueTrigger(ctx, t, request.Event, ""); err != nil {
+	if err := s.verifyIssueTrigger(ctx, t, request.Event, "", verified); err != nil {
 		return common.InitResponse{}, err
 	}
 
@@ -283,13 +285,13 @@ func (s *Service) verifiedIssue(ctx context.Context, repository string, number i
 	return issue, nil
 }
 
-func (s *Service) verifyIssueTrigger(ctx context.Context, t common.Target, event common.TriggerEvent, message string) error {
+func (s *Service) verifyIssueTrigger(ctx context.Context, t common.Target, event common.TriggerEvent, message string, verified *verifiedControl) error {
 	issue, err := s.verifiedIssue(ctx, t.Repository, t.Number, "open")
 	if err != nil {
 		return err
 	}
 	if event.Type == eventIssueComment {
-		_, err := s.verifiedComment(ctx, t, event)
+		*verified, err = s.verifyTrigger(ctx, t, event, "")
 		return err
 	}
 	request, _, err := s.issueStart(issue, event)

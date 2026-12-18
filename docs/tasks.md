@@ -8,6 +8,10 @@ Start a new comment on an open issue with `@abi`, a space and your request:
 
 > @abi Add pagination to the users endpoint and test the last page.
 
+Abiline reacts with `:eyes:` on the original comment or review when it verifies your mention. If it takes no action, for example when you post only `@abi` or ask to stop an idle task, it also adds `:zzz:`. GitLab supports both reactions. GitHub shows `:zzz:` in a reply linked to your comment. A status reply counts as an action.
+
+Abiline retries failed acknowledgments after temporary provider errors without rerunning the command. If a previously rejected request succeeds on retry, Abiline removes the sleeping reaction or corrects the reply.
+
 To start work when you open an issue, put `@abi task-start` on a line by itself in the description:
 
 ```text
@@ -30,7 +34,7 @@ Add any of these lines to the issue description or comment that starts the task.
 | `abi-tag: postgres` | Run a [setup or cleanup command](server-installation.md#task-tags) configured by the server operator. |
 | `abi-effort: hard` | Choose an [effort level](server-installation.md#effort-levels): `easy`, `default` or `hard`. Omit for `default`. `medium` is an alias for `default`. |
 
-These settings stay with the task through follow-ups and restarts. On a PR or MR, the lines count as ordinary text.
+These settings stay with the task through follow-ups and restarts. In work requests on a PR or MR, the lines count as ordinary text.
 
 ## Review and follow up
 
@@ -42,15 +46,16 @@ You can also start on an existing PR or MR. Use a writable, unprotected branch i
 
 ## Control a task
 
-Post a command as a new comment. Use the entire comment for the command. Extra text turns `task-status`, `task-stop` or `task-finish` into a work request.
+Post a command as a new comment, outside quotes and code blocks. A tab or four leading spaces mark a code example. Blank lines and standalone `abi-repo:`, `abi-tag:` and `abi-effort:` lines are ignored for task controls. They do not change the task settings. Other text turns `task-status`, `task-stop` or `task-finish` into a work request.
 
 | Command | Result |
 |---|---|
 | `@abi task-status` | Show the task ID, state, elapsed time and whether OpenCode is running. |
 | `@abi task-stop` | Stop the active OpenCode run. Keep queued requests. `task-cancel` and `task-abort` also work. |
-| `@abi task-restart Use cursor pagination instead.` | Stop the active run and queue the replacement instructions. Include a new request. |
+| `@abi task-restart` | Queue the current request again with its original context. If the task is idle, repeat the latest request. |
+| `@abi task-restart Use cursor pagination instead.` | Queue the new instructions as the next request, even if the previous run has finished. |
 | `@abi task-finish` | End the task permanently, cancel queued work and run cleanup. Leave the issue, PR or MR and remote branch in place. |
 
-Stop and restart apply only while OpenCode is running. They cannot interrupt setup, hooks or publication. If the task is idle, post a normal work request. If a restart arrived too late, post a fresh command.
+Both `task-stop` and `task-restart` stop OpenCode if it is running. They cannot interrupt setup, hooks or publication. Restarts join the end of the queue on the same open task. If a newer run starts before the restart is processed, post a fresh command.
 
 Tasks also end when you close the issue, close or merge the PR or MR, or reach the idle timeout (48 hours by default). Check `task-status` for `finalized`. Start a new issue for more work.

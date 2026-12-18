@@ -20,8 +20,10 @@ func (s *Service) submitTask(w http.ResponseWriter, r *http.Request) {
 		s.respondError(w, r, err)
 		return
 	}
-	receipt, err := s.submit(r.Context(), request)
+	var verified verifiedControl
+	receipt, err := s.submit(r.Context(), request, &verified)
 	if err != nil {
+		s.acknowledgeRejection(r.Context(), request.Target, request.Event, verified)
 		s.respondError(w, r, err)
 		return
 	}
@@ -30,7 +32,7 @@ func (s *Service) submitTask(w http.ResponseWriter, r *http.Request) {
 	common.WriteJSON(w, http.StatusAccepted, receipt)
 }
 
-func (s *Service) submit(ctx context.Context, request common.SubmitRequest) (common.ExecutionReceipt, error) {
+func (s *Service) submit(ctx context.Context, request common.SubmitRequest, verified *verifiedControl) (common.ExecutionReceipt, error) {
 	if id, ok := strings.CutPrefix(request.TaskID, "task_"); ok && len(id) == 36 && uuid.Validate(id) == nil {
 		common.LogAttrs(ctx).TaskID = request.TaskID
 	}
@@ -61,9 +63,10 @@ func (s *Service) submit(ctx context.Context, request common.SubmitRequest) (com
 	}
 	if reply.ExecutionID != "" {
 		s.logger.DebugContext(ctx, "reusing execution receipt")
+		s.replayFeedback(ctx, request.Target, request.Event)
 		return reply, nil
 	}
-	validationErr := s.verifySubmission(ctx, task, request)
+	validationErr := s.verifySubmission(ctx, task, request, verified)
 	if validationErr != nil {
 		reply, err = s.findReceipt(ctx, s.store.Queries, request, digest)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -71,10 +74,10 @@ func (s *Service) submit(ctx context.Context, request common.SubmitRequest) (com
 		}
 		return reply, err
 	}
-	return s.queueVerified(ctx, request, digest)
+	return s.queueVerified(ctx, request, digest, verified.reviewID)
 }
 
-func (s *Service) queueVerified(ctx context.Context, request common.SubmitRequest, digest []byte) (common.ExecutionReceipt, error) {
+func (s *Service) queueVerified(ctx context.Context, request common.SubmitRequest, digest []byte, reviewID string) (common.ExecutionReceipt, error) {
 	var reply common.ExecutionReceipt
 	var queued bool
 	err := s.queueTransaction(ctx, func(q *db.Queries) error {
@@ -87,14 +90,14 @@ func (s *Service) queueVerified(ctx context.Context, request common.SubmitReques
 		s.logger.DebugContext(ctx, "execution queued")
 		s.notifyWorker()
 		s.notify()
-		s.acknowledgeSubmission(ctx, request.Target, request.Event)
+		s.acknowledgeSubmission(ctx, request.Target, request.Event, reviewID)
 	}
 	return reply, err
 }
 
-func (s *Service) verifySubmission(ctx context.Context, task db.Task, request common.SubmitRequest) error {
+func (s *Service) verifySubmission(ctx context.Context, task db.Task, request common.SubmitRequest, verified *verifiedControl) error {
 	if request.Target.Type == targetIssue {
-		if err := s.verifyIssueTrigger(ctx, request.Target, request.Event, request.Message); err != nil {
+		if err := s.verifyIssueTrigger(ctx, request.Target, request.Event, request.Message, verified); err != nil {
 			return err
 		}
 		_, err := s.verifyTaskPull(ctx, task)
@@ -104,7 +107,8 @@ func (s *Service) verifySubmission(ctx context.Context, task db.Task, request co
 	if err != nil {
 		return err
 	}
-	return s.verifyTrigger(ctx, request.Target, request.Event, head)
+	*verified, err = s.verifyTrigger(ctx, request.Target, request.Event, head)
+	return err
 }
 
 func (s *Service) submissionDigest(request common.SubmitRequest) ([]byte, error) {
@@ -206,7 +210,7 @@ func (s *Service) acceptingTask(ctx context.Context, q *db.Queries, request comm
 	return task, checkTaskEvent(task, request.Event)
 }
 
-func executionKey(target common.Target, event common.TriggerEvent) db.GetExecutionByEventParams {
+func eventKey(target common.Target, event common.TriggerEvent) db.GetExecutionByEventParams {
 	return db.GetExecutionByEventParams{
 		TargetRepository: target.Repository,
 		EventType:        event.Type,
@@ -215,7 +219,7 @@ func executionKey(target common.Target, event common.TriggerEvent) db.GetExecuti
 }
 
 func (s *Service) findReceipt(ctx context.Context, q *db.Queries, request common.SubmitRequest, digest []byte) (common.ExecutionReceipt, error) {
-	execution, err := q.GetExecutionByEvent(ctx, executionKey(request.Target, request.Event))
+	execution, err := q.GetExecutionByEvent(ctx, eventKey(request.Target, request.Event))
 	if err != nil {
 		return common.ExecutionReceipt{}, err
 	}

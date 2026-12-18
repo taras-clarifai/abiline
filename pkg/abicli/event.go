@@ -51,6 +51,7 @@ type trigger struct {
 	target     common.Target
 	event      common.TriggerEvent
 	author     *github.User
+	mentioned  bool
 	control    string
 	message    string
 	directives mention.Directives
@@ -119,6 +120,7 @@ func (e githubEvent) issueComment(bot string) (trigger, error) {
 			ID:   strconv.FormatInt(e.Comment.GetID(), 10),
 		},
 		author:     e.Comment.GetUser(),
+		mentioned:  mention.Contains(e.Comment.GetBody(), bot),
 		control:    control,
 		message:    message,
 		directives: directives,
@@ -135,15 +137,14 @@ func reviewTrigger(repo string, number int, review *github.PullRequestReview, bo
 	if !validTarget(t) || review.GetID() <= 0 || review.GetUser().GetLogin() == "" {
 		return trigger{}, errInvalidEvent
 	}
-	switch strings.ToUpper(review.GetState()) {
-	case "COMMENTED", "CHANGES_REQUESTED":
-	default:
-		return trigger{}, nil
-	}
 	if !shaPattern.MatchString(review.GetCommitID()) || review.GetSubmittedAt().IsZero() {
 		return trigger{}, errInvalidEvent
 	}
-	control, message, _ := mention.Parse(review.GetBody(), bot, false)
+	var control, message string
+	switch strings.ToUpper(review.GetState()) {
+	case "COMMENTED", "CHANGES_REQUESTED":
+		control, message, _ = mention.Parse(review.GetBody(), bot, false)
+	}
 	return trigger{
 		bot:    bot,
 		target: t,
@@ -152,10 +153,11 @@ func reviewTrigger(repo string, number int, review *github.PullRequestReview, bo
 			ID:      strconv.FormatInt(review.GetID(), 10),
 			HeadSHA: review.GetCommitID(),
 		},
-		author:  review.GetUser(),
-		control: control,
-		message: message,
-		at:      review.GetSubmittedAt().Time,
+		author:    review.GetUser(),
+		mentioned: mention.Contains(review.GetBody(), bot),
+		control:   control,
+		message:   message,
+		at:        review.GetSubmittedAt().Time,
 	}, nil
 }
 
@@ -166,15 +168,8 @@ func botLogin(bot string) string {
 	return bot
 }
 
-func (t trigger) skipReason() string {
-	if t.message == "" && t.control == "" || strings.EqualFold(t.author.GetType(), "Bot") ||
-		strings.EqualFold(t.author.GetLogin(), botLogin(t.bot)) {
-		return "no actionable bot command"
-	}
-	if t.control == common.ControlRestart && t.message == "" {
-		return "task-restart requires a replacement request"
-	}
-	return ""
+func (t trigger) fromAutomation() bool {
+	return strings.EqualFold(t.author.GetType(), "Bot") || strings.EqualFold(t.author.GetLogin(), botLogin(t.bot))
 }
 
 func readEvent() (githubEvent, error) {

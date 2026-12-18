@@ -15,50 +15,89 @@ import (
 	"github.com/jpillora/backoff"
 	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
+	"gitlab.com/intmaker/abiline/pkg/mention"
 	"gitlab.com/intmaker/abiline/pkg/runner"
 )
 
 const (
-	feedbackTimeout = 3 * time.Second
-	workingReply    = "Working on it."
+	feedbackTimeout  = 3 * time.Second
+	workingReply     = "Working on it."
+	feedbackAccepted = "accepted"
+	feedbackWorking  = "working"
+	feedbackStatus   = "status"
+	feedbackSkipped  = "skipped"
 )
 
 var errInvalidCommentResponse = errors.New("provider did not return a result comment ID")
 var checksLine = regexp.MustCompile(`(?i)checks:[ \t]*([^\r\n]+)`)
 
-func (s *Service) acknowledgeSubmission(ctx context.Context, target common.Target, event common.TriggerEvent) {
+func (s *Service) acknowledgeSubmission(ctx context.Context, target common.Target, event common.TriggerEvent, reviewID string) {
+	outcome := feedbackAccepted
 	if target.Type == targetPull {
-		s.postFeedback(ctx, target, workingReply)
+		outcome = feedbackWorking
 	}
-	if event.Type != eventPullReview {
-		s.acknowledge(ctx, target, event, "")
-	}
+	s.acknowledge(ctx, target, event, reviewID, outcome, "")
 }
 
 func (s *Service) acknowledgeControl(ctx context.Context, request common.ControlRequest, reviewID, status string, applied bool) {
 	s.logger.InfoContext(ctx, "task control acknowledged", "command", request.Command, "event_id", request.Event.ID)
-	if status != "" {
-		s.postFeedback(ctx, request.Target, status+"\n\n"+common.StatusMarker)
-	} else if applied && request.Command == common.ControlRestart && request.Target.Type == targetPull {
-		s.postFeedback(ctx, request.Target, workingReply)
+	outcome := feedbackAccepted
+	switch {
+	case request.Command == common.ControlStatus:
+		// Send a fresh status before attempting a potentially rate-limited reaction.
+		attempt, cancel := context.WithTimeout(ctx, feedbackTimeout)
+		_, err := s.postComment(attempt, request.Target, status+"\n\n"+common.StatusMarker)
+		cancel()
+		if err != nil {
+			s.logError(ctx, "could not post task status", err)
+		}
+		outcome, status = feedbackStatus, ""
+	case !applied:
+		outcome = feedbackSkipped
+	case request.Command == common.ControlRestart && request.Target.Type == targetPull:
+		outcome = feedbackWorking
 	}
-	s.acknowledge(ctx, request.Target, request.Event, reviewID)
+	s.acknowledge(ctx, request.Target, request.Event, reviewID, outcome, status)
 }
 
-func (s *Service) acknowledge(ctx context.Context, t common.Target, e common.TriggerEvent, reviewID string) {
-	ctx, cancel := context.WithTimeout(ctx, feedbackTimeout)
-	defer cancel()
-	if err := s.react(ctx, t, e, reviewID); err != nil {
-		s.logError(ctx, "could not react to triggering event", err, "event_id", e.ID)
+func (s *Service) acknowledgeRejection(ctx context.Context, t common.Target, e common.TriggerEvent, verified verifiedControl) {
+	if e.Type == common.EventIssueOpened || s.validateTrigger(ctx, &t, e) != nil {
+		return
+	}
+	if err := s.skippedMention(ctx, t, e, verified); err != nil {
+		s.logger.DebugContext(ctx, "cannot verify skipped mention", "event_id", e.ID, "error", err)
 	}
 }
 
-func (s *Service) postFeedback(ctx context.Context, target common.Target, body string) {
-	ctx, cancel := context.WithTimeout(ctx, feedbackTimeout)
-	defer cancel()
-	if _, err := s.postComment(ctx, target, body); err != nil {
-		s.logError(ctx, "could not post feedback", err)
+func (s *Service) skippedMention(ctx context.Context, t common.Target, e common.TriggerEvent, verified verifiedControl) error {
+	// A rejected retry of an accepted request is not a skipped command.
+	if _, err := s.store.GetExecutionByEvent(ctx, eventKey(t, e)); !errors.Is(err, sql.ErrNoRows) {
+		return err
 	}
+	if verified == (verifiedControl{}) {
+		var err error
+		if e.Type == eventPullReview {
+			host, ok := s.provider.(reviewProvider)
+			if !ok {
+				return errInvalidRequest
+			}
+			verified, err = host.review(ctx, t.Repository, t.Number, e, false)
+		} else {
+			verified, err = s.verifyTrigger(ctx, t, e, "")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if !mention.Contains(verified.body, s.cfg.ControlBot) {
+		return reject(errInvalidRequest, "triggering comment does not mention the bot")
+	}
+	s.acknowledgeSkipped(ctx, t, e, verified.reviewID)
+	return nil
+}
+
+func (s *Service) acknowledgeSkipped(ctx context.Context, t common.Target, e common.TriggerEvent, reviewID string) {
+	s.acknowledge(ctx, t, e, reviewID, feedbackSkipped, "")
 }
 
 func (s *Service) deliverComments(ctx context.Context, now int64) error {
@@ -66,7 +105,14 @@ func (s *Service) deliverComments(ctx context.Context, now int64) error {
 	if err != nil {
 		return err
 	}
-	return runBatch(ctx, now, pending, s.deliverComment)
+	if err := runBatch(ctx, now, pending, s.deliverComment); err != nil {
+		return err
+	}
+	feedback, err := s.store.ListPendingCommandFeedback(ctx, now)
+	if err != nil {
+		return err
+	}
+	return runBatch(ctx, now, feedback, s.retryFeedback)
 }
 
 func (s *Service) deliverComment(ctx context.Context, execution db.ListPendingCommentsRow, now int64) error {

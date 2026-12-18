@@ -151,6 +151,66 @@ func startQueuedRun(t *testing.T, service *Service, script string) (db.ClaimExec
 	}
 }
 
+func TestIntegrationGitHubIgnoredStop(t *testing.T) {
+	var reply atomic.Value
+	var eyes atomic.Int32
+	service := workerFixture(t, controlComment("103", "@abi task-stop"), captureControlReply(t, &reply),
+		func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path == "/repos/owner/tracker/issues/comments/103/reactions" {
+				eyes.Add(1)
+			}
+			return false
+		})
+	for range 2 {
+		if got := post(service.Handler(), "/tasks/control", "key", strings.Replace(issueStatus, "status", "stop", 1)); got.Code != 204 {
+			t.Fatalf("stop: %d %s", got.Code, got.Body)
+		}
+	}
+	text, _ := reply.Load().(string)
+	if eyes.Load() != 1 || !strings.Contains(text, ":zzz:") || !strings.Contains(text, "#issuecomment-103") {
+		t.Fatalf("ignored stop: %d reactions, reply %q", eyes.Load(), text)
+	}
+}
+
+func TestIntegrationGitHubSkippedMentions(t *testing.T) {
+	var reactions, replies atomic.Int32
+	service := workerFixture(t, controlComment("103", "hello @ABI!"), controlComment("104", "@abi fix this"),
+		controlComment("105", "@abigail"), func(w http.ResponseWriter, r *http.Request) bool {
+			switch r.URL.Path {
+			case "/repos/owner/tracker/issues/comments/103/reactions", "/repos/owner/tracker/issues/comments/104/reactions":
+				reactions.Add(1)
+				return false
+			case "/repos/owner/tracker/issues/42/comments":
+				var note struct{ Body string }
+				if err := json.NewDecoder(r.Body).Decode(&note); err != nil || !strings.Contains(note.Body, ":zzz:") {
+					t.Errorf("missing skipped feedback: %+v %v", note, err)
+				}
+				replies.Add(1)
+				fmt.Fprint(w, `{"id":200}`)
+				return true
+			}
+			return false
+		})
+	handler := service.routes()
+	for range 2 {
+		skip := strings.Replace(issueStatus, "status", "skipped", 1)
+		if got := post(handler, "/tasks/control", "key", skip); got.Code != 204 {
+			t.Fatalf("skipped mention: %d %s", got.Code, got.Body)
+		}
+		if got := post(handler, "/tasks/control", "key", strings.Replace(skip, "103", "105", 1)); got.Code != 400 {
+			t.Fatalf("accepted unrelated comment: %d", got.Code)
+		}
+		invalid := strings.Replace(initIssue, `"100"`, `"104"`, 1)
+		invalid = strings.Replace(invalid, "{", `{"tag":"unknown",`, 1)
+		if got := post(handler, "/tasks/init", "key", invalid); got.Code != 400 {
+			t.Fatalf("invalid task tag: %d", got.Code)
+		}
+	}
+	if reactions.Load() != 2 || replies.Load() != 2 {
+		t.Fatalf("got %d eyes and %d sleeping replies", reactions.Load(), replies.Load())
+	}
+}
+
 func TestIntegrationStatusDuringOpenCode(t *testing.T) {
 	var last atomic.Value
 	service := workerFixture(t, controlComment("103", "@abi task-status"), func(w http.ResponseWriter, r *http.Request) bool {
@@ -357,11 +417,16 @@ func TestIntegrationStatusPrioritizesPublicationOnLinkedPull(t *testing.T) {
 
 func TestIntegrationReviewStatus(t *testing.T) {
 	var reactions, replies atomic.Int32
+	var corrected atomic.Bool
+	var skipped atomic.Value
 	var head atomic.Value
 	service, draft := publishedDraftFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
 		switch r.URL.Path {
 		case "/repos/owner/backend/pulls/12/reviews/300":
 			fmt.Fprintf(w, `{"id":300,"body":"@abi task-status","node_id":"review-node","user":{"login":"maintainer"},"state":"COMMENTED",
+				"commit_id":%q,"submitted_at":"2026-01-01T00:00:00Z"}`, head.Load())
+		case "/repos/owner/backend/pulls/12/reviews/301":
+			fmt.Fprintf(w, `{"id":301,"body":"@abi task-stop","node_id":"review-node","user":{"login":"maintainer"},"state":"COMMENTED",
 				"commit_id":%q,"submitted_at":"2026-01-01T00:00:00Z"}`, head.Load())
 		case "/graphql":
 			var body struct {
@@ -374,7 +439,20 @@ func TestIntegrationReviewStatus(t *testing.T) {
 			}
 			reactions.Add(1)
 			fmt.Fprint(w, `{"errors":[{"message":"denied"}]}`)
+		case "/repos/owner/backend/issues/comments/201":
+			var note struct{ Body string }
+			if err := json.NewDecoder(r.Body).Decode(&note); err != nil || r.Method != "PATCH" ||
+				strings.Contains(note.Body, ":zzz:") || !strings.Contains(note.Body, "#pullrequestreview-300") {
+				t.Errorf("invalid correction: %s %+v %v", r.Method, note, err)
+			}
+			corrected.Store(true)
+			fmt.Fprint(w, `{"id":201}`)
 		case "/repos/owner/backend/issues/12/comments":
+			var note struct{ Body string }
+			if err := json.NewDecoder(r.Body).Decode(&note); err != nil {
+				t.Error(err)
+			}
+			skipped.Store(note.Body)
 			replies.Add(1)
 			fmt.Fprint(w, `{"id":201}`)
 		default:
@@ -389,15 +467,30 @@ func TestIntegrationReviewStatus(t *testing.T) {
 	if got := post(handler, "/tasks/control", "key", strings.Replace(body, "status", "finish", 1)); got.Code != 400 {
 		t.Fatalf("mismatched review: %d %s", got.Code, got.Body)
 	}
+	if text, _ := skipped.Load().(string); !strings.Contains(text, ":zzz:") || !strings.Contains(text, "#pullrequestreview-300") {
+		t.Fatalf("mismatched review feedback: %q", text)
+	}
 	if got := post(handler, "/tasks/control", "key", body); got.Code != 204 {
 		t.Fatalf("status: %d %s", got.Code, got.Body)
+	}
+	if !corrected.Load() {
+		t.Fatal("status retry left a sleeping reply")
 	}
 	head.Store(strings.Repeat("a", 40))
 	if got := post(handler, "/tasks/control", "key", body); got.Code != 409 {
 		t.Fatalf("stale review: %d %s", got.Code, got.Body)
 	}
-	if reactions.Load() != 1 || replies.Load() != 1 {
+	if reactions.Load() != 2 || replies.Load() != 2 {
 		t.Fatalf("got %d reactions and %d replies", reactions.Load(), replies.Load())
+	}
+	stale := strings.NewReplacer(`"300"`, `"301"`, "status", "stop", draft.Load().PublishedSha, head.Load().(string)).Replace(body)
+	if got := post(handler, "/tasks/control", "key", stale); got.Code != 409 {
+		t.Fatalf("stale control: %d %s", got.Code, got.Body)
+	}
+	text, _ := skipped.Load().(string)
+	if reactions.Load() != 3 || replies.Load() != 3 || !strings.Contains(text, "#pullrequestreview-301") ||
+		!strings.Contains(text, ":zzz:") || !strings.Contains(text, ":eyes:") {
+		t.Fatalf("stale control feedback: %d reactions, %d replies: %q", reactions.Load(), replies.Load(), text)
 	}
 }
 
@@ -466,8 +559,24 @@ func checkStopped(t *testing.T, service *Service, claim db.ClaimExecutionRow, do
 const finishRequest = `{"target":{"repository":"owner/tracker","type":"issue","number":42},
 	"event":{"type":"issue_comment","id":"103"},"command":"finish"}`
 
+func captureEyesFallback(t *testing.T, replies *atomic.Int32) func(http.ResponseWriter, *http.Request) bool {
+	t.Helper()
+	return func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/repos/owner/tracker/issues/42/comments" || r.Method != http.MethodPost {
+			return false
+		}
+		var reply struct{ Body string }
+		if err := json.NewDecoder(r.Body).Decode(&reply); err != nil || !strings.Contains(reply.Body, "[:eyes:](#issuecomment-103)") {
+			t.Errorf("unexpected fallback: %+v %v", reply, err)
+		}
+		replies.Add(1)
+		fmt.Fprint(w, `{"id":207}`)
+		return true
+	}
+}
+
 func TestIntegrationFinishActiveTask(t *testing.T) {
-	var reactions atomic.Int32
+	var reactions, replies atomic.Int32
 	service := workerFixture(t, controlComment("103", "@abi task-finish"), func(w http.ResponseWriter, r *http.Request) bool {
 		if r.URL.Path != "/repos/owner/tracker/issues/comments/103/reactions" {
 			return false
@@ -475,7 +584,7 @@ func TestIntegrationFinishActiveTask(t *testing.T) {
 		reactions.Add(1)
 		w.WriteHeader(http.StatusBadGateway)
 		return true
-	})
+	}, captureEyesFallback(t, &replies))
 	service.cfg.GitHub = &GitHubConfig{
 		AllowedUsers: []string{"maintainer"},
 	}
@@ -504,8 +613,8 @@ func TestIntegrationFinishActiveTask(t *testing.T) {
 		t.Fatalf("queued follow-up: %s %v", queued.Status, err)
 	}
 	task, err := service.store.GetTaskByID(t.Context(), claim.TaskID)
-	if err != nil || task.Lifecycle != "finalized" || reactions.Load() != 1 {
-		t.Fatalf("task: %s, reactions: %d, %v", task.Lifecycle, reactions.Load(), err)
+	if err != nil || task.Lifecycle != "finalized" || reactions.Load() != 1 || replies.Load() != 1 {
+		t.Fatalf("task: %s, reactions: %d, replies: %d, %v", task.Lifecycle, reactions.Load(), replies.Load(), err)
 	}
 	if got := post(handler, "/tasks/init", "key", initIssue); got.Code != 409 {
 		t.Fatalf("admission after finish: %d %s", got.Code, got.Body)
@@ -613,10 +722,36 @@ func TestIntegrationFinishBeforePublication(t *testing.T) {
 	}
 }
 
-func TestIntegrationIgnoreControlOutsideOpenCode(t *testing.T) {
-	var reply atomic.Value
-	service := workerFixture(t, controlComment("103", "@abi task-stop"), controlComment("104", "@abi task-restart Use pagination"),
-		captureControlReply(t, &reply))
+func TestIntegrationRestartIdleTask(t *testing.T) {
+	service := workerFixture(t, controlComment("103", "@abi task-restart Use pagination"),
+		controlComment("104", "@abi task-restart\n\nabi-effort: high"))
+	setAgentScript(t, service, ":")
+	first := executeIssueFixture(t, service)
+	handler := service.Handler()
+	for _, test := range []struct{ event, body string }{
+		{"103", restartRequest},
+		{"104", `{"target":{"repository":"owner/tracker","type":"issue","number":42},
+			"event":{"type":"issue_comment","id":"104"},"command":"restart"}`},
+	} {
+		for range 2 {
+			if got := post(handler, "/tasks/control", "key", test.body); got.Code != 204 {
+				t.Fatalf("restart: %d %s", got.Code, got.Body)
+			}
+		}
+		next := executeNext(t, service, "succeeded")
+		message, discussion, err := service.executionInput(next)
+		if err != nil || next.TaskID != first.TaskID || next.EventID != test.event ||
+			message != "Use pagination" || discussion != "Issue details" {
+			t.Fatalf("restart %s: got event %s, message %q, discussion %q (%v)", test.event, next.EventID, message, discussion, err)
+		}
+		if _, err := service.claim(t.Context()); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("duplicate restart: %v", err)
+		}
+	}
+}
+
+func TestIntegrationControlDuringPublication(t *testing.T) {
+	service := workerFixture(t, controlComment("103", "@abi task-stop"), controlComment("104", "@abi task-restart Use pagination"))
 	var logs strings.Builder
 	service.logger = common.NewLogger(&logs)
 	setAgentScript(t, service, "echo changed > README")
@@ -630,20 +765,17 @@ func TestIntegrationIgnoreControlOutsideOpenCode(t *testing.T) {
 			t.Fatalf("control: %d %s", got.Code, got.Body)
 		}
 	}
-	if text, _ := reply.Load().(string); !strings.Contains(text, "new work comment") {
-		t.Fatalf("missing idle restart explanation: %q", text)
-	}
 	current, err := service.store.GetExecutionByID(t.Context(), execution.ID)
 	if err != nil || current.Status != "publishing" || current.CandidateSha != execution.CandidateSha ||
 		!strings.Contains(logs.String(), "ignored") {
 		t.Fatalf("publication: %s, %v, logs: %s", current.Status, err, logs.String())
 	}
-	if _, err := service.store.GetExecutionByEvent(t.Context(), db.GetExecutionByEventParams{
+	if next, err := service.store.GetExecutionByEvent(t.Context(), db.GetExecutionByEventParams{
 		TargetRepository: "owner/tracker",
 		EventType:        eventIssueComment,
 		EventID:          "104",
-	}); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("restart queued work during publication: %v", err)
+	}); err != nil || next.Status != "queued" || next.TaskID != execution.TaskID {
+		t.Fatalf("restart did not queue behind publication: %s %v", next.Status, err)
 	}
 }
 
@@ -708,7 +840,7 @@ func TestIntegrationUnsafeRestartRequiresReconciliation(t *testing.T) {
 }
 
 func TestIntegrationRestartOpenCode(t *testing.T) {
-	var reactions atomic.Int32
+	var reactions, replies atomic.Int32
 	service := workerFixture(t, controlComment("103", "@abi task-restart Use pagination\nabi-repo: a/b"), func(w http.ResponseWriter, r *http.Request) bool {
 		if r.URL.Path != "/repos/owner/tracker/issues/comments/103/reactions" {
 			return false
@@ -716,7 +848,7 @@ func TestIntegrationRestartOpenCode(t *testing.T) {
 		reactions.Add(1)
 		w.WriteHeader(http.StatusBadGateway)
 		return true
-	})
+	}, captureEyesFallback(t, &replies))
 	claim, done := startActiveRun(t, service, "echo partial > README\necho temporary > new\ngit add new")
 	ctx := t.Context()
 	handler := service.Handler()
@@ -730,8 +862,8 @@ func TestIntegrationRestartOpenCode(t *testing.T) {
 		}
 	}
 	checkStopped(t, service, claim, done)
-	if reactions.Load() != 1 {
-		t.Fatalf("got %d reactions", reactions.Load())
+	if reactions.Load() != 1 || replies.Load() != 1 {
+		t.Fatalf("got %d reactions and %d fallback replies", reactions.Load(), replies.Load())
 	}
 	reopenFixture(t, service)
 	next, err := service.claim(ctx)
@@ -757,7 +889,22 @@ Issue details"
 
 func TestIntegrationRejectedRestartKeepsRun(t *testing.T) {
 	var closed atomic.Bool
+	var corrected atomic.Bool
 	service := workerFixture(t, controlComment("103", "@abi task-restart Use pagination"), func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/repos/owner/tracker/issues/42/comments" && r.Method == "POST" {
+			fmt.Fprint(w, `{"id":207}`)
+			return true
+		}
+		if r.URL.Path == "/repos/owner/tracker/issues/comments/207" && r.Method == "PATCH" {
+			var note struct{ Body string }
+			if err := json.NewDecoder(r.Body).Decode(&note); err != nil || strings.Contains(note.Body, ":zzz:") ||
+				!strings.Contains(note.Body, "#issuecomment-103") {
+				t.Errorf("invalid correction: %+v %v", note, err)
+			}
+			corrected.Store(true)
+			fmt.Fprint(w, `{"id":207}`)
+			return true
+		}
 		if closed.Load() && r.URL.Path == "/repos/owner/tracker/issues/42" {
 			fmt.Fprint(w, `{"number":42,"state":"closed"}`)
 			return true
@@ -778,6 +925,9 @@ func TestIntegrationRejectedRestartKeepsRun(t *testing.T) {
 	next, err := service.claim(t.Context())
 	if err != nil || next.EventID != "103" {
 		t.Fatalf("retry did not replace the original run: %+v %v", next, err)
+	}
+	if !corrected.Load() {
+		t.Fatal("successful restart left a sleeping reply")
 	}
 }
 

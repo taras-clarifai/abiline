@@ -281,14 +281,22 @@ func (s *Service) checkExecutionUpdate(ctx context.Context, step string, rows in
 	return nil
 }
 
-func (s *Service) renderPrompt(execution db.GetExecutionByIDRow) (string, error) {
+func (s *Service) executionInput(execution db.GetExecutionByIDRow) (string, string, error) {
 	message, err := s.cipher.Open("executions", execution.ID, "message", execution.Message)
 	if err != nil {
-		return "", errTaskData
+		return "", "", errTaskData
 	}
 	contextText, err := s.cipher.Open("executions", execution.ID, "context", execution.Context)
 	if err != nil {
-		return "", errTaskData
+		return "", "", errTaskData
+	}
+	return message, contextText, nil
+}
+
+func (s *Service) renderPrompt(execution db.GetExecutionByIDRow) (string, error) {
+	message, contextText, err := s.executionInput(execution)
+	if err != nil {
+		return "", err
 	}
 	tmpl, promptErr := s.cfg.IssueTemplate, errIssuePrompt
 	if execution.TargetType == targetPull {

@@ -82,6 +82,7 @@ const (
 	ControlStop    = "stop"
 	ControlRestart = "restart"
 	ControlFinish  = "finish"
+	ControlSkipped = "skipped"
 )
 
 const (

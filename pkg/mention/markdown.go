@@ -32,16 +32,31 @@ func plainTextStarts(body string) []bool {
 	return starts
 }
 
-func plainLines(body string, starts []bool) iter.Seq2[int, string] {
+func plainLine(line string, offset int, starts []bool) bool {
+	indent := len(line) - len(strings.TrimLeft(line, " "))
+	pos := offset + indent
+	return indent <= 3 && pos < len(starts) && starts[pos]
+}
+
+// Keep offsets in the original Markdown even when directive lines are omitted.
+func sourceLines(body string, omit []bool) iter.Seq2[int, string] {
 	return func(yield func(int, string) bool) {
 		var offset int
 		for line := range strings.Lines(body) {
-			indent := len(line) - len(strings.TrimLeft(line, " "))
-			pos := offset + indent
-			if indent <= 3 && pos < len(starts) && starts[pos] && !yield(offset, line) {
+			if (omit == nil || !omit[offset]) && !yield(offset, line) {
 				return
 			}
 			offset += len(line)
+		}
+	}
+}
+
+func plainLines(body string, starts []bool) iter.Seq2[int, string] {
+	return func(yield func(int, string) bool) {
+		for offset, line := range sourceLines(body, nil) {
+			if plainLine(line, offset, starts) && !yield(offset, line) {
+				return
+			}
 		}
 	}
 }

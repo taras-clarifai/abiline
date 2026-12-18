@@ -60,6 +60,7 @@ type Service struct {
 	bootID            string
 	systemdInvocation string
 	admissionLocks    [64]sync.Mutex
+	feedbackLocks     [64]sync.Mutex
 	runsMu            sync.Mutex
 	runs              map[string]*activeRun
 }

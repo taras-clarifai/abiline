@@ -9,7 +9,7 @@ import (
 	"gitlab.com/intmaker/abiline/pkg/common"
 )
 
-func (s *githubHost) review(ctx context.Context, repository string, number int, event common.TriggerEvent) (verifiedControl, error) {
+func (s *githubHost) review(ctx context.Context, repository string, number int, event common.TriggerEvent, requireCurrent bool) (verifiedControl, error) {
 	owner, repo, _ := strings.Cut(repository, "/")
 	id, _ := strconv.ParseInt(event.ID, 10, 64)
 	review, response, err := s.github.PullRequests.GetReview(ctx, owner, repo, number, id)
@@ -25,20 +25,19 @@ func (s *githubHost) review(ctx context.Context, repository string, number int, 
 	if err := s.cfg.authorize(review.GetUser().GetLogin()); err != nil {
 		return verifiedControl{}, err
 	}
-	switch review.GetState() {
-	case "COMMENTED":
-	case "CHANGES_REQUESTED":
-		if err := s.currentChangeRequest(ctx, owner, repo, number, review); err != nil {
-			return verifiedControl{}, err
-		}
-	default:
-		return verifiedControl{}, reject(errStaleReview, "review must be COMMENTED or CHANGES_REQUESTED")
-	}
-	return verifiedControl{
+	// A stale review can still receive feedback after its identity and author are verified.
+	verified := verifiedControl{
 		body:     review.GetBody(),
 		at:       review.GetSubmittedAt().Time,
 		reviewID: review.GetNodeID(),
-	}, nil
+	}
+	if !requireCurrent || review.GetState() == "COMMENTED" {
+		return verified, nil
+	}
+	if review.GetState() != "CHANGES_REQUESTED" {
+		return verified, reject(errStaleReview, "review must be COMMENTED or CHANGES_REQUESTED")
+	}
+	return verified, s.currentChangeRequest(ctx, owner, repo, number, review)
 }
 
 func (s *githubHost) currentChangeRequest(ctx context.Context, owner, repo string, number int, review *github.PullRequestReview) error {

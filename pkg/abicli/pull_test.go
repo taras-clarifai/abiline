@@ -34,6 +34,7 @@ func TestPullDispatch(t *testing.T) {
 		bridge      bool
 		fork        bool
 		stale       bool
+		wantSkipped bool
 		wantCommand string
 		wantErr     error
 	}{
@@ -48,6 +49,12 @@ func TestPullDispatch(t *testing.T) {
 			event:       "pull_request_review",
 			payload:     `{"action":"submitted",` + repo + `,"pull_request":` + pull + `,"review":` + review + `}`,
 			wantCommand: "fix  review feedback",
+		},
+		{
+			name:        "approval cannot start work",
+			event:       "pull_request_review",
+			payload:     `{"action":"submitted",` + repo + `,"pull_request":` + pull + `,"review":` + strings.Replace(review, "COMMENTED", "APPROVED", 1) + `}`,
+			wantSkipped: true,
 		},
 		{
 			name:        "review with extra markup is work",
@@ -70,21 +77,23 @@ func TestPullDispatch(t *testing.T) {
 			wantErr: errReviewRun,
 		},
 		{
-			name:    "fork",
-			event:   "issue_comment",
-			payload: `{"action":"created",` + repo + `,` + issue + `,"comment":{"id":123,"body":"@abi update PR","user":{"login":"alice"}}}`,
-			fork:    true,
+			name:        "fork",
+			event:       "issue_comment",
+			payload:     `{"action":"created",` + repo + `,` + issue + `,"comment":{"id":123,"body":"@abi update PR","user":{"login":"alice"}}}`,
+			fork:        true,
+			wantSkipped: true,
 		},
 		{
-			name:    "stale review",
-			event:   "pull_request_review",
-			payload: `{"action":"submitted",` + repo + `,"pull_request":` + pull + `,"review":` + review + `}`,
-			stale:   true,
+			name:        "stale review",
+			event:       "pull_request_review",
+			payload:     `{"action":"submitted",` + repo + `,"pull_request":` + pull + `,"review":` + review + `}`,
+			stale:       true,
+			wantSkipped: true,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var inits, reviewFetches atomic.Int32
+			var inits, reviewFetches, skipped atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				const path = "/repos/owner/repo"
@@ -117,6 +126,13 @@ func TestPullDispatch(t *testing.T) {
 						w.Header().Set("Link", `<https://api.github.com/repos/owner/repo/pulls/12/files?page=2>; rel="next"`)
 					}
 					fmt.Fprint(w, `[{"filename":"api.go","status":"modified"}]`)
+				case "/tasks/control":
+					skipped.Add(1)
+					var body common.ControlRequest
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Command != "skipped" || !tt.wantSkipped {
+						t.Errorf("unexpected feedback: %+v %v", body, err)
+					}
+					w.WriteHeader(http.StatusNoContent)
 				case "/tasks/init":
 					inits.Add(1)
 					var body json.RawMessage
@@ -177,6 +193,9 @@ func TestPullDispatch(t *testing.T) {
 				t.Fatalf("init error = %v; want %v", err, tt.wantErr)
 			}
 			if tt.wantCommand == "" {
+				if tt.wantSkipped && skipped.Load() != 1 {
+					t.Fatalf("expected skipped feedback, got %d calls", skipped.Load())
+				}
 				if inits.Load() != 0 {
 					t.Fatal("ineligible event reserved a task")
 				}

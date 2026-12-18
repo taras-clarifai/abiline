@@ -8,6 +8,24 @@ import (
 	"database/sql"
 )
 
+type CommandFeedback struct {
+	TargetRepository string
+	EventType        string
+	EventID          string
+	TargetType       string
+	TargetNumber     int64
+	ReviewID         string
+	Outcome          string
+	Detail           string
+	Eyes             bool
+	Sleeping         bool
+	ReplyOutcome     string
+	ReplyID          int64
+	Attempts         int64
+	CreatedAt        int64
+	RetryAfter       int64
+}
+
 type ControlEvent struct {
 	TargetRepository string
 	EventType        string

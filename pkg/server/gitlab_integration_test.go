@@ -15,6 +15,91 @@ import (
 	"time"
 )
 
+func TestIntegrationGitLabNoteFeedback(t *testing.T) {
+	fixture := workerFixture(t)
+	var awards []string
+	var reply string
+	var closed atomic.Bool
+	cfg := fixture.cfg
+	cfg.GitLab = gitLabTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/api/v4/")
+		switch {
+		case path == "user":
+			fmt.Fprint(w, `{"id":99}`)
+		case path == "projects/7":
+			fmt.Fprint(w, `{"id":7,"path_with_namespace":"team/code","namespace":{"kind":"group"}}`)
+		case path == "projects/7/issues/5":
+			if closed.Load() {
+				fmt.Fprint(w, `{"id":123,"project_id":7,"iid":5,"state":"closed"}`)
+				return
+			}
+			fmt.Fprint(w, `{"id":123,"project_id":7,"iid":5,"state":"opened"}`)
+		case path == "projects/7/issues/5/notes" && r.Method == "POST":
+			var note struct{ Body string }
+			if err := json.NewDecoder(r.Body).Decode(&note); err != nil {
+				t.Error(err)
+			}
+			reply = note.Body
+			fmt.Fprint(w, `{"id":111}`)
+		case path == "projects/7/issues/5/notes/96/award_emoji" && r.Method == "GET":
+			fmt.Fprint(w, `[{"id":201,"name":"zzz","user":{"id":99}}]`)
+		case path == "projects/7/issues/5/notes/96/award_emoji/201" && r.Method == "DELETE":
+			w.WriteHeader(http.StatusForbidden)
+		case strings.HasSuffix(path, "/award_emoji"):
+			var emoji struct{ Name string }
+			if err := json.NewDecoder(r.Body).Decode(&emoji); err != nil || r.Method != "POST" {
+				t.Errorf("award: %s %v", r.Method, err)
+			}
+			awards = append(awards, path+":"+emoji.Name)
+			if strings.Contains(path, "/94/") {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasPrefix(path, "projects/7/issues/5/notes/"):
+			id := strings.TrimPrefix(path, "projects/7/issues/5/notes/")
+			body := map[string]string{"91": "@abi task-status", "92": "hey @ABI!", "93": "@abi task-stop", "94": "@abi", "95": "thanks", "96": "@abi task-status"}[id]
+			fmt.Fprintf(w, `{"id":%s,"noteable_iid":5,"project_id":7,"noteable_type":"Issue","body":%q,"author":{"id":1,"username":"alice"},"created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`, id, body)
+		default:
+			t.Errorf("unexpected GitLab request: %s", path)
+		}
+	})
+	s, err := NewService(cfg, fixture.store, fixture.logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int{91, 92, 93, 94, 95} {
+		awards, reply = nil, ""
+		body := fmt.Sprintf(`{"project_id":7,"target":"issue","number":5,"event":"issue_comment","id":%d}`, id)
+		if got := post(s.routes(), "/events", "key", body); got.Code != 204 {
+			t.Fatalf("note %d: %d %s", id, got.Code, got.Body)
+		}
+		prefix := fmt.Sprintf("projects/7/issues/5/notes/%d/award_emoji:", id)
+		want := prefix + "eyes"
+		if id == 95 {
+			want = ""
+		} else if id != 91 {
+			want += "," + prefix + "zzz"
+		}
+		if strings.Join(awards, ",") != want {
+			t.Errorf("note %d awards: got %v, want %s", id, awards, want)
+		}
+		if id == 94 && (!strings.Contains(reply, ":eyes:") || !strings.Contains(reply, ":zzz:") || !strings.Contains(reply, "note_94")) {
+			t.Errorf("missing reaction fallback: %q", reply)
+		}
+	}
+	const status = `{"project_id":7,"target":"issue","number":5,"event":"issue_comment","id":96}`
+	closed.Store(true)
+	if got := post(s.routes(), "/events", "key", status); got.Code != 409 {
+		t.Fatal(got.Code)
+	}
+	closed.Store(false)
+	if got := post(s.routes(), "/events", "key", status); got.Code != 204 ||
+		!strings.Contains(reply, "#note_96") || !strings.Contains(reply, "Accepted on retry") {
+		t.Fatalf("missing correction without delete permission: %d %q", got.Code, reply)
+	}
+}
+
 func TestIntegrationGitLabGroupBoundary(t *testing.T) {
 	fixture := workerFixture(t)
 	fixture.cfg.GitLab = gitLabTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
@@ -152,6 +237,7 @@ func TestIntegrationGitLabSourceIdentity(t *testing.T) {
 }
 
 func TestIntegrationGitLabDispatch(t *testing.T) {
+	var clearedSleep atomic.Bool
 	fixture := workerFixture(t)
 	remote := fixture.remoteURL("")
 	base := gitLabFixtureHead(t, remote)
@@ -178,6 +264,9 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 			fmt.Fprint(w, `{"id":123,"project_id":7,"iid":5,"title":"Fix it","state":"opened","author":{"id":1,"username":"alice"},"description":"@abi task-start\nabi-repo: team/sub/code\nabi-effort: hard","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`)
 		case path == "7/issues/5/notes/50":
 			fmt.Fprint(w, `{"id":50,"project_id":7,"noteable_iid":5,"noteable_type":"Issue","author":{"id":1,"username":"alice"},"body":"@abi check the test","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`)
+		case path == "7/issues/5/notes/51":
+			at := time.Now().UTC().Format(time.RFC3339)
+			fmt.Fprintf(w, `{"id":51,"project_id":7,"noteable_iid":5,"noteable_type":"Issue","author":{"id":1,"username":"alice"},"body":"@abi task-restart\n\nabi-effort: high","created_at":%q,"updated_at":%q}`, at, at)
 		case path == "8" || r.URL.EscapedPath() == "/api/v4/projects/team%2Fsub%2Fcode":
 			fmt.Fprint(w, `{"id":8,"path_with_namespace":"team/sub/code","namespace":{"kind":"group"},"default_branch":"main","permissions":{"group_access":{"access_level":30}}}`)
 		case path == "8/repository/branches/main":
@@ -217,7 +306,26 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 			fmt.Fprint(w, body)
 		case strings.HasPrefix(path, "8/repository/branches/"):
 			fmt.Fprintf(w, `{"name":%q,"can_push":true,"commit":{"id":%q}}`, branch.Load(), sha.Load())
+		case path == "7/issues/5/notes/50/award_emoji/1234" && r.Method == "DELETE":
+			clearedSleep.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		case path == "7/issues/5/notes/50/award_emoji" && r.Method == "GET":
+			fmt.Fprint(w, `[{"id":23,"name":"zzz","user":{"id":2}},{"id":1234,"name":"zzz","user":{"id":99}}]`)
 		case strings.HasSuffix(path, "/award_emoji"):
+			var emoji struct{ Name string }
+			if err := json.NewDecoder(r.Body).Decode(&emoji); err != nil || r.Method != "POST" {
+				t.Errorf("award: %s %v", r.Method, err)
+			}
+			switch path {
+			case "8/merge_requests/5/notes/40/award_emoji", "8/merge_requests/5/notes/41/award_emoji",
+				"7/issues/5/award_emoji", "7/issues/5/notes/51/award_emoji":
+				if emoji.Name != "eyes" {
+					t.Errorf("wrong reaction: %s %q", path, emoji.Name)
+				}
+			case "7/issues/5/notes/50/award_emoji":
+			default:
+				t.Errorf("unexpected reaction target: %s", path)
+			}
 			reactions.Add(1)
 			fmt.Fprint(w, `{}`)
 		case strings.HasSuffix(path, "/notes") && r.Method == "POST":
@@ -310,6 +418,9 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 	const followIssue = `{"project_id":7,"target":"issue","number":5,"event":"issue_comment","id":50}`
 	cfg.GitLab.AllowedGroups = []string{"team/issues"}
 	send(followIssue, 403)
+	if reactions.Load() != 3 {
+		t.Fatalf("expected opening eyes and rejected follow-up eyes + zzz, got %d", reactions.Load())
+	}
 	cfg.GitLab.AllowedGroups = []string{"team"}
 	calls.Store(0)
 	if replay := send(open, 202); replay != first || calls.Load() != 0 {
@@ -327,7 +438,7 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 		t.Errorf("MR follow-up used %d GitLab requests", n)
 	}
 	follow, err := s.claim(ctx)
-	if err != nil || follow.TaskID != task.ID || reactions.Load() != 3 {
+	if err != nil || follow.TaskID != task.ID || reactions.Load() != 5 {
 		t.Fatalf("wrong task or reaction count: %v %d", err, reactions.Load())
 	}
 	row, err := s.store.GetExecutionByID(ctx, follow.ID)
@@ -342,6 +453,28 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	send(followIssue, 202)
+	if !clearedSleep.Load() {
+		t.Fatal("successful retry left the bot's zzz on note 50")
+	}
+	active, done := startQueuedRun(t, s, ":")
+	send(`{"project_id":7,"target":"issue","number":5,"event":"issue_comment","id":51}`, 204)
+	checkStopped(t, s, active, done)
+	restart, err := s.claim(ctx)
+	if err != nil || restart.TaskID != active.TaskID || restart.EventID != "51" {
+		t.Fatalf("restart: %+v %v", restart, err)
+	}
+	replacement, err := s.store.GetExecutionByID(ctx, restart.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt, err = s.renderPrompt(replacement)
+	if err != nil || !strings.Contains(prompt, "check the test") || !strings.Contains(prompt, "Fix it") || strings.Contains(prompt, "abi-effort: high") {
+		t.Fatalf("restart prompt: %q, %v", prompt, err)
+	}
+	setAgentScript(t, s, ":")
+	if err := s.execute(ctx, restart.ID); err != nil {
+		t.Fatal(err)
+	}
 	send(`{"project_id":8,"target":"pull_request","number":5,"event":"closed"}`, 409)
 	merged.Store(true)
 	send(`{"project_id":8,"target":"pull_request","number":5,"event":"closed"}`, 202)
@@ -355,7 +488,9 @@ func TestIntegrationGitLabExistingMR(t *testing.T) {
 	fixture := workerFixture(t)
 	sha := gitLabFixtureHead(t, fixture.remoteURL(""))
 	fixtureGit(t, fixture.remoteURL(""), "branch", "topic", sha)
-	var reactions, calls atomic.Int32
+	var calls atomic.Int32
+	var awards []string
+	var fork atomic.Bool
 	fixture.cfg.GitLab = gitLabTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		switch path := strings.TrimPrefix(r.URL.Path, "/api/v4/"); path {
@@ -366,23 +501,35 @@ func TestIntegrationGitLabExistingMR(t *testing.T) {
 		case "projects/7/repository/branches/topic":
 			fmt.Fprintf(w, `{"name":"topic","can_push":true,"commit":{"id":%q}}`, sha)
 		case "projects/7/merge_requests/6":
+			if fork.Load() {
+				fmt.Fprint(w, `{"iid":6,"source_project_id":8,"target_project_id":7,"state":"opened"}`)
+				return
+			}
 			fmt.Fprintf(w, `{"iid":6,"source_project_id":7,"target_project_id":7,"source_branch":"topic","target_branch":"main","state":"opened","sha":%q}`, sha)
 		case "projects/7/merge_requests/6/diffs", "projects/7/merge_requests/6/discussions":
 			fmt.Fprint(w, `[]`)
 		case "projects/7/merge_requests/6/notes":
 			fmt.Fprint(w, `{"id":25}`)
 		default:
-			if strings.HasSuffix(path, "/award_emoji") {
-				reactions.Add(1)
+			if note, ok := strings.CutSuffix(path, "/award_emoji"); ok {
+				var emoji struct{ Name string }
+				if err := json.NewDecoder(r.Body).Decode(&emoji); err != nil || r.Method != "POST" {
+					t.Errorf("award: %s %v", r.Method, err)
+				}
+				awards = append(awards, strings.TrimPrefix(note, "projects/7/merge_requests/6/notes/")+":"+emoji.Name)
 				fmt.Fprint(w, `{}`)
 				return
 			}
 			id := strings.TrimPrefix(path, "projects/7/merge_requests/6/notes/")
 			command := "check this branch"
-			if id == "2" {
+			if id == "2" || id == "4" {
 				command = "task-finish"
 			}
-			fmt.Fprintf(w, `{"id":%s,"noteable_iid":6,"project_id":7,"noteable_type":"MergeRequest","body":"@abi %s","author":{"id":1,"username":"alice"},"created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z","internal":%t}`, id, command, id == "3")
+			kind := ""
+			if id == "5" {
+				kind = "DiffNote"
+			}
+			fmt.Fprintf(w, `{"id":%s,"noteable_iid":6,"project_id":7,"noteable_type":"MergeRequest","type":%q,"body":"@abi %s","author":{"id":1,"username":"alice"},"created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z","internal":%t}`, id, kind, command, id == "3")
 		}
 	})
 	host, err := newGitLabHost(fixture.cfg, fixture.store)
@@ -420,8 +567,12 @@ func TestIntegrationGitLabExistingMR(t *testing.T) {
 	}
 	send(2, 204)
 	send(2, 204)
+	send(4, 204)
+	send(5, 204)
+	fork.Store(true)
+	send(6, 409)
 	task, err := fixture.store.GetTaskByID(ctx, claim.TaskID)
-	if err != nil || task.Lifecycle != "finalized" || reactions.Load() != 2 {
-		t.Fatalf("finish: %v %s reactions=%d", err, task.Lifecycle, reactions.Load())
+	if err != nil || task.Lifecycle != "finalized" || strings.Join(awards, ",") != "1:eyes,2:eyes,4:eyes,4:zzz,5:eyes,5:zzz,6:eyes,6:zzz" {
+		t.Fatalf("finish: %v %s reactions=%v", err, task.Lifecycle, awards)
 	}
 }

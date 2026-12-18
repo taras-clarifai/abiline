@@ -1119,10 +1119,25 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 		case "/repos/owner/backend/issues/comments/200/reactions":
 			reactions.Add(1)
 			w.WriteHeader(http.StatusBadGateway)
+		case "/graphql":
+			var reaction struct {
+				Query     string
+				Variables struct{ ID string }
+			}
+			if err := json.NewDecoder(r.Body).Decode(&reaction); err != nil ||
+				reaction.Variables.ID != "review-node" || !strings.Contains(reaction.Query, "EYES") {
+				t.Errorf("review reaction: %+v %v", reaction, err)
+			}
+			reactions.Add(1)
+			fmt.Fprint(w, `{"data":{"addReaction":{"reaction":{"id":"reaction-node"}}}}`)
 		case "/repos/owner/backend/issues/12/comments":
 			var comment struct{ Body string }
+			want := "Working on it.\n\n<!-- abiline:feedback:pull_request_review:300 -->\n" + common.StatusMarker
+			if comments.Load() == 0 {
+				want = "[:eyes:](#issuecomment-200) Working on it.\n\n<!-- abiline:feedback:issue_comment:200 -->\n" + common.StatusMarker
+			}
 			if err := json.NewDecoder(r.Body).Decode(&comment); err != nil ||
-				r.Method != http.MethodPost || comment.Body != "Working on it." {
+				r.Method != http.MethodPost || comment.Body != want {
 				t.Errorf("unexpected PR acknowledgment: %s %q (%v)", r.Method, comment.Body, err)
 			}
 			comments.Add(1)
@@ -1234,7 +1249,7 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 	fixtureGit(t, remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-am", "External update")
 	fixtureGit(t, remote, "checkout", "main")
 	sha = readHead()
-	review = fmt.Sprintf(`{"id":300,"user":{"login":"maintainer","id":9},"state":"CHANGES_REQUESTED",
+	review = fmt.Sprintf(`{"id":300,"node_id":"review-node","user":{"login":"maintainer","id":9},"state":"CHANGES_REQUESTED",
 		"commit_id":%q,"submitted_at":"2026-01-01T00:00:00Z"}`, sha)
 	feedback := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/backend","type":"pull_request","number":12},
 		"event":{"type":"pull_request_review","id":"300","head_sha":%q},"message":"address review feedback"}`, task.ID, sha)
@@ -1245,7 +1260,7 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 	if response := post(handler, "/tasks", "key", feedback); response.Code != 202 {
 		t.Fatalf("current review did not queue: %d %s", response.Code, response.Body)
 	}
-	if reactions.Load() != 1 || comments.Load() != 2 {
+	if reactions.Load() != 2 || comments.Load() != 2 {
 		t.Fatalf("after review: got %d reactions and %d acknowledgments", reactions.Load(), comments.Load())
 	}
 	for i, script := range []string{`test "$(cat README)" = external`, "echo changed > README"} {

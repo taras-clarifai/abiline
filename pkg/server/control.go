@@ -14,6 +14,8 @@ import (
 	"gitlab.com/intmaker/abiline/pkg/mention"
 )
 
+var errControlMismatch = reject(errInvalidRequest, "control command or message does not match the triggering event")
+
 func (s *Service) controlTask(w http.ResponseWriter, r *http.Request) {
 	var request common.ControlRequest
 	if err := decodeRequest(w, r, &request); err != nil {
@@ -34,17 +36,19 @@ func (s *Service) applyControl(ctx context.Context, request common.ControlReques
 	if err := validateControl(request); err != nil {
 		return err
 	}
+	if request.Command == common.ControlSkipped {
+		return s.skippedMention(ctx, request.Target, request.Event, verifiedControl{})
+	}
 	task, pinned, err := s.controlTarget(ctx, request)
 	if err != nil {
 		return err
 	}
-	verified, err := s.verifyControl(ctx, request.Target, request.Event)
+	verified, err := s.verifyControl(ctx, request)
 	if err != nil {
+		if errors.Is(err, errStaleReview) || errors.Is(err, errControlMismatch) {
+			s.acknowledgeRejection(ctx, request.Target, request.Event, verified)
+		}
 		return err
-	}
-	command, message, _ := mention.Parse(verified.body, s.cfg.ControlBot, request.Target.Type == targetIssue)
-	if command != request.Command || message != request.Message {
-		return reject(errInvalidRequest, "control command or message does not match the triggering event")
 	}
 	var status string
 	var interruption interruptResult
@@ -57,17 +61,24 @@ func (s *Service) applyControl(ctx context.Context, request common.ControlReques
 		}
 		interruption, err = s.interrupt(ctx, task, pinned, request)
 	}
-	if err != nil || interruption.duplicate {
+	if err != nil {
+		if s.cfg.GitLab == nil {
+			s.acknowledgeSkipped(ctx, request.Target, request.Event, verified.reviewID)
+		}
 		return err
+	}
+	if interruption.duplicate {
+		s.replayFeedback(ctx, request.Target, request.Event)
+		return nil
 	}
 	if request.Command == common.ControlRestart && !interruption.applied {
 		switch {
 		case task.ID != "" && task.Lifecycle != lifecycleOpen:
 			status = "No restart was queued. This task is finishing or already finished and cannot be restarted."
 		case interruption.superseded:
-			status = "No restart was queued because a newer OpenCode run is active. Post a new `task-restart` with instructions to replace it."
+			status = "No restart was queued because a newer OpenCode run is active. Post a new `task-restart` to restart it."
 		default:
-			status = "No restart was queued. `task-restart` only replaces a running OpenCode request. Post a new work comment to queue work."
+			status = "No restart was queued. There is no previous request for this task. Post a new work comment to start work."
 		}
 	}
 	s.acknowledgeControl(ctx, request, verified.reviewID, status, interruption.applied)
@@ -99,13 +110,13 @@ func validateControl(request common.ControlRequest) error {
 		return reject(errInvalidRequest, "issue opening events cannot control a task")
 	}
 	switch request.Command {
-	case common.ControlStatus, common.ControlStop, common.ControlFinish:
+	case common.ControlStatus, common.ControlStop, common.ControlFinish, common.ControlSkipped:
 		if request.Message != "" || request.Context != "" {
 			return reject(errInvalidRequest, "only restart accepts a message or context")
 		}
 	case common.ControlRestart:
-		if strings.TrimSpace(request.Message) == "" {
-			return reject(errInvalidRequest, "restart requires a nonempty message")
+		if strings.TrimSpace(request.Message) == "" && (request.Message != "" || request.Context != "") {
+			return reject(errInvalidRequest, "omit both message and context to reuse the previous request")
 		}
 		if len(request.Message) > common.MaxMessageBytes || len(request.Context) > common.MaxContextBytes {
 			return reject(errInvalidRequest, "restart message or context exceeds the size limit")
@@ -130,13 +141,13 @@ type interruptResult struct {
 
 func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun, request common.ControlRequest) (interruptResult, error) {
 	var result interruptResult
-	if pinned != nil && request.Command == common.ControlRestart {
-		head, err := s.verifyTaskTarget(ctx, task)
-		if err == nil && request.Event.Type == eventPullReview && request.Event.HeadSHA != head {
-			err = errReviewHead
-		}
-		if err != nil && s.currentRun(task.ID) == pinned {
-			return result, err
+	var targetErr error
+	canRestart := task.Lifecycle == lifecycleOpen && task.InitializedAt.Valid
+	if canRestart && request.Command == common.ControlRestart {
+		var head string
+		head, targetErr = s.verifyTaskTarget(ctx, task)
+		if targetErr == nil && request.Event.Type == eventPullReview && request.Event.HeadSHA != head {
+			targetErr = errReviewHead
 		}
 	}
 	// Serialize control changes with OpenCode startup and the handoff to publication.
@@ -145,33 +156,33 @@ func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun
 	run := s.runs[task.ID]
 	var replacement common.ExecutionReceipt
 	err := s.queueTransaction(ctx, func(q *db.Queries) error {
-		rows, err := q.RecordControlEvent(ctx, db.RecordControlEventParams{
-			TargetRepository: request.Target.Repository,
-			EventType:        request.Event.Type,
-			EventID:          request.Event.ID,
-		})
+		key := eventKey(request.Target, request.Event)
+		rows, err := q.RecordControlEvent(ctx, db.RecordControlEventParams(key))
 		result.duplicate = rows == 0
 		if err != nil || result.duplicate || task.ID == "" {
 			return err
 		}
 		// Finish applies to the whole task, including a run started during verification.
 		if request.Command == common.ControlFinish {
-			result.applied = true
-			return markFinalizing(ctx, q, task.ID, common.ControlFinish, sql.NullInt64{})
+			result.applied, err = markFinalizing(ctx, q, task.ID, common.ControlFinish, sql.NullInt64{})
+			return err
 		}
-		if run == nil || run.ctx.Err() != nil {
-			return nil
-		}
-		if run != pinned {
+		if run != nil && run != pinned {
 			result.superseded = true
 			return nil
 		}
 		switch request.Command {
 		case common.ControlStop:
-			result.applied = true
+			result.applied = run != nil && run.ctx.Err() == nil
 			return nil
 		case common.ControlRestart:
-			replacement, result.applied, err = s.enqueueRestart(ctx, q, task.ID, request)
+			if !canRestart {
+				return nil
+			}
+			if targetErr != nil {
+				return targetErr
+			}
+			replacement, result.applied, err = s.enqueueRestart(ctx, q, task.ID, pinned, request)
 			return err
 		default:
 			return reject(errInvalidRequest, "unsupported task interruption command")
@@ -191,19 +202,29 @@ func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun
 		run.cancel()
 		delete(s.runs, task.ID)
 	}
-	if request.Command == common.ControlFinish {
+	if request.Command == common.ControlRestart {
+		s.notifyWorker()
+		s.notify()
+	} else if request.Command == common.ControlFinish {
 		s.notify()
 	}
 	return result, nil
 }
 
-func (s *Service) enqueueRestart(ctx context.Context, q *db.Queries, taskID string, request common.ControlRequest) (common.ExecutionReceipt, bool, error) {
+func (s *Service) enqueueRestart(ctx context.Context, q *db.Queries, taskID string, pinned *activeRun, request common.ControlRequest) (common.ExecutionReceipt, bool, error) {
 	submission := common.SubmitRequest{
 		TaskID:  taskID,
 		Target:  request.Target,
 		Event:   request.Event,
 		Message: request.Message,
 		Context: request.Context,
+	}
+	if submission.Message == "" {
+		var err error
+		submission.Message, submission.Context, err = s.restartInput(ctx, q, taskID, pinned)
+		if err != nil {
+			return common.ExecutionReceipt{}, false, err
+		}
 	}
 	digest, err := s.submissionDigest(submission)
 	if err != nil {
@@ -212,25 +233,49 @@ func (s *Service) enqueueRestart(ctx context.Context, q *db.Queries, taskID stri
 	return s.enqueue(ctx, q, submission, digest)
 }
 
+func (s *Service) restartInput(ctx context.Context, q *db.Queries, taskID string, pinned *activeRun) (string, string, error) {
+	var executionID string
+	if pinned != nil {
+		executionID = pinned.executionID
+	} else {
+		latest, err := q.GetTaskExecutionStatus(ctx, taskID)
+		if err != nil {
+			return "", "", err
+		}
+		executionID = latest.ID
+	}
+	previous, err := q.GetExecutionByID(ctx, executionID)
+	if err != nil {
+		return "", "", err
+	}
+	return s.executionInput(previous)
+}
+
 type verifiedControl struct {
 	body     string
 	at       time.Time
 	reviewID string
 }
 
-func (s *Service) verifyControl(ctx context.Context, target common.Target, event common.TriggerEvent) (verifiedControl, error) {
-	if event.Type == eventIssueComment {
-		comment, err := s.verifiedComment(ctx, target, event)
-		return verifiedControl{
-			body: comment.body,
-			at:   comment.at,
-		}, err
+func (s *Service) verifyControl(ctx context.Context, request common.ControlRequest) (verifiedControl, error) {
+	target, event := request.Target, request.Event
+	var head string
+	if event.Type == eventPullReview {
+		pull, err := s.getPull(ctx, target.Repository, target.Number)
+		if err != nil {
+			return verifiedControl{}, err
+		}
+		head = pull.sha
 	}
-	pull, err := s.getPull(ctx, target.Repository, target.Number)
+	verified, err := s.verifyTrigger(ctx, target, event, head)
 	if err != nil {
-		return verifiedControl{}, err
+		return verified, err
 	}
-	return s.verifiedReview(ctx, target.Repository, target.Number, event, pull.sha)
+	command, message, _ := mention.Parse(verified.body, s.cfg.ControlBot, target.Type == targetIssue)
+	if command != request.Command || message != request.Message {
+		return verified, errControlMismatch
+	}
+	return verified, nil
 }
 
 func (s *Service) taskStatus(ctx context.Context, target common.Target) (string, error) {

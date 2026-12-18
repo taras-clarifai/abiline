@@ -64,6 +64,21 @@ func ValidBot(name string) bool {
 	return botPattern.MatchString(name)
 }
 
+// Contains recognizes a mention for feedback without making it a work request.
+func Contains(body, bot string) bool {
+	if !strings.Contains(body, "@") {
+		return false
+	}
+	for _, word := range strings.FieldsFunc(PlainText(body), func(r rune) bool {
+		return r != '@' && r != '-' && r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}) {
+		if strings.EqualFold(word, "@"+bot) {
+			return true
+		}
+	}
+	return false
+}
+
 func splitWord(text string) (word, rest string) {
 	if end := strings.IndexFunc(text, unicode.IsSpace); end >= 0 {
 		return text[:end], strings.TrimSpace(text[end:])
@@ -79,25 +94,50 @@ func afterMention(body, bot string) string {
 	return message
 }
 
-func taskCommand(body, bot string) string {
+func taskCommand(body, bot string) (string, string) {
 	word, rest := splitWord(afterMention(strings.TrimSpace(body), bot))
 	command, ok := strings.CutPrefix(strings.ToLower(word), "task-")
 	if !ok || rest != "" && command != common.ControlRestart {
+		return "", ""
+	}
+	switch command {
+	case "start", common.ControlStatus, common.ControlRestart, common.ControlFinish:
+		return command, rest
+	case common.ControlStop, "cancel", "abort":
+		return common.ControlStop, ""
+	}
+	return "", ""
+}
+
+func Control(body, bot string) string {
+	if !strings.Contains(body, "@") {
 		return ""
 	}
+	command, _, _ := Parse(body, bot, false)
 	return command
 }
 
-// Control matches the original body. Removing HTML or directives first could turn work into a destructive command.
-func Control(body, bot string) string {
-	command := taskCommand(body, bot)
-	switch command {
-	case common.ControlStatus, common.ControlRestart, common.ControlFinish:
-		return command
-	case common.ControlStop, "cancel", "abort":
-		return common.ControlStop
+// Check both command words against the original Markdown before trimming indentation.
+func plainCommand(body string, plain, omit []bool) bool {
+	if plain == nil {
+		plain = plainTextStarts(body)
 	}
-	return ""
+	words := 0
+	for offset, line := range sourceLines(body, omit) {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if !plainLine(line, offset, plain) {
+			return false
+		}
+		for range strings.FieldsSeq(line) {
+			words++
+			if words == 2 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func ParseIssueStart(body, title, bot string) (string, Directives) {
@@ -115,7 +155,12 @@ func ParseIssueBody(body, bot string) (string, Directives, bool) {
 	if !strings.Contains(body, "@") {
 		return PlainText(body), Directives{}, false
 	}
-	return splitIssueLines(body, bot, issueDescription)
+	omit := make([]bool, len(body))
+	directives, starts := omitIssueLines(body, bot, issueDescription, plainTextStarts(body), omit)
+	if starts != 1 {
+		return PlainText(body), Directives{}, false
+	}
+	return plainText(body, omit), directives, true
 }
 
 // ContextText removes task command lines without using them to decide what to dispatch.
@@ -132,7 +177,7 @@ func ContextText(body, bot string, issueDescriptionBody bool) string {
 		}
 	}
 	for offset, line := range plainLines(body, plain) {
-		if taskCommand(line, bot) == "start" || Control(line, bot) != "" {
+		if command, _ := taskCommand(line, bot); command != "" {
 			omitLine(omit[offset : offset+len(line)])
 		}
 	}
@@ -140,29 +185,35 @@ func ContextText(body, bot string, issueDescriptionBody bool) string {
 }
 
 func Parse(body, bot string, issue bool) (control, message string, directives Directives) {
-	control = Control(body, bot)
-	if control != "" && control != common.ControlRestart {
-		return control, "", directives
+	raw := body
+	var plain, omit []bool
+	if strings.HasPrefix(body, "abi-") || strings.Contains(body, "\nabi-") {
+		plain = plainTextStarts(body)
+		omit = make([]bool, len(body))
+		directives, _ = omitIssueLines(body, bot, issueComment, plain, omit)
+		var kept strings.Builder
+		for _, line := range sourceLines(body, omit) {
+			kept.WriteString(line)
+		}
+		raw = kept.String()
+	}
+	control, rest := taskCommand(raw, bot)
+	if control != "" && control != "start" {
+		if !plainCommand(body, plain, omit) {
+			return "", "", Directives{}
+		}
+		// Removing HTML must not expose a hidden command or turn hidden instructions into a bare restart.
+		visible, message := taskCommand(plainText(body, omit), bot)
+		if visible != control || rest != "" && message == "" {
+			return "", "", Directives{}
+		}
+		return control, message, directives
 	}
 	message = afterMention(PlainText(body), bot)
-	if issue && message != "" && strings.Contains(body, "\nabi-") {
-		text, parsed, _ := splitIssueLines(body, bot, issueComment)
-		directives = parsed
-		message = afterMention(text, bot)
+	if !issue || message == "" || omit == nil {
+		return "", message, Directives{}
 	}
-	if control == common.ControlRestart {
-		_, message = splitWord(message)
-	}
-	return control, message, directives
-}
-
-func splitIssueLines(body, bot string, mode issueMode) (string, Directives, bool) {
-	omit := make([]bool, len(body))
-	directives, starts := omitIssueLines(body, bot, mode, plainTextStarts(body), omit)
-	if mode == issueDescription && starts != 1 {
-		return PlainText(body), Directives{}, false
-	}
-	return plainText(body, omit), directives, starts == 1
+	return "", afterMention(plainText(body, omit), bot), directives
 }
 
 func omitIssueLines(body, bot string, mode issueMode, plain, omit []bool) (Directives, int) {
@@ -177,7 +228,10 @@ func omitIssueLines(body, bot string, mode issueMode, plain, omit []bool) (Direc
 			directives.Tags = append(directives.Tags, PlainText(value))
 		case ok && key == "abi-effort":
 			directives.Efforts = append(directives.Efforts, PlainText(value))
-		case mode == issueDescription && taskCommand(line, bot) == "start":
+		case mode == issueDescription:
+			if command, _ := taskCommand(line, bot); command != "start" {
+				continue
+			}
 			starts++
 		default:
 			continue

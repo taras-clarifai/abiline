@@ -40,6 +40,10 @@ func TestGitLabDispatch(t *testing.T) {
 	}{
 		{`"object_kind":"note","merge_request":{"iid":3},"object_attributes":{"id":91,"noteable_type":"MergeRequest","action":"create","note":"@abi fix private bug"}`, `{"project_id":7,"target":"pull_request","number":3,"event":"issue_comment","id":91}`},
 		{`"object_kind":"note","issue":{"iid":4},"object_attributes":{"id":92,"noteable_type":"Issue","action":"create","note":"@abi task-status"}`, `{"project_id":7,"target":"issue","number":4,"event":"issue_comment","id":92}`},
+		{`"object_kind":"note","user":{"username":"alice"},"issue":{"iid":4},"object_attributes":{"id":93,"noteable_type":"Issue","action":"create","note":"@abi task-restart\n\nabi-effort: high"}`, `{"project_id":7,"target":"issue","number":4,"event":"issue_comment","id":93}`},
+		{`"object_kind":"note","user":{"username":"alice"},"issue":{"iid":4},"object_attributes":{"id":94,"noteable_type":"Issue","action":"create","note":"hey @ABI!"}`, `{"project_id":7,"target":"issue","number":4,"event":"issue_comment","id":94}`},
+		{`"object_kind":"note","user":{"username":"alice"},"issue":{"iid":4},"object_attributes":{"id":95,"noteable_type":"Issue","action":"create","note":"@abi\nabi-tag: db"}`, `{"project_id":7,"target":"issue","number":4,"event":"issue_comment","id":95}`},
+		{`"object_kind":"note","object_attributes":{"action":"create","noteable_type":"Issue","note":"@abigail and user@abi.com"}`, ""},
 		{`"object_kind":"issue","object_attributes":{"id":101,"iid":4,"action":"open","description":"private\n@abi task-start"}`, `{"project_id":7,"target":"issue","number":4,"event":"issue_opened","id":101}`},
 		{`"object_kind":"merge_request","object_attributes":{"iid":3,"action":"merge"}`, `{"project_id":7,"target":"pull_request","number":3,"event":"closed"}`},
 		{`"object_kind":"issue","object_attributes":{"iid":4,"action":"close"}`, `{"project_id":7,"target":"issue","number":4,"event":"closed"}`},
@@ -52,7 +56,7 @@ func TestGitLabDispatch(t *testing.T) {
 		{`"object_kind":"note","user":{"username":"reporter"},"issue":{"iid":4},"object_attributes":{"id":92,"action":"create","noteable_type":"Issue","note":"Execution succeeded.\n\n@abi task-status\n\n<!-- abiline:execution:exec_one -->"}`, ""},
 		{`"object_kind":"note","user":{"username":"reporter"},"merge_request":{"iid":3},"object_attributes":{"id":92,"action":"create","noteable_type":"MergeRequest","note":"@abi fix private bug\n\n<!-- abiline:execution:exec_one -->\n"}`, ""},
 		{`"object_kind":"note","user":{"username":"reporter"},"issue":{"iid":4},"object_attributes":{"id":92,"action":"create","noteable_type":"Issue","note":"@abi task-status\n\n<!-- abiline:status -->"}`, ""},
-		{`"object_kind":"note","merge_request":{"iid":4},"object_attributes":{"id":92,"action":"create","type":"DiffNote","noteable_type":"MergeRequest","note":"@abi task-status"}`, ""},
+		{`"object_kind":"note","merge_request":{"iid":4},"object_attributes":{"id":92,"action":"create","type":"DiffNote","noteable_type":"MergeRequest","note":"@abi task-status"}`, `{"project_id":7,"target":"pull_request","number":4,"event":"issue_comment","id":92}`},
 		{`"object_kind":"note","object_attributes":{"action":"create","noteable_type":"Commit","note":"@abi task-status"}`, ""},
 		{`"object_kind":"issue","object_attributes":{"id":101,"iid":4,"action":"open","confidential":true,"description":"private\n@abi task-start"}`, ""},
 		{`"object_kind":"merge_request","object_attributes":{"action":"update"}`, ""},
@@ -103,7 +107,8 @@ func TestGitLabAutomationLogin(t *testing.T) {
 	if err := Run(t.Context(), []string{"gitlab", "--event", path}, &log); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(log.String(), "automation account") {
-		t.Fatalf("expected automation account skip, got %q", log.String())
+	if !strings.Contains(log.String(), "automation account") || !strings.Contains(log.String(), "note_id=92") ||
+		!strings.Contains(log.String(), "username matches") {
+		t.Fatalf("expected automation login skip with note ID, got %q", log.String())
 	}
 }

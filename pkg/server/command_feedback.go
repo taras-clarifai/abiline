@@ -1,0 +1,196 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"hash/maphash"
+	"strings"
+	"sync"
+	"time"
+
+	"gitlab.com/intmaker/abiline/pkg/common"
+	"gitlab.com/intmaker/abiline/pkg/db"
+)
+
+// Serialize delivery and corrections for an event without holding a DB connection during provider calls.
+func (s *Service) feedbackLock(key db.GetCommandFeedbackParams) *sync.Mutex {
+	return &s.feedbackLocks[maphash.Comparable(admissionHash, key)%uint64(len(s.feedbackLocks))]
+}
+
+func (s *Service) acknowledge(ctx context.Context, t common.Target, e common.TriggerEvent, reviewID, outcome, detail string) {
+	key := db.GetCommandFeedbackParams(eventKey(t, e))
+	lock := s.feedbackLock(key)
+	lock.Lock()
+	defer lock.Unlock()
+	err := s.store.QueueCommandFeedback(ctx, db.QueueCommandFeedbackParams{
+		TargetRepository: t.Repository,
+		EventType:        e.Type,
+		EventID:          e.ID,
+		TargetType:       t.Type,
+		TargetNumber:     int64(t.Number),
+		ReviewID:         reviewID,
+		Outcome:          outcome,
+		Detail:           detail,
+	})
+	if err == nil {
+		err = s.deliverFeedback(ctx, key, 0)
+	}
+	if err != nil {
+		s.logError(ctx, "could not record command feedback", err, "event_id", e.ID)
+	}
+}
+
+func (s *Service) retryFeedback(ctx context.Context, row db.ListPendingCommandFeedbackRow, now int64) error {
+	key := db.GetCommandFeedbackParams(row)
+	lock := s.feedbackLock(key)
+	lock.Lock()
+	defer lock.Unlock()
+	return s.deliverFeedback(ctx, key, now)
+}
+
+func (s *Service) replayFeedback(ctx context.Context, t common.Target, e common.TriggerEvent) {
+	err := s.retryFeedback(ctx, db.ListPendingCommandFeedbackRow(eventKey(t, e)), 0)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		s.logError(ctx, "could not retry command feedback", err, "event_id", e.ID)
+	}
+}
+
+func (s *Service) deliverFeedback(ctx context.Context, key db.GetCommandFeedbackParams, now int64) error {
+	f, err := s.store.GetCommandFeedback(ctx, key)
+	if err != nil || f.RetryAfter == 0 {
+		return err
+	}
+	// Only scheduled retries honor the backoff and permanent rejection cutoff.
+	if now != 0 && (f.RetryAfter < 0 || f.RetryAfter > now) {
+		return nil
+	}
+	t := common.Target{
+		Repository: f.TargetRepository,
+		Type:       f.TargetType,
+		Number:     int(f.TargetNumber),
+	}
+	e := common.TriggerEvent{
+		Type: f.EventType,
+		ID:   f.EventID,
+	}
+	var retry int64
+	if err := s.sendFeedback(ctx, t, e, &f); err != nil {
+		retry = -1
+		if s.retryable(err) {
+			retry = max(now, time.Now().Unix()) + retrySeconds(f.Attempts)
+		}
+		s.logError(ctx, "could not deliver command feedback", err, "event_id", e.ID, "retry_after", retry)
+	}
+	return s.store.SaveCommandFeedback(ctx, db.SaveCommandFeedbackParams{
+		TargetRepository: t.Repository,
+		EventType:        e.Type,
+		EventID:          e.ID,
+		Eyes:             f.Eyes,
+		Sleeping:         f.Sleeping,
+		ReplyOutcome:     f.ReplyOutcome,
+		ReplyID:          f.ReplyID,
+		RetryAfter:       retry,
+	})
+}
+
+func (s *Service) feedbackReactions(ctx context.Context, t common.Target, e common.TriggerEvent, f *db.CommandFeedback) error {
+	ctx, cancel := context.WithTimeout(ctx, feedbackTimeout)
+	defer cancel()
+	if !f.Eyes {
+		err := s.react(ctx, t, e, f.ReviewID)
+		f.Eyes = err == nil
+		if err != nil {
+			s.logError(ctx, "could not react to triggering event", err, "event_id", e.ID, "emoji", "eyes")
+			if e.Type == common.EventIssueOpened {
+				return err
+			}
+		}
+	}
+	wantSleep := f.Outcome == feedbackSkipped
+	host, native := s.provider.(sleepingProvider)
+	if !native || f.Sleeping == wantSleep {
+		return nil
+	}
+	err := host.setSleeping(ctx, t, e, wantSleep)
+	if err == nil {
+		f.Sleeping = wantSleep
+		return nil
+	}
+	if !wantSleep && s.retryable(err) {
+		return err
+	}
+	s.logError(ctx, "could not update sleeping reaction", err, "event_id", e.ID, "emoji", "zzz", "sleeping", wantSleep)
+	return nil
+}
+
+func (s *Service) sendFeedback(ctx context.Context, t common.Target, e common.TriggerEvent, f *db.CommandFeedback) error {
+	if err := s.feedbackReactions(ctx, t, e, f); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, feedbackTimeout)
+	defer cancel()
+	marker := "<!-- abiline:feedback:" + e.Type + ":" + e.ID + " -->\n" + common.StatusMarker
+	// A timeout can hide a successful POST. Only recover replies authored by this bot.
+	if f.ReplyID == 0 && f.ReplyOutcome != "" {
+		id, err := s.findResultComment(ctx, t, marker, sql.NullInt64{
+			Int64: f.CreatedAt,
+			Valid: true,
+		})
+		if err != nil {
+			return err
+		}
+		f.ReplyID = id
+	}
+	if f.ReplyID > 0 && f.ReplyOutcome == f.Outcome {
+		return nil
+	}
+	reply := s.feedbackReply(e, f)
+	if reply == "" {
+		return nil
+	}
+	reply += "\n\n" + marker
+	if f.ReplyID > 0 {
+		if err := s.editFeedback(ctx, t, f.ReplyID, reply); err != nil {
+			return err
+		}
+		f.ReplyOutcome = f.Outcome
+		return nil
+	}
+	if err := s.store.BeginFeedbackReply(ctx, db.BeginFeedbackReplyParams(eventKey(t, e))); err != nil {
+		return err
+	}
+	f.ReplyOutcome = f.Outcome
+	id, err := s.postComment(ctx, t, reply)
+	if err != nil {
+		return err
+	}
+	if id <= 0 {
+		return errInvalidCommentResponse
+	}
+	f.ReplyID = id
+	return nil
+}
+
+func (s *Service) feedbackReply(e common.TriggerEvent, f *db.CommandFeedback) string {
+	var fallback []string
+	_, supportsSleep := s.provider.(sleepingProvider)
+	correctSleep := f.Sleeping && f.Outcome != feedbackSkipped
+	missingEyes := !f.Eyes && (f.Outcome != feedbackStatus || supportsSleep)
+	if correctSleep || f.ReplyID > 0 || missingEyes {
+		fallback = append(fallback, ":eyes:")
+	}
+	if f.Outcome == feedbackSkipped && !f.Sleeping {
+		fallback = append(fallback, ":zzz:")
+	}
+	reply := f.Detail
+	if correctSleep {
+		reply = "Accepted on retry."
+	} else if f.Outcome == feedbackWorking {
+		reply = workingReply
+	}
+	if len(fallback) > 0 {
+		reply = strings.TrimSpace("[" + strings.Join(fallback, " ") + "](" + s.feedbackAnchor(e) + ") " + reply)
+	}
+	return reply
+}

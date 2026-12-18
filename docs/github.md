@@ -77,7 +77,7 @@ Add inline comments, then submit **Comment** or **Request changes** on the lates
 
 Expect two Actions runs: **Abiline review capture**, then **Abiline**. Keep the capture job on a GitHub-hosted runner without Abiline credentials. If you rename it, update `on.workflow_run.workflows` in `abiline.yml` to match the workflow name.
 
-Inline comments alone, approvals, dismissed or superseded reviews, and reviews of older commits do not start work. Fork PRs are unsupported.
+Inline comments alone, approvals, dismissed or superseded reviews, and reviews of older commits do not start work. If the submitted review body mentions `@abi` but Abiline skips it, look for an eyes reaction on the review and a linked `:zzz:` reply. Fork PRs are unsupported.
 
 When quoting a task command in an issue, PR or comment, use backticks or a fenced code block. Abiline omits standalone commands such as `@abi task-start` from follow-up context but keeps surrounding text and Markdown examples.
 

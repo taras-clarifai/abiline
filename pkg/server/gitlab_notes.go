@@ -53,7 +53,7 @@ func (g *gitLabHost) comment(ctx context.Context, t common.Target, id int64) (co
 		kind = "MergeRequest"
 	}
 	if n.ID != id || n.NoteableType != kind || n.NoteableIID != int64(t.Number) || n.ProjectID != project.ID ||
-		!gitLabOriginal(n.CreatedAt, n.UpdatedAt) || hiddenGitLabNote(&n.Note) || n.Type == gitlab.DiffNote || n.Position != nil {
+		!gitLabOriginal(n.CreatedAt, n.UpdatedAt) || hiddenGitLabNote(&n.Note) {
 		return commentInfo{}, errNotFound
 	}
 	bot, err := g.userID(ctx)
@@ -67,6 +67,7 @@ func (g *gitLabHost) comment(ctx context.Context, t common.Target, id int64) (co
 		author: n.Author.Username,
 		body:   n.Body,
 		at:     *n.CreatedAt,
+		inline: n.Type == gitlab.DiffNote || n.Position != nil,
 	}, nil
 }
 
@@ -138,13 +139,75 @@ func gitLabFeedback(_ any, res *gitlab.Response, err error) error {
 	return gitLabError(res, err)
 }
 
+func (*gitLabHost) feedbackAnchor(e common.TriggerEvent) string {
+	return "#note_" + e.ID
+}
+
+func (g *gitLabHost) editFeedback(ctx context.Context, t common.Target, id int64, body string) error {
+	project, err := g.verifiedProject(ctx, t.Repository)
+	if err != nil {
+		return err
+	}
+	opt := gitlab.WithContext(ctx)
+	if t.Type == targetPull {
+		return gitLabFeedback(g.client.Notes.UpdateMergeRequestNote(project.ID, int64(t.Number), id, &gitlab.UpdateMergeRequestNoteOptions{
+			Body: &body,
+		}, opt))
+	}
+	return gitLabFeedback(g.client.Notes.UpdateIssueNote(project.ID, int64(t.Number), id, &gitlab.UpdateIssueNoteOptions{
+		Body: &body,
+	}, opt))
+}
+
+func (g *gitLabHost) setSleeping(ctx context.Context, t common.Target, e common.TriggerEvent, sleeping bool) error {
+	if sleeping {
+		return g.award(ctx, t, e, "zzz")
+	}
+	// A successful award can return 204. Look up only the token owner's reaction.
+	project, err := g.verifiedProject(ctx, t.Repository)
+	if err != nil {
+		return err
+	}
+	owner, err := g.userID(ctx)
+	if err != nil {
+		return err
+	}
+	note, err := strconv.ParseInt(e.ID, 10, 64)
+	if err != nil {
+		return errInvalidRequest
+	}
+	api := g.client.AwardEmoji
+	list, remove := api.ListIssuesAwardEmojiOnNote, api.DeleteIssuesAwardEmojiOnNote
+	if t.Type == targetPull {
+		list, remove = api.ListMergeRequestAwardEmojiOnNote, api.DeleteMergeRequestAwardEmojiOnNote
+	}
+	fetch := func(page gitlab.ListOptions, opt gitlab.RequestOptionFunc) ([]*gitlab.AwardEmoji, *gitlab.Response, error) {
+		return list(project.ID, int64(t.Number), note, &gitlab.ListAwardEmojiOptions{
+			ListOptions: page,
+		}, opt)
+	}
+	for award, err := range gitLabList(ctx, gitLabLookup, fetch) {
+		if err != nil {
+			return err
+		}
+		if award.Name == "zzz" && award.User.ID == owner && award.ID > 0 {
+			return gitLabError(remove(project.ID, int64(t.Number), note, award.ID, gitlab.WithContext(ctx)))
+		}
+	}
+	return nil
+}
+
 func (g *gitLabHost) react(ctx context.Context, t common.Target, e common.TriggerEvent, _ string) error {
+	return g.award(ctx, t, e, "eyes")
+}
+
+func (g *gitLabHost) award(ctx context.Context, t common.Target, e common.TriggerEvent, name string) error {
 	project, err := g.verifiedProject(ctx, t.Repository)
 	if err != nil {
 		return err
 	}
 	emoji := &gitlab.CreateAwardEmojiOptions{
-		Name: "eyes",
+		Name: name,
 	}
 	opt := gitlab.WithContext(ctx)
 	iid := int64(t.Number)

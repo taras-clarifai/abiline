@@ -35,7 +35,8 @@ func TestControlPayloadValidation(t *testing.T) {
 		valid                           bool
 	}{
 		{"unknown command", "delete", "", "", false},
-		{"empty restart", "restart", "", "", false},
+		{"restart active request", "restart", "", "", true},
+		{"restart with context only", "restart", "", "discussion", false},
 		{"blank restart", "restart", " \t\n", "discussion", false},
 		{"restart without context", "restart", "try again", "", true},
 		{"restart at limits", "restart", message, context, true},

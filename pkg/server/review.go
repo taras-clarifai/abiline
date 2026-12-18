@@ -13,16 +13,24 @@ var errStaleReview = errors.New("review is stale, dismissed or superseded")
 var errReviewHead = reject(errStaleReview, "review does not match the current pull request head")
 
 type reviewProvider interface {
-	review(context.Context, string, int, common.TriggerEvent) (verifiedControl, error)
+	review(context.Context, string, int, common.TriggerEvent, bool) (verifiedControl, error)
 }
 
-func (s *Service) verifyTrigger(ctx context.Context, t common.Target, event common.TriggerEvent, expected string) error {
+func (s *Service) verifyTrigger(ctx context.Context, t common.Target, event common.TriggerEvent, expected string) (verifiedControl, error) {
 	if event.Type == eventPullReview {
-		_, err := s.verifiedReview(ctx, t.Repository, t.Number, event, expected)
-		return err
+		return s.verifiedReview(ctx, t.Repository, t.Number, event, expected)
 	}
-	_, err := s.verifiedComment(ctx, t, event)
-	return err
+	comment, err := s.verifiedComment(ctx, t, event)
+	if err != nil {
+		return verifiedControl{}, err
+	}
+	if comment.inline {
+		return verifiedControl{}, errNotFound
+	}
+	return verifiedControl{
+		body: comment.body,
+		at:   comment.at,
+	}, nil
 }
 
 func (s *Service) verifiedReview(ctx context.Context, repository string, number int, event common.TriggerEvent, expected string) (verifiedControl, error) {
@@ -38,5 +46,5 @@ func (s *Service) verifiedReview(ctx context.Context, repository string, number 
 	if !ok {
 		return verifiedControl{}, errInvalidRequest
 	}
-	return host.review(ctx, repository, number, event)
+	return host.review(ctx, repository, number, event, true)
 }

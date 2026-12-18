@@ -67,7 +67,7 @@ func TestStatusDispatch(t *testing.T) {
 	}))
 	defer server.Close()
 	setEvent(t, "issue_comment", `{"action":"created","repository":{"full_name":"owner/repo"},
-		"issue":{"number":42},"comment":{"id":123,"body":" \t@HELPER\n Task-Status \r\n","user":{"login":"alice"}}}`)
+		"issue":{"number":42},"comment":{"id":123,"body":"   @HELPER\n Task-Status \r\n","user":{"login":"alice"}}}`)
 	t.Setenv("ABI_SERVER_URL", server.URL)
 	t.Setenv("ABI_AGENT_API_KEY", "test-key")
 	t.Setenv("GITHUB_OUTPUT", filepath.Join(t.TempDir(), "output"))
@@ -125,7 +125,7 @@ func TestFinishDispatch(t *testing.T) {
 	t.Setenv("ABI_AGENT_API_KEY", "test-key")
 	t.Setenv("ABI_GH_TOKEN", "")
 	setEvent(t, "issue_comment", `{"action":"created","repository":{"full_name":"owner/repo"},
-		"issue":{"number":42},"comment":{"id":123,"body":" \t@helper\n TaSk-FiNiSh  \r\n","user":{"login":"alice"}}}`)
+		"issue":{"number":42},"comment":{"id":123,"body":"   @helper\n TaSk-FiNiSh  \r\n","user":{"login":"alice"}}}`)
 	args := []string{"init", "--bot", "helper", "--state", filepath.Join(t.TempDir(), "state")}
 	if err := Run(t.Context(), args, io.Discard); err != nil || calls.Load() != 1 {
 		t.Fatalf("finish: %d requests, %v", calls.Load(), err)
@@ -138,8 +138,8 @@ func TestControlsRequirePrefixAndWholeBody(t *testing.T) {
 	for _, body := range []string{
 		"@abi status", "@abi stop", "@abi cancel", "@abi abort", "@abi finish", "@abi restart", "@abi restart work",
 		"@abi task-finish <xyz>", "@abi task-finish <LoginForm />", "@abi task-finish <b>the migration</b>",
-		"@abi task-stop <worker>", "@abi task-cancel <!-- note -->", "@abi task-abort\nabi-tag: db",
-		"@abi task-status\nabi-repo: a/b", "<!-- prefix --> @abi task-finish", "@abi <!-- note --> task-restart work",
+		"@abi task-stop <worker>", "@abi task-cancel <!-- note -->", "@abi task-abort\nabi-tag: db\ncheck first",
+		"@abi task-status\nabi-repo: a/b\n<!-- note -->", "<!-- prefix --> @abi task-finish", "@abi <!-- note --> task-restart work",
 		"@abi task- finish", "@abi task-task-stop", "@abi task-restartable work",
 	} {
 		t.Run(body, func(t *testing.T) {
@@ -174,9 +174,18 @@ func TestRestartDispatch(t *testing.T) {
 				Command, Message, Context string
 				Event                     common.TriggerEvent
 			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Command != "restart" ||
-				body.Message != "Use `Map<T>`\nKeep  spaces." || body.Event.ID != "104" {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Command != "restart" || body.Event.ID != "104" {
 				t.Errorf("restart request: %+v %v", body, err)
+			}
+			if calls.Load() == 2 {
+				if body.Message != "" || body.Context != "" {
+					t.Errorf("unexpected replacement instructions: %+v", body)
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			if body.Message != "Use `Map<T>`\nKeep  spaces." {
+				t.Errorf("restart message: %q", body.Message)
 			}
 			if !strings.Contains(body.Context, "Issue details") || !strings.Contains(body.Context, "@helper task-stop retrying uploads") ||
 				strings.Contains(strings.ToLower(body.Context), "restart") || strings.Contains(body.Context, "cancel") ||
@@ -192,7 +201,7 @@ func TestRestartDispatch(t *testing.T) {
 	defer server.Close()
 	t.Setenv("ABI_SERVER_URL", server.URL)
 	t.Setenv("ABI_AGENT_API_KEY", "test-key")
-	for _, message := range []string{" \t@helper task-ReSTART\n  Use `Map<T>`\nKeep  spaces.\nabi-tag: test\nabi-repo: a/b", "@helper task-restart \t"} {
+	for _, message := range []string{"   @helper\ttask-ReSTART\n  Use `Map<T>`\nKeep  spaces.\nabi-tag: test\nabi-repo: a/b", "@helper task-restart \t"} {
 		setEvent(t, "issue_comment", fmt.Sprintf(`{"action":"created","repository":{"full_name":"owner/repo"},
 			"issue":{"number":42,"body":"Issue details"},"comment":{"id":104,"body":%q,"user":{"login":"alice"}}}`, message))
 		path := filepath.Join(t.TempDir(), "state")
@@ -204,7 +213,7 @@ func TestRestartDispatch(t *testing.T) {
 			t.Fatalf("unexpected workflow state: %v", err)
 		}
 	}
-	if calls.Load() != 1 {
+	if calls.Load() != 2 {
 		t.Errorf("got %d restart requests", calls.Load())
 	}
 }
@@ -596,6 +605,32 @@ func TestIssueDirectivesRequireStandalonePlainText(t *testing.T) {
 				t.Errorf("sources = %q; want %q", sources, tt.source)
 			}
 		})
+	}
+}
+
+func TestSkippedMentionFeedback(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body common.ControlRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || r.URL.Path != "/tasks/control" ||
+			body.Command != "skipped" || body.Event.ID != "123" || body.Message != "" || body.Context != "" {
+			t.Errorf("unexpected request %s: %+v (%v)", r.URL, body, err)
+		}
+		calls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	t.Setenv("ABI_SERVER_URL", server.URL)
+	t.Setenv("ABI_AGENT_API_KEY", "test-key")
+	for _, body := range []string{"@abi", "hello @ABI!", "@abi\nabi-tag: db", "@abigail", "ordinary", "<!-- @abi -->"} {
+		setEvent(t, issueCommentEvent, fmt.Sprintf(`{"action":"created","repository":{"full_name":"a/b"},
+			"issue":{"number":42},"comment":{"id":123,"body":%q,"user":{"login":"alice"}}}`, body))
+		if err := Run(t.Context(), []string{"init", "--state", filepath.Join(t.TempDir(), "state")}, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("got %d feedback requests", calls.Load())
 	}
 }
 

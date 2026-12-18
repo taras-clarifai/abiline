@@ -68,11 +68,12 @@ func (s *Service) dispatchGitLab(ctx context.Context, g *gitLabHost, t common.Ta
 		return empty, err
 	}
 	// A delivery retry can arrive after the discussion or the task has changed.
-	prior, err := s.store.GetExecutionByEvent(ctx, executionKey(t, e))
+	prior, err := s.store.GetExecutionByEvent(ctx, eventKey(t, e))
 	if err == nil {
 		if prior.TargetType != t.Type || prior.TargetNumber != int64(t.Number) {
 			return empty, errConflict
 		}
+		s.replayFeedback(ctx, t, e)
 		return queuedReceipt(prior.TaskID, prior.ID), nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -85,9 +86,21 @@ func (s *Service) dispatchGitLab(ctx context.Context, g *gitLabHost, t common.Ta
 	}
 	ctx = context.WithValue(ctx, gitLabEventProjectKey{}, project)
 	cmd, err := s.resolveGitLabCommand(ctx, g, t, e)
-	if err != nil {
-		return empty, err
+	var receipt common.ExecutionReceipt
+	if err == nil && (cmd.control != "" || cmd.message != "") {
+		receipt, err = s.runGitLabCommand(ctx, g, t, e, cmd)
+		if err == nil {
+			return receipt, nil
+		}
 	}
+	if cmd.mentioned {
+		s.acknowledgeSkipped(ctx, t, e, "")
+	}
+	return receipt, err
+}
+
+func (s *Service) runGitLabCommand(ctx context.Context, g *gitLabHost, t common.Target, e common.TriggerEvent, cmd gitLabCommand) (common.ExecutionReceipt, error) {
+	var empty common.ExecutionReceipt
 	if cmd.control != "" {
 		return empty, s.applyControl(ctx, common.ControlRequest{
 			Target:  t,
@@ -96,9 +109,6 @@ func (s *Service) dispatchGitLab(ctx context.Context, g *gitLabHost, t common.Ta
 			Message: cmd.message,
 			Context: cmd.context,
 		})
-	}
-	if cmd.message == "" {
-		return empty, nil
 	}
 
 	reservation := common.InitRequest{
@@ -125,31 +135,49 @@ func (s *Service) dispatchGitLab(ctx context.Context, g *gitLabHost, t common.Ta
 		Context: cmd.context,
 	}
 	if !*task.Created {
-		return s.submit(ctx, request)
+		return s.submit(ctx, request, &verifiedControl{})
 	}
 	// A new reservation already checked the target under its admission lock in this request.
 	digest, err := s.submissionDigest(request)
 	if err != nil {
 		return empty, err
 	}
-	return s.queueVerified(ctx, request, digest)
+	return s.queueVerified(ctx, request, digest, "")
 }
 
 type gitLabCommand struct {
 	control, message, context string
+	mentioned                 bool
 	directives                mention.Directives
 	pull                      *pullRequest
 }
 
 func (s *Service) resolveGitLabCommand(ctx context.Context, g *gitLabHost, t common.Target, e common.TriggerEvent) (gitLabCommand, error) {
 	var cmd gitLabCommand
-	var title, body string
+	var issue issueInfo
+	var err error
 	if t.Type == targetIssue {
-		issue, err := s.verifiedIssue(ctx, t.Repository, t.Number, "open")
+		issue, err = s.issue(ctx, t.Repository, t.Number)
 		if err != nil {
 			return cmd, err
 		}
-		title, body = issue.title, issue.body
+	}
+	if e.Type == eventIssueComment {
+		comment, err := s.verifiedComment(ctx, t, e)
+		if err != nil {
+			return cmd, err
+		}
+		cmd.mentioned = mention.Contains(comment.body, s.cfg.ControlBot)
+		if comment.inline {
+			return cmd, nil
+		}
+		cmd.control, cmd.message, cmd.directives = mention.Parse(comment.body, s.cfg.ControlBot, t.Type == targetIssue)
+	}
+	title, body := issue.title, issue.body
+	if t.Type == targetIssue {
+		if issue.state != "open" {
+			return cmd, reject(errConflict, "issue must be open")
+		}
 		if e.Type == common.EventIssueOpened {
 			cmd.message, cmd.directives, err = s.issueStart(issue, e)
 			if err != nil {
@@ -168,20 +196,12 @@ func (s *Service) resolveGitLabCommand(ctx context.Context, g *gitLabHost, t com
 		cmd.pull = pull
 		title, body = pull.title, pull.body
 	}
-	if e.Type == eventIssueComment {
-		comment, err := s.verifiedComment(ctx, t, e)
-		if err != nil {
-			return cmd, err
-		}
-		cmd.control, cmd.message, cmd.directives = mention.Parse(comment.body, s.cfg.ControlBot, t.Type == targetIssue)
-	}
 	if cmd.message == "" {
 		return cmd, nil
 	}
 	if len(cmd.message) > common.MaxMessageBytes {
 		return cmd, reject(errInvalidRequest, "request exceeds message limit")
 	}
-	var err error
 	cmd.context, err = g.taskContext(ctx, t, e, title, body)
 	return cmd, err
 }

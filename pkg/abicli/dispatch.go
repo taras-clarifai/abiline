@@ -66,6 +66,7 @@ func initialize(ctx context.Context, args []string, log io.Writer, gh *github.Cl
 		dispatch.target.Type, dispatch.target.Repository, dispatch.target.Number, dispatch.author.GetLogin())
 	discussion, err := dispatch.prepareContext(ctx, event.Issue, log)
 	if err != nil {
+		dispatch.reportSkipped(ctx, log)
 		return err
 	}
 	if dispatch.control != "" {
@@ -137,6 +138,23 @@ type resolvedDispatch struct {
 	pull   *github.PullRequest
 }
 
+func (t trigger) reportSkipped(ctx context.Context, log io.Writer) {
+	if !t.mentioned {
+		return
+	}
+	client, err := newAPI(log)
+	if err == nil {
+		err = client.postJSON(ctx, common.EndpointTasksControl, common.ControlRequest{
+			Target:  t.target,
+			Event:   t.event,
+			Command: common.ControlSkipped,
+		}, http.StatusNoContent)
+	}
+	if err != nil {
+		fmt.Fprintln(log, "Could not report skipped mention:", err)
+	}
+}
+
 func (d resolvedDispatch) prepareContext(ctx context.Context, issue *github.Issue, log io.Writer) (string, error) {
 	if d.message == "" {
 		return "", nil
@@ -173,11 +191,16 @@ func resolveDispatch(ctx context.Context, event githubEvent, options initOptions
 	if err != nil {
 		return resolved, err
 	}
-	if reason := resolved.skipReason(); reason != "" {
-		fmt.Fprintln(log, "Skipped:", reason)
+	automated := resolved.fromAutomation()
+	if automated || resolved.message == "" && resolved.control == "" {
+		fmt.Fprintln(log, "Skipped: no actionable bot command")
+		if !automated {
+			resolved.reportSkipped(ctx, log)
+		}
 		return resolvedDispatch{}, nil
 	}
 	if len(resolved.message) > common.MaxMessageBytes {
+		resolved.reportSkipped(ctx, log)
 		return resolved, errCommandSize
 	}
 	if resolved.event.Type == common.EventIssueOpened || resolved.message == "" && resolved.event.Type == issueCommentEvent {
@@ -185,6 +208,7 @@ func resolveDispatch(ctx context.Context, event githubEvent, options initOptions
 	}
 	resolved.github, err = githubClient(gh)
 	if err != nil {
+		resolved.reportSkipped(ctx, log)
 		return resolved, err
 	}
 	if resolved.target.Type == targetIssue {
@@ -193,11 +217,13 @@ func resolveDispatch(ctx context.Context, event githubEvent, options initOptions
 	if resolved.pull == nil {
 		resolved.pull, err = getPull(ctx, resolved.github, resolved.target)
 		if err != nil {
+			resolved.reportSkipped(ctx, log)
 			return resolved, err
 		}
 	}
 	if !resolved.eligiblePull(resolved.pull) {
 		fmt.Fprintln(log, "Skipped: PR is closed, from a fork, or the review is stale")
+		resolved.reportSkipped(ctx, log)
 		return resolvedDispatch{}, nil
 	}
 	return resolved, nil

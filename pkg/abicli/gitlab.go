@@ -30,8 +30,8 @@ type gitLabEnvelope struct {
 		Bot      bool
 	}
 	Attributes struct {
+		ID                             int64
 		Target                         string `json:"noteable_type"`
-		Type                           gitlab.NoteTypeValue
 		Internal, System, Confidential bool
 	} `json:"object_attributes"`
 }
@@ -47,10 +47,13 @@ func (hook *gitLabEnvelope) eventType(bot string) (gitlab.EventType, string) {
 	case gitlab.MergeRequestEventTargetType:
 		return gitlab.EventTypeMergeRequest, ""
 	case gitlab.NoteEventTargetType:
-		if hook.User.Bot || strings.EqualFold(botLogin(bot), hook.User.Username) {
-			return "", "note from an automation account"
+		if hook.User.Bot {
+			return "", fmt.Sprintf("note from an automation account (note_id=%d, user.bot=true)", a.ID)
 		}
-		if (a.Target == "Issue" || a.Target == "MergeRequest") && a.Type != gitlab.DiffNote {
+		if strings.EqualFold(botLogin(bot), hook.User.Username) {
+			return "", fmt.Sprintf("note from an automation account (note_id=%d, username matches bot login)", a.ID)
+		}
+		if a.Target == "Issue" || a.Target == "MergeRequest" {
 			return gitlab.EventTypeNote, ""
 		}
 	}
@@ -93,19 +96,19 @@ func gitLabReference(data []byte, bot string) (common.EventReference, string, er
 		}
 	case *gitlab.IssueCommentEvent:
 		attr := e.ObjectAttributes
-		if !e.Issue.Confidential && gitLabCommandNote(attr.Action, attr.Note, bot, true) {
+		if !e.Issue.Confidential && gitLabCommandNote(attr.Action, attr.Note, bot) {
 			ref.Target, ref.Number, ref.Event, ref.ID = targetIssue, int(e.Issue.IID), issueCommentEvent, attr.ID
 		}
 	case *gitlab.MergeCommentEvent:
 		attr := e.ObjectAttributes
-		if gitLabCommandNote(attr.Action, attr.Note, bot, false) {
+		if gitLabCommandNote(attr.Action, attr.Note, bot) {
 			ref.Target, ref.Number, ref.Event, ref.ID = targetPull, int(e.MergeRequest.IID), issueCommentEvent, attr.ID
 		}
 	}
 	return ref, noGitLabCommand, nil
 }
 
-func gitLabCommandNote(action gitlab.CommentEventAction, note, bot string, issue bool) bool {
+func gitLabCommandNote(action gitlab.CommentEventAction, note, bot string) bool {
 	if action != gitlab.CommentEventActionCreate {
 		return false
 	}
@@ -114,8 +117,7 @@ func gitLabCommandNote(action gitlab.CommentEventAction, note, bot string, issue
 	if last == common.StatusMarker || strings.HasPrefix(last, common.ExecutionMarkerPrefix) && strings.HasSuffix(last, " -->") {
 		return false
 	}
-	control, message, _ := mention.Parse(note, bot, issue)
-	return message != "" || control != "" && control != common.ControlRestart
+	return mention.Contains(note, bot)
 }
 
 func dispatchGitLab(ctx context.Context, args []string, log io.Writer) error {

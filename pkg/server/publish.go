@@ -543,7 +543,7 @@ func (s *Service) recordPublicationResult(ctx context.Context, execution db.List
 			}
 		}
 		if result.pullClosed {
-			if err := markFinalizing(ctx, q, execution.TaskID, pullClosed, sql.NullInt64{}); err != nil {
+			if _, err := markFinalizing(ctx, q, execution.TaskID, pullClosed, sql.NullInt64{}); err != nil {
 				return err
 			}
 		}

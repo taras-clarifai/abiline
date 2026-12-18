@@ -41,7 +41,7 @@ func taskForTarget(ctx context.Context, q *db.Queries, t common.Target) (db.Task
 	})
 }
 
-func (s *Service) reservePull(ctx context.Context, request common.InitRequest) (common.InitResponse, error) {
+func (s *Service) reservePull(ctx context.Context, request common.InitRequest, verified *verifiedControl) (common.InitResponse, error) {
 	t := request.Target
 	original, err := s.getPull(ctx, t.Repository, t.Number)
 	if err != nil {
@@ -50,7 +50,8 @@ func (s *Service) reservePull(ctx context.Context, request common.InitRequest) (
 	if err := validatePull(t, original); err != nil {
 		return common.InitResponse{}, err
 	}
-	if err := s.verifyTrigger(ctx, t, request.Event, original.sha); err != nil {
+	*verified, err = s.verifyTrigger(ctx, t, request.Event, original.sha)
+	if err != nil {
 		return common.InitResponse{}, err
 	}
 	reply, err := s.reserveVerified(ctx, request, original)

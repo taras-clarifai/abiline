@@ -45,6 +45,10 @@ Select [Fine-grained token](https://docs.gitlab.com/auth/tokens/fine_grained_acc
 | Group and project | Merge Request | Read, Create, Update |
 | User | User | Read |
 
+GitLab requires **Work Item > Create** to add emoji reactions to both issue and merge request notes. If GitLab rejects a reaction, Abiline logs the note ID as `event_id` and the emoji name, then tries to post the missing emoji in a reply linked to the note.
+
+Removing the bot's `:zzz:` after a successful retry requires **Work Item > Delete**. This permission is optional. If GitLab denies removal, Abiline posts a linked correction instead.
+
 GitLab checks both the account's access and the token's permissions. If a request fails with `insufficient_granular_scope`, check the [REST API permissions](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_rest/) for your GitLab version. For clone or push failures, check the [Git permissions](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_other/). Use [Try it](#try-it) to verify both the API and Git access.
 
 ### Legacy (classic) token
@@ -157,12 +161,12 @@ Enable **Comments**, **Issues** (or **Work item** events for issues) and **Merge
    ```
 
 2. Check the dispatch pipeline and the issue for an eyes reaction, progress label and result. If there are changes, follow the link to the draft MR. Retry the original dispatch job to verify it does not queue a second execution.
-3. Leave an unresolved diff comment. Post `@abi Address the review feedback.` as a **new top-level MR comment**. For large discussions or diffs, include essential details in the request.
+3. Leave an unresolved diff comment. A direct `@abi` mention on a diff gets `:eyes:` and `:zzz:` but does not start work. Post `@abi Address the review feedback.` as a **new top-level MR comment**. For large discussions or diffs, include essential details in the request.
 4. Check progress with `@abi task-status`. Merge or close the MR to end the task. See [task commands and issue options](tasks.md).
 
 ## Troubleshooting
 
-GitLab still creates a pipeline for the automation account's comments. Check `ABI_BOT_LOGIN` if those jobs reach the server. The server rejects commands from its own token owner even if the username is allowlisted.
+GitLab still creates a pipeline for the automation account's comments. If you see `Skipped: note from an automation account`, match `note_id` to the comment in GitLab. The runner skips notes when the webhook sets `user.bot` to `true` or `user.username` matches `ABI_BOT_LOGIN` (default `abi`). Set `ABI_BOT_LOGIN` to the token owner's username. The server rejects commands from its own token owner even if the username is allowlisted.
 
 Opening commands and comment commands require matching GitLab creation and update timestamps. If an issue changed before dispatch, post a new ordinary `@abi ...` comment instead. Confidential issues, internal notes, fork MRs and direct diff-thread commands are unsupported. Abiline does not group formal reviews, reply in threads or resolve discussions.
 
