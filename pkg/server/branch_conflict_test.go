@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -598,5 +599,157 @@ test "$(git show stash:README)" = partial`)
 				t.Fatalf("control changed the remote: %q, %v", head, err)
 			}
 		})
+	}
+}
+
+func TestIntegrationSubmoduleBranchConflict(t *testing.T) {
+	ctx := t.Context()
+	var draft atomic.Pointer[db.Task]
+	s := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+		task := draft.Load()
+		if task == nil {
+			return false
+		}
+		switch r.URL.Path {
+		case "/repos/owner/backend/pulls":
+			if r.Method == http.MethodGet {
+				fmt.Fprint(w, "[]")
+				return true
+			}
+			fallthrough
+		case "/repos/owner/backend/pulls/12":
+			fmt.Fprintf(w, `{"number":12,"state":"open","draft":true,
+				"base":{"ref":%q,"repo":{"full_name":"owner/backend"}},
+				"head":{"ref":%q,"sha":%q,"repo":{"full_name":"owner/backend"}}}`,
+				task.BaseBranch, task.Branch, task.PublishedSha)
+		case "/repos/owner/backend/branches/" + task.Branch:
+			fmt.Fprintf(w, `{"name":%q,"commit":{"sha":%q}}`, task.Branch, task.PublishedSha)
+		default:
+			return false
+		}
+		return true
+	})
+	allowFixtureSubmodules(t)
+	remote := s.remoteURL("")
+	module, nested := localRepository(t), localRepository(t)
+	for _, pair := range [][2]string{{module, nested}, {remote, module}} {
+		fixtureGit(t, pair[0], "-c", "protocol.file.allow=always", "submodule", "add", pair[1], "dep")
+		fixtureGit(t, pair[0], "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Pin dependency")
+	}
+	initialized := strings.Replace(initIssue, "{", `{"submodules":true,`, 1)
+	initResponse := post(s.Handler(), "/tasks/init", "key", initialized)
+	if initResponse.Code != http.StatusOK {
+		t.Fatalf("init: %d %s", initResponse.Code, initResponse.Body)
+	}
+	var reservation struct {
+		TaskID string `json:"task_id"`
+	}
+	if err := json.Unmarshal(initResponse.Body.Bytes(), &reservation); err != nil {
+		t.Fatal(err)
+	}
+	queueBody := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
+		"event":{"type":"issue_comment","id":"100"},"message":"Update repository"}`, reservation.TaskID)
+	if got := post(s.Handler(), "/tasks", "key", queueBody); got.Code != http.StatusAccepted {
+		t.Fatalf("queue: %d %s", got.Code, got.Body)
+	}
+	setAgentScript(t, s, "echo changed > README")
+	first := executeNext(t, s, "publishing")
+	task, err := s.store.GetTaskByID(ctx, first.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task.PublishedSha = first.CandidateSha
+	draft.Store(&task)
+	if err := s.publishPending(ctx, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	// publishPending calls recordPublishedHead which sets both expected_sha and published_sha
+	task, err = s.store.GetTaskByID(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queueFollowup(t, s, task.ID, "103")
+	setAgentScript(t, s, `cd dep
+echo new > README
+git -c user.name=Agent -c user.email=agent@example.invalid commit -q -am "Update dependency"
+cd ..
+git -c user.name=Agent -c user.email=agent@example.invalid add dep
+git -c user.name=Agent -c user.email=agent@example.invalid commit -q -m "Update submodule pin"`)
+	second := executeNext(t, s, "publishing")
+	updated := task
+	updated.PublishedSha = advanceIssueBranch(t, s, task)
+	draft.Store(&updated)
+	original := task.PublishedSha
+	ref := "refs/abiline/unpublished/" + second.ID
+	if err := s.publishPending(ctx, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	comments, err := s.store.ListPendingComments(ctx, time.Now().Unix()+60)
+	if err != nil || len(comments) != 2 || comments[1].Status != "failed" {
+		t.Fatalf("missing conflict outcome: %d %v", len(comments), err)
+	}
+	text, err := s.resultText(comments[1])
+	if err != nil || !strings.Contains(text, "branch changed") {
+		t.Fatalf("missing conflict explanation: %q %v", text, err)
+	}
+	if strings.Contains(text, "reconciliation") {
+		t.Fatalf("workspace required manual reconciliation instead of recovering: %q", text)
+	}
+	if !strings.Contains(text, ref) || !strings.Contains(text, "new work comment") {
+		t.Fatalf("missing retry instructions: %q", text)
+	}
+	space := s.workspace(updated)
+	if changed, err := space.HasChanges(ctx); err != nil || changed {
+		t.Fatalf("workspace not clean after conflict recovery: %v %v", changed, err)
+	}
+	if head := gitCommit(t, space.Path, "HEAD"); head != original {
+		t.Fatalf("workspace HEAD: %q, want %q", head, original)
+	}
+	status, err := exec.Command("git", "-C", space.Path, "submodule", "status", "--recursive").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.SplitSeq(string(status), "\n") {
+		if line != "" && line[0] != ' ' {
+			t.Fatalf("submodule status not clean after recovery: %s", line)
+		}
+	}
+	// The unpublished ref is stored in the workspace's git directory via localGit.
+	saved, err := exec.Command("git", "-C", space.Path, "for-each-ref", "--format=%(objectname)", ref).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(saved)) != second.CandidateSha {
+		t.Fatalf("saved ref: %q want %q", strings.TrimSpace(string(saved)), second.CandidateSha)
+	}
+	draft.Store(&updated)
+	reopenFixture(t, s)
+	queueFollowup(t, s, task.ID, "104")
+	setAgentScript(t, s, `test "$(cat README)" = external
+test "$(cat dep/README)" = base
+cd dep
+echo retried >> README
+git -c user.name=Agent -c user.email=agent@example.invalid commit -q -am "Retry update"
+cd ..
+git -c user.name=Agent -c user.email=agent@example.invalid add dep
+	git -c user.name=Agent -c user.email=agent@example.invalid commit -q -m "Retry submodule pin"`)
+	retry := executeNext(t, s, "publishing")
+	if err := s.publishPending(ctx, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if head, err := space.RemoteHead(ctx, ""); err != nil || head != retry.CandidateSha {
+		t.Fatalf("retry push failed: %q %v", head, err)
+	}
+	stored, err := s.store.GetTaskByID(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("reload task: %v", err)
+	}
+	draft.Store(&stored)
+	if err := s.publishPending(ctx, time.Now().Unix()+600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.store.GetExecutionByID(ctx, retry.ID)
+	if err != nil || result.Status != "succeeded" {
+		t.Fatalf("retry outcome: %q %v", result.Status, err)
 	}
 }

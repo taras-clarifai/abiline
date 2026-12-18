@@ -69,6 +69,9 @@ func (w Workspace) SaveConflict(ctx context.Context, execution, candidate string
 	}
 	// A previous attempt may have restored the checkout before the outcome was recorded.
 	if saved == candidate && head == w.Expected {
+		if err := w.restoreSubmodulePins(ctx); err != nil {
+			return ref, w.fallbackCandidate(ctx, candidate, ErrSubmodules, err)
+		}
 		_, err = w.ReuseHead(ctx)
 		return ref, err
 	}
@@ -84,8 +87,23 @@ func (w Workspace) SaveConflict(ctx context.Context, execution, candidate string
 	if err := w.checkoutBranchAt(ctx, w.Expected); err != nil {
 		return "", err
 	}
+	if err := w.restoreSubmodulePins(ctx); err != nil {
+		// Restore the candidate checkout so the workspace stays in its clean at-candidate state.
+		return "", w.fallbackCandidate(ctx, candidate, ErrSubmodules, err)
+	}
 	_, err = w.ReuseHead(ctx)
 	return ref, err
+}
+
+// fallbackCandidate restores the candidate checkout and submodule pins after a failed restore attempt.
+func (w Workspace) fallbackCandidate(ctx context.Context, candidate string, sentinel, cause error) error {
+	if err := w.checkoutBranchAt(ctx, candidate); err != nil {
+		return errors.Join(sentinel, cause, err)
+	}
+	if err := w.restoreSubmodulePins(ctx); err != nil {
+		return errors.Join(sentinel, cause, err)
+	}
+	return errors.Join(sentinel, cause)
 }
 
 func (w Workspace) Push(ctx context.Context, pat, execution, candidate, expected string) error {
