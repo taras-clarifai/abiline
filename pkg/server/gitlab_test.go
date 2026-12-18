@@ -17,6 +17,7 @@ import (
 
 	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
+	"gitlab.com/intmaker/abiline/pkg/mention"
 )
 
 func gitLabTestConfig(t *testing.T, handler http.HandlerFunc) *GitLabConfig {
@@ -145,6 +146,37 @@ func TestGitLabBoundedContext(t *testing.T) {
 	text, err = host.taskContext(t.Context(), target, event, "title", "body")
 	if err != nil || calls.Load() != 1 || !strings.Contains(text, "title") || strings.Contains(text, "xxx") {
 		t.Fatalf("oversized discussion: %q, %v", text, err)
+	}
+}
+
+func TestGitLabDiscussionSkipsOverBudgetNotes(t *testing.T) {
+	host := gitLabFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v4/projects/7":
+			fmt.Fprint(w, `{"id":7,"path_with_namespace":"team/sub/code","namespace":{"kind":"group"}}`)
+		case "/api/v4/projects/7/issues/5/discussions":
+			fmt.Fprintf(w, `[{"notes":[
+				{"id":2,"body":%q,"author":{"id":3,"username":"oversized"}},
+				{"id":3,"body":"<!-- private --> useful note","author":{"id":4,"username":"contributor"}}
+			]}]`, strings.Repeat("x", mention.MaxInputBytes+1))
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			http.NotFound(w, r)
+		}
+	})
+	target := common.Target{
+		Repository: "team/sub/code",
+		Type:       targetIssue,
+		Number:     5,
+	}
+	event := common.TriggerEvent{
+		Type: eventIssueComment,
+		ID:   "123",
+	}
+	text, err := host.taskContext(t.Context(), target, event, "title", "body")
+	if err != nil || strings.Contains(text, "oversized") ||
+		strings.Contains(text, "private") || !strings.Contains(text, "contributor: useful note") {
+		t.Fatalf("unexpected discussion context: %.200s, %v", text, err)
 	}
 }
 
