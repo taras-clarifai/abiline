@@ -140,7 +140,7 @@ func serve(ctx context.Context, cfg *server.Config, services []*server.Service, 
 	httpServer := &http.Server{
 		Handler:           controller.Handler(),
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+		BaseContext:       func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
 		ReadHeaderTimeout: 3 * time.Second,
 		ReadTimeout:       5 * time.Second,
 		WriteTimeout:      20 * time.Second,

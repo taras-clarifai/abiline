@@ -30,8 +30,16 @@ func (s stopDuringValidation) RoundTrip(r *http.Request) (*http.Response, error)
 		}, nil
 	}
 	s()
-	<-r.Context().Done()
-	return nil, r.Context().Err()
+	select {
+	case <-time.After(200 * time.Millisecond):
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
+	}
+	return &http.Response{
+		StatusCode: http.StatusNotFound,
+		Body:       io.NopCloser(strings.NewReader(`{"message":"Not Found"}`)),
+		Header:     make(http.Header),
+	}, nil
 }
 
 func TestIntegrationSocketDirectory(t *testing.T) {
@@ -183,8 +191,8 @@ gitlab: {allowed_usernames: [alice], allowed_groups: [owner]}
 	if err := response.Body.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if response.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("interrupted validation returned %s, want 503", response.Status)
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("in-flight validation after shutdown signal returned %s, want %d (request must survive the drain window)", response.Status, http.StatusNotFound)
 	}
 	select {
 	case err := <-exited:
@@ -232,4 +240,127 @@ gitlab: {allowed_usernames: [alice], allowed_groups: [owner]}
 	if len(pending) != 1 || pending[0].ID != "task_fixture" {
 		t.Fatalf("pending reservations after reopen: %v", pending)
 	}
+}
+
+func TestIntegrationGracefulShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	transport := http.DefaultTransport
+	http.DefaultTransport = drainValidationTransport{inFlight: inFlight, release: release}
+	defer func() { http.DefaultTransport = transport }()
+
+	t.Setenv("STATE_DIRECTORY", filepath.Join(t.TempDir(), "state"))
+	t.Setenv("ABI_AGENT_API_KEY", "dummy-api-key")
+	t.Setenv("GITHUB_PAT", "dummy-github-pat")
+	t.Setenv("TASK_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	t.Setenv("PATH", t.TempDir())
+	config := filepath.Join(t.TempDir(), "abiline.yml")
+	settings := `network: {port: 0}
+agent: {opencode_command: [/bin/false]}
+github: {}
+`
+	if err := os.WriteFile(config, []byte(settings), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	logs, writer := io.Pipe()
+	defer logs.Close()
+	exited := make(chan error, 1)
+	go func() {
+		err := run(ctx, []string{"-config", config}, writer)
+		writer.CloseWithError(err)
+		exited <- err
+	}()
+	defer context.AfterFunc(ctx, func() { logs.CloseWithError(ctx.Err()) })()
+
+	var event struct {
+		Message string `json:"msg"`
+		Address string `json:"address"`
+	}
+	decoder := json.NewDecoder(logs)
+	for event.Message != "listening" {
+		if err := decoder.Decode(&event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	go io.Copy(io.Discard, logs)
+
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+	const body = `{"target":{"type":"issue","repository":"owner/repo","number":1},"event":{"type":"issue_comment","id":"1"}}`
+	request, err := http.NewRequest(http.MethodPost, "http://"+event.Address+"/tasks/init", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer dummy-api-key")
+	type result struct {
+		resp *http.Response
+		err  error
+	}
+	response := make(chan result, 1)
+	go func() {
+		resp, err := client.Do(request)
+		response <- result{resp, err}
+	}()
+
+	select {
+	case <-inFlight:
+	case <-time.After(5 * time.Second):
+		t.Fatal("validation request never reached the blocking transport")
+	}
+
+	cancel()
+
+	select {
+	case <-response:
+		t.Fatal("in-flight request was aborted immediately instead of draining")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case res := <-response:
+		if res.err != nil {
+			t.Fatalf("request failed during drain: %v", res.err)
+		}
+		defer res.resp.Body.Close()
+		if res.resp.StatusCode == http.StatusServiceUnavailable {
+			t.Fatalf("in-flight request was cancelled (503) during drain instead of completing; got %s", res.resp.Status)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight request did not complete during the drain window")
+	}
+
+	select {
+	case err := <-exited:
+		if err != nil {
+			t.Fatalf("controller did not shut down cleanly: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("controller did not shut down")
+	}
+}
+
+type drainValidationTransport struct {
+	inFlight chan<- struct{}
+	release  <-chan struct{}
+}
+
+func (d drainValidationTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Host == "api.github.com" && r.URL.Path == "/repos/owner/repo/issues/1" {
+		d.inFlight <- struct{}{}
+		select {
+		case <-d.release:
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+	}
+	return &http.Response{
+		StatusCode: http.StatusNotFound,
+		Body:       io.NopCloser(strings.NewReader(`{"message":"Not Found"}`)),
+		Header:     make(http.Header),
+	}, nil
 }
