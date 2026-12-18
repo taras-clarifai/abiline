@@ -9,7 +9,7 @@ require (
 	github.com/google/go-github/v93 v93.0.0
 	github.com/google/uuid v1.6.0
 	github.com/jpillora/backoff v1.0.0
-	github.com/yuin/goldmark v1.8.7
+	github.com/yuin/goldmark v1.8.8
 	gitlab.com/gitlab-org/api/client-go/v3 v3.69.0
 	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/net v0.65.0
