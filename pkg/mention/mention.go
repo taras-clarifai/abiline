@@ -66,7 +66,7 @@ func ValidBot(name string) bool {
 
 // Contains recognizes a mention for feedback without making it a work request.
 func Contains(body, bot string) bool {
-	if !strings.Contains(body, "@") {
+	if len(body) > MaxInputBytes || !strings.Contains(body, "@") {
 		return false
 	}
 	for _, word := range strings.FieldsFunc(PlainText(body), func(r rune) bool {
@@ -110,7 +110,7 @@ func taskCommand(body, bot string) (string, string) {
 }
 
 func Control(body, bot string) string {
-	if !strings.Contains(body, "@") {
+	if len(body) > MaxInputBytes || !strings.Contains(body, "@") {
 		return ""
 	}
 	command, _, _ := Parse(body, bot, false)
@@ -155,8 +155,15 @@ func ParseIssueBody(body, bot string) (string, Directives, bool) {
 	if !strings.Contains(body, "@") {
 		return PlainText(body), Directives{}, false
 	}
+	if len(body) > MaxInputBytes {
+		return "", Directives{}, false
+	}
+	plain := plainTextStarts(body)
+	if plain == nil {
+		return "", Directives{}, false
+	}
 	omit := make([]bool, len(body))
-	directives, starts := omitIssueLines(body, bot, issueDescription, plainTextStarts(body), omit)
+	directives, starts := omitIssueLines(body, bot, issueDescription, plain, omit)
 	if starts != 1 {
 		return PlainText(body), Directives{}, false
 	}
@@ -168,7 +175,13 @@ func ContextText(body, bot string, issueDescriptionBody bool) string {
 	if !strings.Contains(body, "@") {
 		return PlainText(body)
 	}
+	if len(body) > MaxInputBytes {
+		return ""
+	}
 	plain := plainTextStarts(body)
+	if plain == nil {
+		return ""
+	}
 	omit := make([]bool, len(body))
 	if issueDescriptionBody {
 		_, starts := omitIssueLines(body, bot, issueDescription, plain, omit)
@@ -185,10 +198,16 @@ func ContextText(body, bot string, issueDescriptionBody bool) string {
 }
 
 func Parse(body, bot string, issue bool) (control, message string, directives Directives) {
+	if len(body) > MaxInputBytes {
+		return "", "", Directives{}
+	}
 	raw := body
 	var plain, omit []bool
 	if strings.HasPrefix(body, "abi-") || strings.Contains(body, "\nabi-") {
 		plain = plainTextStarts(body)
+		if plain == nil {
+			return "", "", Directives{}
+		}
 		omit = make([]bool, len(body))
 		directives, _ = omitIssueLines(body, bot, issueComment, plain, omit)
 		var kept strings.Builder

@@ -16,6 +16,9 @@ func PlainText(input string) string {
 
 // Omit command lines after tokenizing so multiline HTML stays hidden.
 func plainText(input string, omit []bool) string {
+	if len(input) > MaxInputBytes {
+		return ""
+	}
 	if omit == nil && !strings.Contains(input, "<") {
 		return strings.TrimSpace(input)
 	}
@@ -47,7 +50,11 @@ func visibleText(input string) iter.Seq2[int, int] {
 			yield(0, len(input))
 			return
 		}
-		tokens := html.NewTokenizer(bytes.NewReader(maskMarkdown(input)))
+		masked := maskMarkdown(input)
+		if masked == nil {
+			return
+		}
+		tokens := html.NewTokenizer(bytes.NewReader(masked))
 		var open []string
 		var offset int
 		for {

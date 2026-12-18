@@ -2,6 +2,7 @@ package mention
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -87,5 +88,33 @@ func TestIssueDirectivesInDescriptionsAndComments(t *testing.T) {
 		check(ParseIssueStart("@abi task-start\n\n"+body, "Title", "abi"))
 		_, message, directives := Parse("@abi\n\n"+body, "abi", true)
 		check(message, directives)
+	}
+}
+
+func TestMarkdownBudgets(t *testing.T) {
+	const start = "@abi task-start\n\n"
+	for name, content := range map[string]string{
+		"size":  strings.Repeat("a", MaxInputBytes),
+		"depth": strings.Repeat("> ", maxBlockDepth) + "quoted text",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got, _ := ParseIssueStart(start+content, "Fallback title", "abi"); got != "" {
+				t.Error("over-budget description started a task")
+			}
+			if got := PlainText(content + " <!-- hidden -->"); got != "" {
+				t.Error("over-budget input reached visible text")
+			}
+			if got := ContextText(start+content, "abi", true); got != "" {
+				t.Error("over-budget input reached context")
+			}
+		})
+	}
+	message := strings.Repeat("a", MaxInputBytes-len(start))
+	if got, _ := ParseIssueStart(start+message, "Fallback title", "abi"); got != message {
+		t.Error("description at the raw limit was rejected")
+	}
+	quote := strings.Repeat("> ", maxBlockDepth-1) + "quoted text"
+	if got := PlainText(quote + " <!-- hidden -->"); got != quote {
+		t.Errorf("within-budget quote normalized to %q", got)
 	}
 }
