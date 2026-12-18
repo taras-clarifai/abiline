@@ -182,7 +182,9 @@ func (w Workspace) importBundle(ctx context.Context, head string) error {
 	if err := verifyInactive(ctx, cmd); err != nil {
 		return err
 	}
-	imported, err := w.bareGit(ctx, "bundle", "unbundle", bundle.Name())
+	// Reduce peak memory before checkOutgoing can enforce object size limits.
+	imported, err := w.bareGit(ctx, "-c", "core.bigFileThreshold=1m", "-c", "pack.threads=1",
+		"bundle", "unbundle", bundle.Name())
 	if err != nil || strings.Join(strings.Fields(imported), " ") != head+" refs/heads/"+w.Branch {
 		return errors.Join(errBundle, err)
 	}
