@@ -32,7 +32,7 @@ Add any of these lines to the issue description or comment that starts the task.
 |---|---|
 | `abi-repo: my-org/backend` | Work in another repository on the same provider. Use the full path, including any subgroups. |
 | `abi-tag: postgres` | Run a [setup or cleanup command](server-installation.md#task-tags) configured by the server operator. |
-| `abi-effort: hard` | Choose an [effort level](server-installation.md#effort-levels): `easy`, `default` or `hard`. Omit for `default`. `medium` is an alias for `default`. |
+| `abi-effort: hard` | Choose an [effort level](server-installation.md#effort-levels): `easy` (alias: `low`), `default` (aliases: `medium`, `normal`) or `hard` (aliases: `high`, `xhigh`). Omit for `default`. |
 
 These settings stay with the task through follow-ups and restarts. In work requests on a PR or MR, the lines count as ordinary text.
 

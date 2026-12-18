@@ -321,10 +321,38 @@ func TestIssueDispatch(t *testing.T) {
 			created: true,
 		},
 		{
+			name:    "low effort selects easy",
+			body:    command + "\nabi-effort: low",
+			source:  `,"new_issue_source":{"repository":"owner/repo","base_branch":""}`,
+			effort:  "easy",
+			created: true,
+		},
+		{
 			name:    "legacy effort selects default",
 			body:    command + "\nabi-effort: medium",
 			source:  `,"new_issue_source":{"repository":"owner/repo","base_branch":""}`,
 			effort:  "default",
+			created: true,
+		},
+		{
+			name:    "normal effort selects default",
+			body:    command + "\nabi-effort: normal",
+			source:  `,"new_issue_source":{"repository":"owner/repo","base_branch":""}`,
+			effort:  "default",
+			created: true,
+		},
+		{
+			name:    "high effort selects hard",
+			body:    command + "\nabi-effort: high",
+			source:  `,"new_issue_source":{"repository":"owner/repo","base_branch":""}`,
+			effort:  "hard",
+			created: true,
+		},
+		{
+			name:    "xhigh effort selects hard",
+			body:    command + "\nabi-effort: xhigh",
+			source:  `,"new_issue_source":{"repository":"owner/repo","base_branch":""}`,
+			effort:  "hard",
 			created: true,
 		},
 		{
@@ -515,7 +543,7 @@ func TestNewIssueRejectsInvalidDirective(t *testing.T) {
 	for _, directive := range []string{
 		"abi-repo:", "abi-repo: org/..", "abi-repo: org/code\nabi-repo: org/other",
 		"abi-tag:", "abi-tag: ../db", "abi-tag: db,cache", "abi-tag: db\nabi-tag: db", "abi-tag: db\nabi-repo: org/code\nabi-tag: cache",
-		"abi-effort:", "abi-effort: high", "abi-effort: easy\nabi-effort: hard",
+		"abi-effort:", "abi-effort: extreme", "abi-effort: easy\nabi-effort: hard",
 	} {
 		t.Run(directive, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

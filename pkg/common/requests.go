@@ -46,8 +46,13 @@ func ValidateEffort(effort string) bool {
 }
 
 func ParseEffort(effort string) (string, bool) {
-	if effort == "medium" {
+	switch effort {
+	case "low":
+		effort = "easy"
+	case "medium", "normal":
 		effort = DefaultEffort
+	case "high", "xhigh":
+		effort = "hard"
 	}
 	return effort, ValidateEffort(effort)
 }
