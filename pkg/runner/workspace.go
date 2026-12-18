@@ -266,6 +266,18 @@ func (w Workspace) stash(ctx context.Context, executionID string) error {
 	_, err := w.localGit(ctx, "-c", "user.name=Abiline", "-c", "user.email=abiline@localhost",
 		"--no-literal-pathspecs", "stash", "push", "--include-untracked", "-m", "Cancelled "+executionID,
 		"--", ".", ":(exclude).abiline")
+	if err == nil {
+		return nil
+	}
+	// Git stash can exit 1 after successfully creating the stash and resetting the
+	// worktree, e.g. when the only change is a staged deletion of a file that still
+	// exists on disk unmodified (the state left by `git rm --cached` on an untouched
+	// file): git reports "No valid patches in input" but saves the stash and leaves no
+	// file changes relative to HEAD. Treat a non-zero exit as spurious only when no file
+	// changes remain, so the reset that follows can still restore the expected head.
+	if changed, verifyErr := w.hasFileChanges(ctx); verifyErr == nil && !changed {
+		return nil
+	}
 	return err
 }
 
