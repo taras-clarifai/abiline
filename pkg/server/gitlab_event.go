@@ -247,6 +247,8 @@ func (g *gitLabHost) taskContext(ctx context.Context, t common.Target, e common.
 		}
 	}
 	text.WriteString("\nDiscussion:\n")
+	// Count raw bytes even when normalization produces nothing.
+	remaining := 4 * common.MaxContextBytes
 	trigger, _ := strconv.ParseInt(e.ID, 10, 64)
 	bot := g.botID.Load()
 	type discussion struct{ Notes []gitLabNote }
@@ -266,10 +268,18 @@ func (g *gitLabHost) taskContext(ctx context.Context, t common.Target, e common.
 		for i := range thread.Notes {
 			note := &thread.Notes[i]
 			if !note.visibleInDiscussion() || note.Author.Bot || note.Author.ID == bot ||
-				note.ID >= trigger || mention.Control(note.Body, g.cfg.ControlBot) != "" {
+				note.ID >= trigger || len(note.Body) > mention.MaxInputBytes || len(note.Body) > remaining {
 				continue
 			}
-			note.writeContext(&text)
+			remaining -= len(note.Body)
+			if mention.Control(note.Body, g.cfg.ControlBot) != "" {
+				continue
+			}
+			body := mention.PlainText(note.Body)
+			if body == "" {
+				continue
+			}
+			note.writeContext(&text, body)
 			if text.Len() >= common.MaxContextBytes {
 				return truncateComment(text.String(), common.MaxContextBytes-16), nil
 			}
@@ -301,7 +311,7 @@ func (n *gitLabNote) visibleInDiscussion() bool {
 	return !n.Resolved && !hiddenGitLabNote(&n.Note)
 }
 
-func (n *gitLabNote) writeContext(text *strings.Builder) {
+func (n *gitLabNote) writeContext(text *strings.Builder, body string) {
 	if pos := n.Position; pos != nil {
 		path, line := pos.NewPath, pos.NewLine
 		if line == 0 {
@@ -309,5 +319,5 @@ func (n *gitLabNote) writeContext(text *strings.Builder) {
 		}
 		fmt.Fprintf(text, "%s:%d ", path, line)
 	}
-	fmt.Fprintf(text, "%s: %s\n", n.Author.Username, truncateComment(mention.PlainText(n.Body), 4096))
+	fmt.Fprintf(text, "%s: %s\n", n.Author.Username, truncateComment(body, 4096))
 }

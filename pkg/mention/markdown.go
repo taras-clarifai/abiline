@@ -9,18 +9,68 @@ import (
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/text"
 	"github.com/yuin/goldmark/util"
+	"gitlab.com/intmaker/abiline/pkg/common"
 )
 
+// MaxInputBytes bounds raw input before any normalization or command parsing.
+const MaxInputBytes = common.MaxContextBytes
+
+const maxBlockDepth = 32
+
 var markdownParser = parser.NewParser(
-	parser.WithBlockParsers(parser.DefaultBlockParsers()...),
+	parser.WithBlockParsers(boundedBlockParsers()...),
 	parser.WithInlineParsers(parser.DefaultInlineParsers()...),
 	parser.WithParagraphTransformers(parser.DefaultParagraphTransformers()...),
 )
 
+type markdownDepthExceeded struct{}
+
+type boundedBlockParser struct{ parser.BlockParser }
+
+func boundedBlockParsers() []util.PrioritizedValue {
+	blocks := parser.DefaultBlockParsers()
+	for i := range blocks {
+		blocks[i].Value = boundedBlockParser{BlockParser: blocks[i].Value.(parser.BlockParser)}
+	}
+	return blocks
+}
+
+func (p boundedBlockParser) Open(parent ast.Node, reader text.Reader, ctx parser.Context) (ast.Node, parser.State) {
+	depth := 0
+	for node := parent; node.Parent() != nil; node = node.Parent() {
+		depth++
+	}
+	if depth >= maxBlockDepth {
+		// Goldmark has no cancellation hook. Stop before opening another block
+		// rather than leaving a partially opened container to its parser.
+		panic(markdownDepthExceeded{})
+	}
+	return p.BlockParser.Open(parent, reader, ctx)
+}
+
+func parseMarkdown(source []byte) (root ast.Node) {
+	if len(source) > MaxInputBytes {
+		return nil
+	}
+	defer func() {
+		if v := recover(); v != nil {
+			if _, exceeded := v.(markdownDepthExceeded); !exceeded {
+				panic(v)
+			}
+			root = nil
+		}
+	}()
+	return markdownParser.Parse(text.NewReader(source))
+}
+
 // Keep source offsets so removing markup cannot turn an example into a command.
 func plainTextStarts(body string) []bool {
+	root := parseMarkdown([]byte(body))
+	if root == nil {
+		return nil
+	}
 	starts := make([]bool, len(body))
-	markTextStarts(markdownParser.Parse(text.NewReader([]byte(body))), starts)
+	markTextStarts(root, starts)
 	if strings.Contains(body, "<") {
 		var previous int
 		for start, end := range visibleText(body) {
@@ -79,6 +129,10 @@ func markTextStarts(node ast.Node, starts []bool) {
 // Mask literal angle brackets for the HTML tokenizer while keeping the original byte offsets.
 func maskMarkdown(input string) []byte {
 	source := []byte(input)
+	root := parseMarkdown(source)
+	if root == nil {
+		return nil
+	}
 	masked := bytes.Clone(source)
 	for i, b := range source {
 		if b != '<' {
@@ -93,7 +147,7 @@ func maskMarkdown(input string) []byte {
 			masked[i] = '_'
 		}
 	}
-	maskMarkdownCode(markdownParser.Parse(text.NewReader(source)), masked)
+	maskMarkdownCode(root, masked)
 	return masked
 }
 
