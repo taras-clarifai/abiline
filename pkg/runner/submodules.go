@@ -186,3 +186,13 @@ func (w Workspace) verifySubmodules(ctx context.Context) error {
 	}
 	return nil
 }
+
+// restoreSubmodulePins checks out the gitlink recorded in the superproject HEAD inside each submodule worktree.
+// All required commits must be present locally already, so it never fetches from remote.
+func (w Workspace) restoreSubmodulePins(ctx context.Context) error {
+	if !w.Submodules {
+		return nil
+	}
+	_, err := w.localGit(ctx, "submodule", "update", "--no-fetch", "--recursive")
+	return err
+}
