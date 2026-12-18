@@ -143,6 +143,16 @@ type gitLabCommand struct {
 
 func (s *Service) resolveGitLabCommand(ctx context.Context, g *gitLabHost, t common.Target, e common.TriggerEvent) (gitLabCommand, error) {
 	var cmd gitLabCommand
+	if e.Type == eventIssueComment {
+		comment, err := s.verifiedComment(ctx, t, e)
+		if err != nil {
+			return cmd, err
+		}
+		cmd.control, cmd.message, cmd.directives = mention.Parse(comment.body, s.cfg.ControlBot, t.Type == targetIssue)
+	}
+	if cmd.control != "" && cmd.message == "" {
+		return cmd, nil
+	}
 	var title, body string
 	if t.Type == targetIssue {
 		issue, err := s.verifiedIssue(ctx, t.Repository, t.Number, "open")
@@ -167,13 +177,6 @@ func (s *Service) resolveGitLabCommand(ctx context.Context, g *gitLabHost, t com
 		}
 		cmd.pull = pull
 		title, body = pull.title, pull.body
-	}
-	if e.Type == eventIssueComment {
-		comment, err := s.verifiedComment(ctx, t, e)
-		if err != nil {
-			return cmd, err
-		}
-		cmd.control, cmd.message, cmd.directives = mention.Parse(comment.body, s.cfg.ControlBot, t.Type == targetIssue)
 	}
 	if cmd.message == "" {
 		return cmd, nil
