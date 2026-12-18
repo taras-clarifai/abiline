@@ -168,7 +168,9 @@ Enable **Comments**, **Issues** (or **Work item** events for issues) and **Merge
 
 GitLab still creates a pipeline for the automation account's comments. If you see `Skipped: note from an automation account`, match `note_id` to the comment in GitLab. The runner skips notes when the webhook sets `user.bot` to `true` or `user.username` matches `ABI_BOT_LOGIN` (default `abi`). Set `ABI_BOT_LOGIN` to the token owner's username. The server rejects commands from its own token owner even if the username is allowlisted.
 
-Opening commands and comment commands require matching GitLab creation and update timestamps. If an issue changed before dispatch, post a new ordinary `@abi ...` comment instead. Confidential issues, internal notes, fork MRs and direct diff-thread commands are unsupported. Abiline does not group formal reviews, reply in threads or resolve discussions.
+Opening commands and comment commands require matching GitLab creation and update timestamps. When the [Issues REST API](https://docs.gitlab.com/api/issues/#retrieve-a-project-issue) returns `lock_version` (GitLab 19.7+), Abiline also requires it to be zero for opening commands. This catches title and description edits even if a project owner restores `updated_at`. Without `lock_version`, the timestamp check alone cannot detect those edits. You can still post a new `@abi ...` comment on an edited issue.
+
+Confidential issues, internal notes, fork MRs and direct diff-thread commands are unsupported. Abiline does not group formal reviews, reply in threads or resolve discussions.
 
 Adding a progress label triggers another issue webhook. Its `object_attributes.action` is `update` even when `state` is `opened` and the description still contains `@abi task-start`. The CLI skips that update. Check the original `open` job for `POST /events -> 202 Accepted`.
 

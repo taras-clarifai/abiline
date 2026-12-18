@@ -277,8 +277,9 @@ func (g *gitLabHost) issue(ctx context.Context, repo string, number int) (issueI
 		issue.IssueType != nil && *issue.IssueType != "" && *issue.IssueType != "issue" {
 		return issueInfo{}, errNotFound
 	}
-	// GitLab identifies the opener, not the editor. Updated issues still accept new comments.
-	if issue.Author.ID <= 0 || issue.Author.Bot || !gitLabOriginal(issue.CreatedAt, issue.UpdatedAt) {
+	// Owners can restore updated_at. GitLab 19.7+ also reports title and description edits via lock_version.
+	if issue.Author.ID <= 0 || issue.Author.Bot || !gitLabOriginal(issue.CreatedAt, issue.UpdatedAt) ||
+		issue.LockVersion != nil && *issue.LockVersion != 0 {
 		issue.Author.Username = ""
 	}
 	return issueInfo{

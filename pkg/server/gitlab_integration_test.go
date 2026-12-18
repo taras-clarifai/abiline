@@ -37,7 +37,7 @@ func TestIntegrationGitLabNoteFeedback(t *testing.T) {
 				fmt.Fprint(w, `{"id":123,"project_id":7,"iid":5,"state":"closed"}`)
 				return
 			}
-			fmt.Fprint(w, `{"id":123,"project_id":7,"iid":5,"state":"opened"}`)
+			fmt.Fprint(w, `{"id":123,"project_id":7,"iid":5,"state":"opened","author":{"id":1,"username":"alice"},"description":"@abi task-start\nEdited request","lock_version":1,"created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`)
 		case path == "projects/7/issues/5/notes" && r.Method == "POST",
 			path == "projects/7/issues/5/notes/111" && r.Method == "PUT":
 			var note struct{ Body string }
@@ -72,6 +72,11 @@ func TestIntegrationGitLabNoteFeedback(t *testing.T) {
 	s, err := NewService(cfg, fixture.store, fixture.logger)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Restoring updated_at must not authorize the edit or block new comments.
+	const open = `{"project_id":7,"target":"issue","number":5,"event":"issue_opened","id":123}`
+	if got := post(s.routes(), "/events", "key", open); got.Code != 403 || len(awards) != 0 || reply != "" {
+		t.Fatalf("edited issue: %d %s, awards=%v reply=%q", got.Code, got.Body, awards, reply)
 	}
 	for _, id := range []int{91, 92, 93, 94, 95} {
 		awards, reply = nil, ""
@@ -212,7 +217,7 @@ func TestIntegrationGitLabSourceIdentity(t *testing.T) {
 		case "7/repository/branches/main":
 			fmt.Fprintf(w, `{"name":"main","commit":{"id":%q}}`, head)
 		case "7/issues/5":
-			fmt.Fprint(w, `{"id":123,"project_id":7,"iid":5,"title":"Fix it","state":"opened","author":{"id":1,"username":"alice"},"description":"@abi task-start","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`)
+			fmt.Fprint(w, `{"id":123,"project_id":7,"iid":5,"title":"Fix it","state":"opened","author":{"id":1,"username":"alice"},"description":"@abi task-start","lock_version":0,"created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`)
 		case "7/issues/5/award_emoji":
 			fmt.Fprint(w, `{}`)
 		default:
