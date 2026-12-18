@@ -46,15 +46,15 @@ func (w Workspace) Candidate(ctx context.Context, execution string, secrets []st
 	if err := w.checkOutgoing(ctx, head, secrets); err != nil {
 		return "", false, err
 	}
-	baseTree, err := controllerGit(ctx, w.Repository, "", "rev-parse", w.Expected+"^{tree}")
+	baseTree, err := w.bareGit(ctx, "rev-parse", w.Expected+"^{tree}")
 	if err != nil {
 		return "", false, err
 	}
-	tree, err := controllerGit(ctx, w.Repository, "", "rev-parse", head+"^{tree}")
+	tree, err := w.bareGit(ctx, "rev-parse", head+"^{tree}")
 	if err != nil {
 		return "", false, err
 	}
-	if _, err := controllerGit(ctx, w.Repository, "", "update-ref", "refs/abiline/candidates/"+execution, head); err != nil {
+	if _, err := w.bareGit(ctx, "update-ref", "refs/abiline/candidates/"+execution, head); err != nil {
 		return "", false, err
 	}
 	return head, baseTree != tree, nil
@@ -162,7 +162,7 @@ func (w Workspace) importBundle(ctx context.Context, head string) error {
 	if err := verifyInactive(ctx, cmd); err != nil {
 		return err
 	}
-	imported, err := controllerGit(ctx, w.Repository, "", "bundle", "unbundle", bundle.Name())
+	imported, err := w.bareGit(ctx, "bundle", "unbundle", bundle.Name())
 	if err != nil || strings.Join(strings.Fields(imported), " ") != head+" refs/heads/"+w.Branch {
 		return errors.Join(errBundle, err)
 	}
@@ -170,7 +170,7 @@ func (w Workspace) importBundle(ctx context.Context, head string) error {
 }
 
 func (w Workspace) checkOutgoing(ctx context.Context, head string, secrets []string) error {
-	if _, err := controllerGit(ctx, w.Repository, "", "merge-base", "--is-ancestor", w.Expected, head); err != nil {
+	if _, err := w.bareGit(ctx, "merge-base", "--is-ancestor", w.Expected, head); err != nil {
 		return err
 	}
 	base := w.Published
@@ -178,7 +178,7 @@ func (w Workspace) checkOutgoing(ctx context.Context, head string, secrets []str
 		base = "refs/abiline/base"
 	}
 	revision := base + ".." + head
-	names, err := controllerGit(ctx, w.Repository, "", "log", "-m", "--format=", "--name-only", "-z", revision)
+	names, err := w.bareGit(ctx, "log", "-m", "--format=", "--name-only", "-z", revision)
 	if err != nil {
 		return err
 	}
@@ -190,7 +190,7 @@ func (w Workspace) checkOutgoing(ctx context.Context, head string, secrets []str
 		workflowChanges = workflowChanges || strings.HasPrefix(name, ".github/workflows/")
 	}
 	w.debug(ctx, "scanning outgoing Git objects", "workflow_changes", workflowChanges, "candidate_sha", head)
-	objects, err := controllerGit(ctx, w.Repository, "", "rev-list", "--objects", "--no-object-names", revision)
+	objects, err := w.bareGit(ctx, "rev-list", "--objects", "--no-object-names", revision)
 	if err != nil {
 		return err
 	}
@@ -200,7 +200,7 @@ func (w Workspace) checkOutgoing(ctx context.Context, head string, secrets []str
 func (w Workspace) scanOutgoingObjects(ctx context.Context, objects string, secrets []string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := controllerCommand(ctx, w.Repository, "", "cat-file", "--batch")
+	cmd := controllerCommand(ctx, w.Repository, nil, "cat-file", "--batch")
 	cmd.Stdin = strings.NewReader(objects + "\n")
 	superviseProcess(cmd)
 	stdout, err := cmd.StdoutPipe()

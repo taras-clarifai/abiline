@@ -27,6 +27,7 @@ type Workspace struct {
 	Path       string
 	Repository string
 	Remote     string
+	GitBase    string
 	Branch     string
 	BaseBranch string
 	Expected   string
@@ -42,8 +43,15 @@ func (w Workspace) debug(ctx context.Context, message string, attrs ...any) {
 	}
 }
 
-func GitHubRemote(repository string) string {
-	return "https://github.com/" + repository + ".git"
+type gitAuth struct {
+	base, token string
+}
+
+func (w Workspace) auth(token string) *gitAuth {
+	return &gitAuth{
+		base:  w.GitBase,
+		token: token,
+	}
 }
 
 func (w Workspace) Create(ctx context.Context, pat string) (_ string, returnErr error) {
@@ -88,40 +96,44 @@ func (w Workspace) Create(ctx context.Context, pat string) (_ string, returnErr 
 }
 
 func (w Workspace) create(ctx context.Context, pat string) (string, error) {
-	if _, err := controllerGit(ctx, w.Repository, "", "init", "--bare", "--template="); err != nil {
+	if _, err := w.bareGit(ctx, "init", "--bare", "--template="); err != nil {
 		return "", err
 	}
 	base := "refs/heads/" + w.BaseBranch
 	w.debug(ctx, "fetching workspace base", "fetch_branch", w.BaseBranch)
-	if _, err := controllerGit(ctx, w.Repository, pat, "fetch", "--no-tags", "--no-recurse-submodules",
+	if _, err := controllerGit(ctx, w.Repository, w.auth(pat), "fetch", "--no-tags", "--no-recurse-submodules",
 		w.Remote, base+":refs/abiline/base"); err != nil {
 		return "", err
 	}
-	sha, err := controllerGit(ctx, w.Repository, "", "rev-parse", "--verify", "refs/abiline/base^{commit}")
+	sha, err := w.bareGit(ctx, "rev-parse", "--verify", "refs/abiline/base^{commit}")
 	if err != nil || !shaPattern.MatchString(sha) || w.Expected != "" && sha != w.Expected {
 		return "", errors.Join(ErrWorkspaceIdentity, err)
 	}
 	w.debug(ctx, "checking out workspace", "branch", w.Branch, "base_sha", sha)
-	if _, err := controllerGit(ctx, w.Path, "", "init", "--template="); err != nil {
-		return "", err
-	}
-	if _, err := controllerGit(ctx, w.Path, "", "fetch", "--no-tags", "--no-recurse-submodules",
-		w.Repository, "refs/abiline/base:refs/abiline/base"); err != nil {
-		return "", err
-	}
-	if _, err := controllerGit(ctx, w.Path, "", "checkout", "-b", w.Branch, sha); err != nil {
-		return "", err
-	}
-	if _, err := controllerGit(ctx, w.Path, "", "remote", "add", "origin", w.Remote); err != nil {
+	if err := setupCheckout(ctx, w.Path, [][]string{
+		{"init", "--template="},
+		{"fetch", "--no-tags", "--no-recurse-submodules", w.Repository, "refs/abiline/base:refs/abiline/base"},
+		{"checkout", "-b", w.Branch, sha},
+		{"remote", "add", "origin", w.Remote},
+	}); err != nil {
 		return "", err
 	}
 	if w.Submodules {
 		w.debug(ctx, "checking out submodules")
-		if err := checkoutSubmodules(ctx, w.Path, pat); err != nil {
+		if err := w.checkoutSubmodules(ctx, w.Path, pat); err != nil {
 			return "", err
 		}
 	}
 	return sha, nil
+}
+
+func setupCheckout(ctx context.Context, path string, commands [][]string) error {
+	for _, args := range commands {
+		if _, err := controllerGit(ctx, path, nil, args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (w Workspace) checkoutBranchAt(ctx context.Context, sha string) error {
@@ -290,21 +302,25 @@ func (w Workspace) localCommand(ctx context.Context, args ...string) (*exec.Cmd,
 	return cmd, nil
 }
 
-func controllerGit(ctx context.Context, directory, pat string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	return gitOutput(ctx, controllerCommand(ctx, directory, pat, args...), args[0])
+func (w Workspace) bareGit(ctx context.Context, args ...string) (string, error) {
+	return controllerGit(ctx, w.Repository, nil, args...)
 }
 
-func controllerCommand(ctx context.Context, directory, pat string, args ...string) *exec.Cmd {
+func controllerGit(ctx context.Context, directory string, auth *gitAuth, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	return gitOutput(ctx, controllerCommand(ctx, directory, auth, args...), args[0])
+}
+
+func controllerCommand(ctx context.Context, directory string, auth *gitAuth, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-replace-objects", "-c", "core.hooksPath=/dev/null",
 		"-c", "credential.helper=", "-c", "http.followRedirects=false"}, args...)...)
 	cmd.Dir = directory
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"}
-	if pat != "" {
-		token := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + pat))
-		cmd.Env = append(cmd.Env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader",
+	if auth != nil && auth.token != "" && auth.base != "" {
+		token := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + auth.token))
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http."+auth.base+"/.extraHeader",
 			"GIT_CONFIG_VALUE_0=Authorization: Basic "+token)
 	}
 	return cmd

@@ -11,12 +11,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
 
-	"github.com/google/go-github/v93/github"
 	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
 	"gitlab.com/intmaker/abiline/pkg/server"
@@ -59,44 +59,86 @@ func run(ctx context.Context, args []string, output io.Writer) (returnErr error)
 		defer file.Close()
 		input = file
 	}
-	cfg, err := server.LoadConfig(input)
+	configs, err := server.LoadConfigs(input)
 	if err != nil {
 		if *configPath != "" {
 			return fmt.Errorf("%s: %w", *configPath, err)
 		}
 		return err
 	}
+	cfg := configs[0]
 	logger := common.NewLoggerAtLevel(output, slog.LevelDebug)
-	logger.DebugContext(ctx, "server configuration loaded", "max_concurrent", cfg.MaxConcurrent)
-	store, err := db.Open(ctx, cfg.DatabasePath)
-	if err != nil {
-		return err
+	logger.DebugContext(ctx, "server configuration loaded", "max_concurrent", cfg.MaxConcurrent, "max_queued", cfg.MaxQueued)
+	open := db.Open
+	var services []*server.Service
+	for _, provider := range configs {
+		store, err := open(ctx, provider.DatabasePath)
+		if err != nil {
+			return err
+		}
+		defer func() { returnErr = errors.Join(returnErr, store.Close()) }()
+		if len(services) == 0 {
+			open = store.OpenSibling
+		}
+		service, err := server.NewService(provider, store, logger)
+		if err != nil {
+			return err
+		}
+		services = append(services, service)
 	}
-	defer func() { returnErr = errors.Join(returnErr, store.Close()) }()
-	logger.DebugContext(ctx, "task database opened")
-	client, err := github.NewClient(github.WithTimeout(requestTimeout), github.WithAuthToken(cfg.GitHubPAT))
-	if err != nil {
-		return err
-	}
-	service, err := server.NewService(cfg, store, client, logger)
-	if err != nil {
-		return err
-	}
-	return serve(ctx, cfg.Address(), service, logger)
+	return serve(ctx, cfg, services, logger)
 }
 
-func serve(ctx context.Context, address string, service *server.Service, logger *slog.Logger) error {
-	if err := service.Recover(ctx); err != nil {
-		return err
+func listenUnix(ctx context.Context, cfg server.NetworkConfig) (net.Listener, error) {
+	path := cfg.UnixSocket
+	dir, err := os.Lstat(filepath.Dir(path))
+	if err != nil {
+		return nil, err
 	}
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", address)
+	if !dir.IsDir() || dir.Mode().Perm()&0022 != 0 || dir.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		return nil, errSocketDirectory
+	}
+	mode := os.FileMode(0660)
+	if cfg.UnixSocketAllowOthers {
+		if dir.Mode()&0001 == 0 {
+			return nil, errSocketTraversal
+		}
+		// Linux requires write permission on the socket to connect.
+		mode |= 0002
+	}
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "unix", path)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		return nil, errors.Join(err, listener.Close())
+	}
+	return listener, nil
+}
+
+func serve(ctx context.Context, cfg *server.Config, services []*server.Service, logger *slog.Logger) error {
+	controller := server.NewController(services...)
+	for _, service := range services {
+		if err := service.Recover(ctx); err != nil {
+			return err
+		}
+	}
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.Address())
 	if err != nil {
 		return err
+	}
+	listeners := []net.Listener{listener}
+	if cfg.Network.UnixSocket != "" {
+		socket, err := listenUnix(ctx, cfg.Network)
+		if err != nil {
+			return errors.Join(err, listener.Close())
+		}
+		listeners = append(listeners, socket)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	httpServer := &http.Server{
-		Handler:           service.Handler(),
+		Handler:           controller.Handler(),
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 3 * time.Second,
@@ -106,16 +148,22 @@ func serve(ctx context.Context, address string, service *server.Service, logger 
 		MaxHeaderBytes:    16 << 10,
 	}
 	var activities sync.WaitGroup
-	activities.Go(func() { service.Maintain(ctx) })
-	activities.Go(func() { service.RunWorkers(ctx) })
-	exited := make(chan error, 1)
+	for _, service := range services {
+		activities.Go(func() { service.Maintain(ctx) })
+	}
+	activities.Go(func() { controller.RunWorkers(ctx) })
+	exited := make(chan error, len(listeners))
+	for _, l := range listeners {
+		activities.Go(func() {
+			exited <- httpServer.Serve(l)
+			cancel()
+		})
+	}
 	go func() {
-		err := httpServer.Serve(listener)
-		cancel()
 		activities.Wait()
-		exited <- err
+		close(exited)
 	}()
-	logger.InfoContext(ctx, "listening", "address", listener.Addr().String(), "version", buildRevision())
+	logger.InfoContext(ctx, "listening", "address", listener.Addr().String(), "unix_socket", cfg.Network.UnixSocket, "version", buildRevision())
 
 	<-ctx.Done()
 	logger.DebugContext(ctx, "stopping HTTP server and workers")
@@ -124,14 +172,19 @@ func serve(ctx context.Context, address string, service *server.Service, logger 
 	if err := httpServer.Shutdown(shutdown); err != nil {
 		return errors.Join(err, httpServer.Close())
 	}
-	select {
-	case err := <-exited:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
+	var serveErr error
+	for {
+		select {
+		case err, ok := <-exited:
+			if !ok {
+				return serveErr
+			}
+			if !errors.Is(err, http.ErrServerClosed) {
+				serveErr = errors.Join(serveErr, err)
+			}
+		case <-shutdown.Done():
+			return errors.Join(serveErr, shutdown.Err())
 		}
-		return err
-	case <-shutdown.Done():
-		return shutdown.Err()
 	}
 }
 
@@ -147,5 +200,5 @@ func buildRevision() string {
 }
 
 var errUnexpectedArgs = errors.New("unexpected positional arguments")
-
-const requestTimeout = 15 * time.Second
+var errSocketDirectory = errors.New("Unix socket directory must be owned by the service account and not writable by group or others")
+var errSocketTraversal = errors.New("network.unix_socket_allow_others requires directory traversal for others (set RuntimeDirectoryMode=0751)")

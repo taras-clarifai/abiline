@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,31 +16,32 @@ import (
 	"gitlab.com/intmaker/abiline/pkg/db"
 )
 
-func setGitHubTarget(fields *common.LogFields, repository, kind string, number int64) {
+func (s *Service) setTargetLogAttrs(fields *common.LogFields, repository, kind string, number int64) {
 	if repository == "" || number <= 0 {
 		return
 	}
+	fields.Provider = s.cfg.providerName()
 	ref := fmt.Sprintf("%s#%d", strings.ToLower(repository), number)
 	switch kind {
 	case targetIssue:
-		fields.GitHubIssue = ref
+		fields.Issue = ref
 	case targetPull:
-		fields.GitHubPR = ref
+		fields.PullRequest = ref
 	}
 }
 
-func setTaskLogAttrs(ctx context.Context, id, originRepository, originType string, originNumber int64,
+func (s *Service) setTaskLogAttrs(ctx context.Context, id, originRepository, originType string, originNumber int64,
 	sourceRepository string, pullNumber sql.NullInt64) {
 	fields := common.LogAttrs(ctx)
 	fields.TaskID = id
-	setGitHubTarget(fields, originRepository, originType, originNumber)
+	s.setTargetLogAttrs(fields, originRepository, originType, originNumber)
 	if pullNumber.Valid {
-		setGitHubTarget(fields, sourceRepository, targetPull, pullNumber.Int64)
+		s.setTargetLogAttrs(fields, sourceRepository, targetPull, pullNumber.Int64)
 	}
 }
 
-func setStoredTaskLogAttrs(ctx context.Context, task db.Task) {
-	setTaskLogAttrs(ctx, task.ID, task.OriginRepository, task.OriginType, task.OriginNumber, task.SourceRepository, task.PullNumber)
+func (s *Service) setStoredTaskLogAttrs(ctx context.Context, task db.Task) {
+	s.setTaskLogAttrs(ctx, task.ID, task.OriginRepository, task.OriginType, task.OriginNumber, task.SourceRepository, task.PullNumber)
 }
 
 // GitHub errors include response bodies and request URLs. Keep only the diagnostic metadata.
@@ -78,15 +80,15 @@ func (s *Service) logError(ctx context.Context, message string, err error, attrs
 	default:
 		cause = err.Error()
 	}
-	s.logFailure(ctx, message, cause, response, attrs...)
+	logFailure(s.logger, ctx, message, cause, response, attrs...)
 }
 
-func (s *Service) logFailure(ctx context.Context, message, cause string, response *http.Response, attrs ...any) {
+func logFailure(logger *slog.Logger, ctx context.Context, message, cause string, response *http.Response, attrs ...any) {
 	if response != nil {
 		attrs = append(attrs, "github_status", response.StatusCode)
 		if id := response.Header.Get("X-GitHub-Request-Id"); id != "" {
 			attrs = append(attrs, "github_request_id", id)
 		}
 	}
-	s.logger.ErrorContext(ctx, message, append(attrs, "error", cause)...)
+	logger.ErrorContext(ctx, message, append(attrs, "error", cause)...)
 }

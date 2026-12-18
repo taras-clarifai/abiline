@@ -22,18 +22,22 @@ func TestLoadConfig(t *testing.T) {
 	t.Setenv("GITHUB_PAT", "dummy-github-pat")
 	t.Setenv("TASK_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString(make([]byte, 32)))
 
-	cfg, err := LoadConfig(strings.NewReader(""))
+	configs, err := LoadConfigs(strings.NewReader(""))
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg := configs[0]
 	if cfg.Address() != "127.0.0.1:8765" || cfg.MaxConcurrent != 2 || cfg.Agent.TimeoutSeconds != 3600 {
 		t.Fatalf("unexpected defaults: %s, %d, %d", cfg.Address(), cfg.MaxConcurrent, cfg.Agent.TimeoutSeconds)
 	}
-	if cfg.Server.MaxQueued != 100 {
-		t.Fatalf("default queue capacity = %d, want 100", cfg.Server.MaxQueued)
+	if cfg.MaxQueued != 100 {
+		t.Fatalf("default queue capacity = %d, want 100", cfg.MaxQueued)
 	}
 	if cfg.ControlBot != "abi" {
 		t.Fatalf("default control bot: %q", cfg.ControlBot)
+	}
+	if err := cfg.authorize("alice"); err != nil {
+		t.Fatalf("default GitHub author policy: %v", err)
 	}
 	if cfg.DatabasePath == "" || cfg.RepositoriesPath == "" || cfg.WorktreesPath == "" {
 		t.Fatal("state paths were not derived")
@@ -46,18 +50,22 @@ func TestLoadConfig(t *testing.T) {
 		t.Fatalf("model without effort configuration = %q, want OpenCode's default", got)
 	}
 
-	cfg, err = LoadConfig(strings.NewReader("agent: {effort_levels: {default: {model: provider/standard, reasoning_level: low}}}"))
+	configs, err = LoadConfigs(strings.NewReader("agent: {effort_levels: {default: {model: provider/standard, reasoning_level: low}}}"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg = configs[0]
 	for _, effort := range []string{"", "easy", "default", "hard"} {
 		if got := cfg.Agent.modelForEffort(effort); got != "provider/standard#low" {
 			t.Errorf("model for effort %q = %q, want provider/standard#low", effort, got)
 		}
 	}
 
-	cfg, err = LoadConfig(strings.NewReader(`
-server: {max_queued: 12}
+	configs, err = LoadConfigs(strings.NewReader(`
+network: {host: localhost, port: 9876}
+max_concurrent: 3
+max_queued: 12
+github: {allowed_usernames: [Alice]}
 control_bot: project-assistant
 agent:
   opencode_command: [/bin/false, "one argument", --, opencode]
@@ -80,8 +88,15 @@ task_tags:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Server.MaxQueued != 12 {
-		t.Fatalf("configured queue capacity = %d, want 12", cfg.Server.MaxQueued)
+	cfg = configs[0]
+	if cfg.Address() != "127.0.0.1:9876" || cfg.MaxConcurrent != 3 {
+		t.Fatalf("unexpected address or concurrency: %s, %d", cfg.Address(), cfg.MaxConcurrent)
+	}
+	if cfg.MaxQueued != 12 {
+		t.Fatalf("configured queue capacity = %d, want 12", cfg.MaxQueued)
+	}
+	if cfg.authorize("alice") != nil || !errors.Is(cfg.authorize("bob"), errNotAllowed) {
+		t.Fatal("GitHub allowlist was not enforced")
 	}
 	if cfg.ControlBot != "project-assistant" {
 		t.Fatalf("configured control bot: %q", cfg.ControlBot)
@@ -101,7 +116,14 @@ task_tags:
 	}
 
 	for _, input := range []string{
-		"server: {host: 0.0.0.0}",
+		"allowed_usernames: [alice]",
+		"github: {allowed_usernames: [user.name]}",
+		"server: {port: 8765}",
+		"network: {host: 0.0.0.0}",
+		"network: {unix_socket: relative.sock}",
+		"network: {unix_socket: /}",
+		"network: {unix_socket_allow_others: true}",
+		"network: {max_queued: 12}",
 		"control_bot: '@abi'",
 		"agent: {issue_prompt: '{{'}",
 		"agent: {command: [opencode]}",
@@ -137,18 +159,18 @@ task_tags:
 		"environment: {reserved_prefixes: [BOX_]}\nagent: {passthrough_environment: [BOX_CONFIG]}",
 		"agent: {passthrough_environment: [ABI_AGENT_API_KEY]}",
 		"max_concurrent: 0",
-		"server: {max_queued: 0}",
-		"server: {max_queued: -1}",
+		"max_queued: 0",
+		"max_queued: -1",
 		"unknown_field: true",
 		"---\n{}\n---\n{}",
 	} {
-		if _, err := LoadConfig(strings.NewReader(input)); err == nil {
+		if _, err := LoadConfigs(strings.NewReader(input)); err == nil {
 			t.Errorf("accepted invalid config %q", input)
 		}
 	}
 
 	t.Setenv("STATE_DIRECTORY", "")
-	if _, err := LoadConfig(nil); err == nil {
+	if _, err := LoadConfigs(nil); err == nil {
 		t.Fatal("accepted missing persistent root")
 	}
 	publicRoot := filepath.Join(t.TempDir(), "state")
@@ -156,27 +178,27 @@ task_tags:
 		t.Fatal(err)
 	}
 	t.Setenv("STATE_DIRECTORY", publicRoot)
-	if _, err := LoadConfig(nil); !errors.Is(err, errUnsafeRoot) {
+	if _, err := LoadConfigs(nil); !errors.Is(err, errUnsafeRoot) {
 		t.Fatalf("expected unsafe root error, got %v", err)
 	}
 	t.Setenv("STATE_DIRECTORY", filepath.Join(t.TempDir(), "state"))
 	t.Setenv("TASK_ENCRYPTION_KEY", "dummy-invalid-encryption-key")
-	if _, err := LoadConfig(nil); err == nil || strings.Contains(err.Error(), "dummy-invalid-encryption-key") {
+	if _, err := LoadConfigs(nil); err == nil || strings.Contains(err.Error(), "dummy-invalid-encryption-key") {
 		t.Fatal("expected a redacted key validation error")
 	}
 }
 
 func TestConfigYAMLDiagnostics(t *testing.T) {
 	for input, want := range map[string]string{
-		"server:\n  port: 80: 90":          "line 2: mapping values are not allowed",
-		"agent:\n  command: [opencode]":    "line 2: field command not found",
-		"server:\n  port: 80\n  port: 81":  `line 3: mapping key "port" already defined at line 2`,
-		"server:\n  port: secret":          "line 2: cannot unmarshal !!str into int",
-		"server:\n  port: !!int secret":    "cannot decode !!str as a !!int",
-		"---\n{}\n---\n{}":                 "line 3: unexpected second YAML document",
-		"{}\n---\nserver:\n  port: 80: 90": "line 4: mapping values are not allowed",
+		"network:\n  port: 80: 90":          "line 2: mapping values are not allowed",
+		"agent:\n  command: [opencode]":     "line 2: field command not found",
+		"network:\n  port: 80\n  port: 81":  `line 3: mapping key "port" already defined at line 2`,
+		"network:\n  port: secret":          "line 2: cannot unmarshal !!str into int",
+		"network:\n  port: !!int secret":    "cannot decode !!str as a !!int",
+		"---\n{}\n---\n{}":                  "line 3: unexpected second YAML document",
+		"{}\n---\nnetwork:\n  port: 80: 90": "line 4: mapping values are not allowed",
 	} {
-		_, err := LoadConfig(strings.NewReader(input))
+		_, err := LoadConfigs(strings.NewReader(input))
 		if !errors.Is(err, errInvalidYAML) || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "secret") {
 			t.Errorf("config %q: expected %q without scalar values, got %v", input, want, err)
 		}

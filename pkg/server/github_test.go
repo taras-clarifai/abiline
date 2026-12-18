@@ -12,12 +12,46 @@ import (
 	"time"
 
 	"github.com/google/go-github/v93/github"
+	"gitlab.com/intmaker/abiline/pkg/common"
 )
 
 type githubTestTransport func(*http.Request) (*http.Response, error)
 
 func (transport githubTestTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	return transport(request)
+}
+
+func TestGitHubPullRetryClassification(t *testing.T) {
+	for _, tt := range []struct {
+		status            int
+		rateLimited, want bool
+	}{
+		{404, false, false},
+		{403, false, false},
+		{403, true, true},
+		{429, false, true},
+		{503, false, true},
+	} {
+		transport := githubTestTransport(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			if tt.rateLimited {
+				rec.Header().Set("X-RateLimit-Remaining", "0")
+			}
+			rec.WriteHeader(tt.status)
+			fmt.Fprint(rec, `{"message":"unavailable"}`)
+			res := rec.Result()
+			res.Request = req
+			return res, nil
+		})
+		host, err := newGitHubHost(&Config{}, slog.New(slog.DiscardHandler), github.WithTransport(transport))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = host.getPull(t.Context(), "owner/backend", 12)
+		if err == nil || host.retryable(err) != tt.want {
+			t.Errorf("HTTP %d (rate limited %t): expected retry=%t, got %v", tt.status, tt.rateLimited, tt.want, err)
+		}
+	}
 }
 
 func TestInvalidGitHubResponse(t *testing.T) {
@@ -30,7 +64,7 @@ func TestInvalidGitHubResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := &Service{
+	service := &githubHost{
 		github: client,
 		logger: slog.New(slog.DiscardHandler),
 	}
@@ -62,7 +96,7 @@ func TestVerifyWritableHeadBoundsGitHubBranchRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := &Service{
+	service := &githubHost{
 		github: client,
 		logger: slog.New(slog.DiscardHandler),
 	}
@@ -96,11 +130,14 @@ func TestApplyLabelEscapesLabelNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := &Service{
+	service := &githubHost{
 		cfg:    &Config{Agent: AgentConfig{Name: "build#1"}},
 		github: client,
 	}
-	if err := service.applyLabel(t.Context(), "owner/backend", 1, "build#1: finished"); err != nil {
+	if err := service.applyLabel(t.Context(), common.Target{
+		Repository: "owner/backend",
+		Number:     1,
+	}, "build#1: finished"); err != nil {
 		t.Fatal(err)
 	}
 	if !lookedUp.Load() || !removed.Load() {

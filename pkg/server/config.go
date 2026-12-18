@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -8,8 +9,10 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,9 +33,10 @@ const (
 
 var (
 	errInvalidYAML     = errors.New("invalid YAML configuration")
-	errInvalidAddress  = errors.New("server requires a loopback host and a valid port")
+	errInvalidAddress  = errors.New("network.host must be a loopback address and network.port must be between 0 and 65535")
+	errUnixSocket      = errors.New("network.unix_socket must be an absolute socket path")
 	errInvalidLimit    = errors.New("concurrency, timeouts and TTL must be positive and within range")
-	errInvalidQueue    = errors.New("server.max_queued must be positive")
+	errInvalidQueue    = errors.New("max_queued must be positive")
 	errInvalidAgent    = errors.New("agent.name is required")
 	errEffortLevels    = errors.New("agent.effort_levels accepts default, easy and hard entries with a model and optional reasoning_level, both without spaces or #")
 	errDefaultEffort   = errors.New("agent.effort_levels.default is required when configuring effort levels")
@@ -42,36 +46,43 @@ var (
 	errHookCommand     = errors.New("invalid or unavailable hooks.command")
 	errTaskTag         = errors.New("task_tags requires valid tag names and executable setup or cleanup commands")
 	errTagUnavailable  = errors.New("configured commands for the reserved task tag are unavailable")
-	errTagRepositories = errors.New("task tag repositories must be a nonempty list of GitHub owner/repo names")
+	errTagRepositories = errors.New("task tag repositories must be a nonempty list of valid repositories")
 	errTagNotAllowed   = errors.New("task tag is not allowed for this source repository")
 	errIssuePrompt     = errors.New("invalid agent.issue_prompt template")
 	errPRPrompt        = errors.New("invalid agent.pr_prompt template")
 	errMissingAPIKey   = errors.New("ABI_AGENT_API_KEY is required")
+	errSharedToken     = errors.New("ABI_AGENT_API_KEY must be different from the repository token")
 	errMissingPAT      = errors.New("GITHUB_PAT is required")
 	errInvalidKey      = errors.New("TASK_ENCRYPTION_KEY must be an independent 32-byte key encoded in base64")
 	errMissingRoot     = errors.New("an absolute persistent root_directory or STATE_DIRECTORY is required")
 	errUnsafeRoot      = errors.New("the state directory must be owned by the service account and private")
 	errWorktrees       = errors.New("workspace.worktrees_directory must be a separate, absolute, symlink-free directory owned by the service account with mode 0700 or 0711")
-	errInvalidLogin    = errors.New("allowed_usernames must contain only GitHub usernames")
+	errInvalidLogin    = errors.New("allowed_usernames contains an invalid username")
+	errProviderTokens  = errors.New("GITHUB_PAT and GITLAB_TOKEN must be different")
+	errTagProvider     = errors.New("prefix task tag repositories with github: or gitlab: when both providers are configured")
+	errGitLabConfig    = errors.New("gitlab requires an HTTPS URL, allowed_groups and allowed_usernames")
+	errGitLabToken     = errors.New("GITLAB_TOKEN is required")
 	errPassthrough     = errors.New("agent.passthrough_environment contains an invalid or reserved name")
 	errReservedPrefix  = errors.New("environment.reserved_prefixes contains an invalid prefix")
 	errPublishableName = errors.New("environment.publishable_names must contain only valid setup variable names")
 )
 
 type Config struct {
-	Server        ServerConfig             `yaml:"server"`
+	GitHub        *GitHubConfig            `yaml:"github"`
+	GitLab        *GitLabConfig            `yaml:"gitlab"`
+	Network       NetworkConfig            `yaml:"network"`
 	MaxConcurrent int                      `yaml:"max_concurrent"`
+	MaxQueued     int                      `yaml:"max_queued"`
 	Agent         AgentConfig              `yaml:"agent"`
 	Workspace     WorkspaceConfig          `yaml:"workspace"`
 	RootDirectory string                   `yaml:"root_directory"`
 	Environment   EnvironmentConfig        `yaml:"environment"`
 	Hooks         HooksConfig              `yaml:"hooks"`
 	TaskTags      map[string]TaskTagConfig `yaml:"task_tags"`
-	AllowedUsers  []string                 `yaml:"allowed_usernames"`
 	ControlBot    string                   `yaml:"control_bot"`
 
 	APIKey           string             `yaml:"-"`
-	GitHubPAT        string             `yaml:"-"`
+	GitToken         string             `yaml:"-"`
 	EncryptionKey    []byte             `yaml:"-"`
 	DatabasePath     string             `yaml:"-"`
 	RepositoriesPath string             `yaml:"-"`
@@ -80,10 +91,72 @@ type Config struct {
 	PRTemplate       *template.Template `yaml:"-"`
 }
 
-type ServerConfig struct {
-	Host      string `yaml:"host"`
-	Port      int    `yaml:"port"`
-	MaxQueued int    `yaml:"max_queued"`
+type GitHubConfig struct {
+	AllowedUsers []string `yaml:"allowed_usernames"`
+}
+
+type GitLabConfig struct {
+	URL           string   `yaml:"url"`
+	AllowedUsers  []string `yaml:"allowed_usernames"`
+	AllowedGroups []string `yaml:"allowed_groups"`
+	Submodules    bool     `yaml:"submodules"`
+}
+
+func (c *Config) allowedUsers() []string {
+	if c.GitLab != nil {
+		return c.GitLab.AllowedUsers
+	}
+	if c.GitHub != nil {
+		return c.GitHub.AllowedUsers
+	}
+	return nil
+}
+
+var gitLabName = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
+
+func (g *GitLabConfig) validate() error {
+	if g.URL == "" {
+		g.URL = "https://gitlab.com"
+	}
+	g.URL = strings.TrimRight(g.URL, "/")
+	u, err := url.Parse(g.URL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(g.URL, "#?% \t") || len(g.AllowedGroups) == 0 {
+		return errGitLabConfig
+	}
+	for i, group := range g.AllowedGroups {
+		if !validGitLabPath(group) {
+			return errGitLabConfig
+		}
+		g.AllowedGroups[i] = strings.ToLower(group)
+	}
+	return nil
+}
+
+func validGitLabPath(path string) bool {
+	for part := range strings.SplitSeq(path, "/") {
+		if !gitLabName.MatchString(part) || strings.Contains(part, "..") || strings.HasSuffix(part, ".") {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Config) validRepository(repo string) bool {
+	if c.GitLab == nil {
+		return common.ValidateGitHubRepository(repo)
+	}
+	repo = strings.ToLower(repo)
+	return validGitLabPath(repo) && slices.ContainsFunc(c.GitLab.AllowedGroups, func(group string) bool {
+		return strings.HasPrefix(repo, group+"/")
+	})
+}
+
+type NetworkConfig struct {
+	Host                  string `yaml:"host"`
+	Port                  int    `yaml:"port"`
+	UnixSocket            string `yaml:"unix_socket"`
+	UnixSocketAllowOthers bool   `yaml:"unix_socket_allow_others"`
 }
 
 type AgentConfig struct {
@@ -160,7 +233,7 @@ type TaskTagConfig struct {
 	Cleanup      []string `yaml:"cleanup"`
 }
 
-func (tag TaskTagConfig) validate(name string) error {
+func (tag TaskTagConfig) validate(name string, configs []*Config) error {
 	if !common.ValidateTaskTag(name) || tag.Setup == nil && tag.Cleanup == nil {
 		return errTaskTag
 	}
@@ -173,7 +246,16 @@ func (tag TaskTagConfig) validate(name string) error {
 		return errTagRepositories
 	}
 	for _, repo := range tag.Repositories {
-		if !common.ValidateGitHubRepository(repo) {
+		provider, path, qualified := strings.Cut(repo, ":")
+		if !qualified {
+			if len(configs) > 1 {
+				return errTagProvider
+			}
+			provider, path = configs[0].providerName(), repo
+		}
+		if !slices.ContainsFunc(configs, func(c *Config) bool {
+			return c.providerName() == provider && c.validRepository(path)
+		}) {
 			return errTagRepositories
 		}
 	}
@@ -189,6 +271,9 @@ func (c *Config) taskTag(name, repository string) (TaskTagConfig, error) {
 		return TaskTagConfig{}, errTagUnavailable
 	}
 	if tag.Repositories != nil && !slices.ContainsFunc(tag.Repositories, func(allowed string) bool {
+		if provider, path, ok := strings.Cut(allowed, ":"); ok {
+			return provider == c.providerName() && strings.EqualFold(path, repository)
+		}
 		return strings.EqualFold(allowed, repository)
 	}) {
 		return TaskTagConfig{}, errTagNotAllowed
@@ -196,14 +281,31 @@ func (c *Config) taskTag(name, repository string) (TaskTagConfig, error) {
 	return tag, nil
 }
 
+func (c *Config) providerName() string {
+	if c.GitLab != nil {
+		return "gitlab"
+	}
+	return "github"
+}
+
+func (c *Config) providers() []*Config {
+	if c.GitLab == nil || c.GitHub == nil {
+		return []*Config{c}
+	}
+	gh, gl := *c, *c
+	gh.GitLab = nil
+	gl.GitHub = nil
+	return []*Config{&gh, &gl}
+}
+
 func decodeConfig(input io.Reader) (*Config, error) {
 	cfg := Config{
-		Server: ServerConfig{
-			Host:      "127.0.0.1",
-			Port:      8765,
-			MaxQueued: defaultMaxQueued,
+		Network: NetworkConfig{
+			Host: "127.0.0.1",
+			Port: 8765,
 		},
 		MaxConcurrent: 2,
+		MaxQueued:     defaultMaxQueued,
 		ControlBot:    mention.DefaultBot,
 		Agent: AgentConfig{
 			Name:            "abiline",
@@ -258,100 +360,136 @@ func configYAMLError(err error) error {
 	return fmt.Errorf("%w: %s", errInvalidYAML, strings.Join(details, "; "))
 }
 
-func LoadConfig(input io.Reader) (*Config, error) {
+func LoadConfigs(input io.Reader) ([]*Config, error) {
 	cfg, err := decodeConfig(input)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Server.Host == "localhost" {
-		cfg.Server.Host = "127.0.0.1"
+	if err := cfg.prepareShared(); err != nil {
+		return nil, err
 	}
-	host, err := netip.ParseAddr(cfg.Server.Host)
-	if err != nil || !host.Unmap().IsLoopback() || host.Zone() != "" || cfg.Server.Port < 0 || cfg.Server.Port > 65535 {
-		return nil, errInvalidAddress
+	configs := cfg.providers()
+	for _, c := range configs {
+		if err := c.prepareProvider(); err != nil {
+			return nil, err
+		}
 	}
-	if cfg.Server.MaxQueued < 1 {
-		return nil, errInvalidQueue
+	if len(configs) == 2 && configs[0].GitToken == configs[1].GitToken {
+		return nil, errProviderTokens
+	}
+	for name, tag := range cfg.TaskTags {
+		if err := tag.validate(name, configs); err != nil {
+			return nil, err
+		}
+	}
+	return configs, nil
+}
+
+func (cfg *Config) prepareShared() error {
+	if cfg.Network.Host == "localhost" {
+		cfg.Network.Host = "127.0.0.1"
+	}
+	host, err := netip.ParseAddr(cfg.Network.Host)
+	if err != nil || !host.Unmap().IsLoopback() || host.Zone() != "" || cfg.Network.Port < 0 || cfg.Network.Port > 65535 {
+		return errInvalidAddress
+	}
+	if (cfg.Network.UnixSocket != "" || cfg.Network.UnixSocketAllowOthers) && !common.ValidateUnixSocketPath(cfg.Network.UnixSocket) {
+		return errUnixSocket
+	}
+	if cfg.MaxQueued < 1 {
+		return errInvalidQueue
 	}
 	if cfg.MaxConcurrent < 1 || !validSeconds(cfg.Agent.TimeoutSeconds) ||
 		!validSeconds(cfg.Hooks.TimeoutSeconds) || !validSeconds(cfg.Environment.TTLSeconds) {
-		return nil, errInvalidLimit
+		return errInvalidLimit
 	}
 	if strings.TrimSpace(cfg.Agent.Name) == "" {
-		return nil, errInvalidAgent
+		return errInvalidAgent
 	}
 	for effort, level := range cfg.Agent.EffortLevels {
 		const invalidChars = "# \t\r\n\x00"
 		if !common.ValidateEffort(effort) || level.Model == "" ||
 			strings.ContainsAny(level.Model, invalidChars) || strings.ContainsAny(level.ReasoningLevel, invalidChars) {
-			return nil, errEffortLevels
+			return errEffortLevels
 		}
 	}
 	if _, ok := cfg.Agent.EffortLevels[common.DefaultEffort]; !ok && len(cfg.Agent.EffortLevels) != 0 {
-		return nil, errDefaultEffort
+		return errDefaultEffort
 	}
 	if !mention.ValidBot(cfg.ControlBot) {
-		return nil, errInvalidBot
+		return errInvalidBot
 	}
 	if !runner.ResolveCommand(cfg.Agent.OpenCodeCommand) {
-		return nil, errOpenCodeCommand
+		return errOpenCodeCommand
 	}
 	if !runner.ResolveCommand(cfg.Workspace.GitCommand) {
-		return nil, errGitCommand
+		return errGitCommand
 	}
 	if !runner.ResolveCommand(cfg.Hooks.Command) {
-		return nil, errHookCommand
+		return errHookCommand
 	}
-	for name, tag := range cfg.TaskTags {
-		if err := tag.validate(name); err != nil {
-			return nil, err
-		}
-	}
-	for _, login := range cfg.AllowedUsers {
-		if !common.ValidateGitHubLogin(login) {
-			return nil, errInvalidLogin
+	if cfg.GitLab != nil {
+		if err := cfg.GitLab.validate(); err != nil || len(cfg.GitLab.AllowedUsers) == 0 || strings.Contains(cfg.Agent.Name, ",") {
+			return errGitLabConfig
 		}
 	}
 	for _, prefix := range cfg.Environment.ReservedPrefixes {
 		if !common.ValidateEnvironmentName(prefix) {
-			return nil, errReservedPrefix
+			return errReservedPrefix
 		}
 	}
 	for _, name := range cfg.Agent.PassthroughEnvironment {
 		if !common.ValidateEnvironmentName(name) || cfg.Environment.reserved(name) {
-			return nil, errPassthrough
+			return errPassthrough
 		}
 	}
 	for _, name := range cfg.Environment.PublishableNames {
 		if !cfg.validSetupName(name) {
-			return nil, errPublishableName
+			return errPublishableName
 		}
 	}
 	cfg.IssueTemplate, err = template.New("issue").Parse(cfg.Agent.IssuePrompt)
 	if err != nil {
-		return nil, errIssuePrompt
+		return errIssuePrompt
 	}
 	cfg.PRTemplate, err = template.New("pr").Parse(cfg.Agent.PRPrompt)
 	if err != nil {
-		return nil, errPRPrompt
-	}
-	if err := cfg.loadSecrets(); err != nil {
-		return nil, err
+		return errPRPrompt
 	}
 	if cfg.RootDirectory == "" {
 		cfg.RootDirectory = os.Getenv("STATE_DIRECTORY")
 	}
 	if !filepath.IsAbs(cfg.RootDirectory) || filepath.Clean(cfg.RootDirectory) == "/" {
-		return nil, errMissingRoot
+		return errMissingRoot
 	}
-	if err := cfg.prepareState(); err != nil {
-		return nil, err
+	return nil
+}
+
+func (c *Config) prepareProvider() error {
+	validLogin := common.ValidateGitHubLogin
+	if c.GitLab != nil {
+		validLogin = gitLabName.MatchString
 	}
-	return cfg, nil
+	for _, login := range c.allowedUsers() {
+		if !validLogin(login) {
+			return errInvalidLogin
+		}
+	}
+	if err := c.loadSecrets(); err != nil {
+		return err
+	}
+	return c.prepareState()
 }
 
 func (c *Config) Address() string {
-	return net.JoinHostPort(c.Server.Host, strconv.Itoa(c.Server.Port))
+	return net.JoinHostPort(c.Network.Host, strconv.Itoa(c.Network.Port))
+}
+
+func (c *Config) gitBase() string {
+	if c.GitLab != nil {
+		return c.GitLab.URL
+	}
+	return "https://github.com"
 }
 
 func (c *Config) loadSecrets() error {
@@ -359,14 +497,21 @@ func (c *Config) loadSecrets() error {
 	if strings.TrimSpace(c.APIKey) == "" {
 		return errMissingAPIKey
 	}
-	c.GitHubPAT = os.Getenv("GITHUB_PAT")
-	if strings.TrimSpace(c.GitHubPAT) == "" {
-		return errMissingPAT
+	token, missing := "GITHUB_PAT", errMissingPAT
+	if c.GitLab != nil {
+		token, missing = "GITLAB_TOKEN", errGitLabToken
+	}
+	c.GitToken = os.Getenv(token)
+	if strings.TrimSpace(c.GitToken) == "" {
+		return missing
+	}
+	if c.GitToken == c.APIKey {
+		return errSharedToken
 	}
 	raw := os.Getenv("TASK_ENCRYPTION_KEY")
 	key, err := base64.StdEncoding.Strict().DecodeString(raw)
-	if err != nil || len(key) != 32 || raw == c.APIKey || raw == c.GitHubPAT ||
-		string(key) == c.APIKey || string(key) == c.GitHubPAT {
+	if err != nil || len(key) != 32 || raw == c.APIKey || raw == c.GitToken ||
+		string(key) == c.APIKey || string(key) == c.GitToken {
 		return errInvalidKey
 	}
 	c.EncryptionKey = key
@@ -387,6 +532,10 @@ func (c *Config) prepareState() error {
 	}
 	c.RootDirectory = root
 	c.DatabasePath = filepath.Join(root, "abiline.sqlite")
+	if c.GitLab != nil {
+		// Never resume queued work against a different host.
+		c.DatabasePath = filepath.Join(root, fmt.Sprintf("gitlab-%.8x.sqlite", sha256.Sum256([]byte(c.GitLab.URL))))
+	}
 	c.RepositoriesPath = filepath.Join(root, "repositories")
 	c.WorktreesPath = filepath.Join(root, "worktrees")
 	if dir := c.Workspace.WorktreesDirectory; dir != "" {

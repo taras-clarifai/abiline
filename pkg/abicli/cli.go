@@ -19,13 +19,15 @@ func Run(ctx context.Context, args []string, log io.Writer) error {
 
 func run(ctx context.Context, args []string, log io.Writer, gh *github.Client) error {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
-		fmt.Fprintln(log, "Usage: abi-cli <init|submit|finalize> [options]")
+		fmt.Fprintln(log, "Usage: abi-cli <init|submit|finalize|gitlab> [options]")
 		return nil
 	}
 	if len(args) == 0 {
 		return errUsage
 	}
 	switch args[0] {
+	case "gitlab":
+		return dispatchGitLab(ctx, args[1:], log)
 	case "init":
 		return initialize(ctx, args[1:], log, gh)
 	case "submit":

@@ -1,14 +1,10 @@
 # Server installation
 
-Run a single [abiline.service](abiline.service) on Linux. Production deployments require the supplied systemd unit for restart recovery. The server owns the GitHub write token, task queue and workspaces. OpenCode uses a persistent [jai](https://jai.scs.stanford.edu/) home for its provider login and conversations.
-
-Run the commands from the Abiline checkout in one Bash shell with `sudo`. To try an existing OpenCode profile or test without a GitHub token, see [local testing](testing.md).
+Install one [systemd service](abiline.service) for [GitHub](github.md), [GitLab](gitlab.md) or [both](#github-and-gitlab-on-one-server). Run the commands from the Abiline checkout in one Bash shell with `sudo`. To try OpenCode first, see [local testing](testing.md).
 
 ## 1. Build and create the account
 
-Use Linux with systemd 248+, cgroup v2, local storage with id-mapped mounts, Make, Go 1.26, Git, curl, tar and OpenSSL. Install [jai](https://jai.scs.stanford.edu/install.html) system-wide with its setuid launcher and dedicated `jai` user. This setup was tested on Ubuntu 24.04 with systemd 255 and jai 0.3.
-
-To cross-compile both binaries, use `make build GOOS=linux GOARCH=arm64` for 64-bit ARM or `make build GOOS=linux GOARCH=arm GOARM=7` for 32-bit ARMv7. Copy the binaries from `bin/` to the target machine before installing them. Use `abiline -version` to print the build's Git commit.
+Use Linux with systemd 248+, cgroup v2, local storage with id-mapped mounts, Make, Go 1.26, Git, curl, tar and OpenSSL. Install [jai](https://jai.scs.stanford.edu/install.html) system-wide with its setuid launcher and dedicated `jai` user.
 
 ```sh
 stat -fc %T /sys/fs/cgroup   # expect cgroup2fs
@@ -22,13 +18,13 @@ sudo install -d -o abiline -g abiline -m 0711 /var/lib/abiline-worktrees
 sudo install -d -o root -g abiline -m 0750 /etc/abiline
 ```
 
-`abiline` is a regular user with a locked password and home `/home/abiline`. Expect `Linger=yes` and `RuntimePath=/run/user/<uid>`. Lingering provides this mount point for jai without an interactive login. The unit checks it before starting the controller and retries after five seconds if it is missing. Start with fresh state for this pre-release.
+Check for `Linger=yes` and `RuntimePath=/run/user/<uid>`. Keep `/var/lib/abiline` private (`0700`). Use a separate worktree parent (`0711`) so jai can enter each checkout.
 
-The unit creates `/var/lib/abiline` (0700) for `abiline.sqlite` and private Git repositories. The example puts worktrees outside that directory. Strict jai changes UID before entering a checkout, so it needs to traverse the separate parent (0711) without listing it. Each task directory stays private (0700).
+For ARM, replace `make build` with `make build GOOS=linux GOARCH=arm64` or `make build GOOS=linux GOARCH=arm GOARM=7`. Copy the binaries from `bin/` to the target host. Check the installed revision with `abiline -version`.
 
 ## 2. Install OpenCode inside jai
 
-Initialize the service user's profiles. Disable the optional interactive `.jairc` loader on this fresh account. The [OpenCode profile](opencode.conf) puts the private installer directory first on `PATH`. Git, hooks and tag commands use `default.conf` with separate jail names and homes.
+Initialize the new account, disable the interactive `.jairc` loader and install the [OpenCode profile](opencode.conf):
 
 ```sh
 as_abiline() (
@@ -43,9 +39,7 @@ agent bash -o pipefail -ec 'curl -fsSL https://opencode.ai/v2/install | bash -s 
 agent sh -ec 'command -v opencode; opencode --version'
 ```
 
-Expect `/home/abiline/.opencode/bin/opencode` inside jai and `opencode v2.5.1`. The `agent` helper uses `-D` to keep the checkout out of the jail during installation and login.
-
-Sign in and check model access **inside the same jail the service will use**. Skip the login command if your provider does not require it.
+Expect `/home/abiline/.opencode/bin/opencode` and `opencode v2.5.1`. Sign in **inside the service jail**. Skip login if your provider does not require it.
 
 ```sh
 agent opencode auth login --standalone
@@ -53,17 +47,17 @@ agent opencode auth list --standalone
 agent opencode models --standalone
 ```
 
-Choose a model available to that account and run the [standalone probe](testing.md#test-with-your-existing-opencode-profile) before enabling the service. A login in your host shell does not sign in the service jail. Preserve `/home/abiline/.jai/opencode.home` across upgrades. Abiline stores the session IDs, but OpenCode v2 keeps the provider login and conversations in its own database inside that home.
+Check your model with the [standalone probe](testing.md#probe-the-model). Preserve `/home/abiline/.jai/opencode.home` across upgrades to keep the login and conversations.
 
 ### Optional: Add OpenCode skills inside jai
 
-Clone [addyosmani/agent-skills](https://github.com/addyosmani/agent-skills) once on the host. The `agent` helper copies the selected files into the jail's persistent home over stdin. The jail needs no access to the clone.
+Clone [agent-skills](https://github.com/addyosmani/agent-skills) on the host:
 
 ```sh
 git clone https://github.com/addyosmani/agent-skills.git "$HOME/agent-skills"
 ```
 
-Choose the [skill directories](https://github.com/addyosmani/agent-skills/tree/0.6.19/skills) after `--` or use `skills/` for the full set. Each install replaces `~/.config/opencode/skills/addyosmani/` inside jai, including any local edits there. Keep your own skills alongside that directory.
+Choose [skill directories](https://github.com/addyosmani/agent-skills/tree/0.6.19/skills) after `--` or use `skills/` for all. Each install replaces `~/.config/opencode/skills/addyosmani/` inside jai. Keep local skills outside that directory.
 
 ```bash
 (
@@ -83,13 +77,13 @@ Choose the [skill directories](https://github.com/addyosmani/agent-skills/tree/0
 )
 ```
 
-Look for `code-review-and-quality` and `test-driven-development` in the log. [OpenCode discovers these skills](https://opencode.ai/docs/skills) for every Abiline task and loads their instructions on demand. For example, comment `@abi Use the code-review-and-quality skill to review this PR.` For recurring requests, describe when to use each skill in your repository's `AGENTS.md`.
+Look for `code-review-and-quality` and `test-driven-development` in the log. Request a [skill](https://opencode.ai/docs/skills) by name in a comment or in the repository's `AGENTS.md`.
 
-**To update**, run `git -C "$HOME/agent-skills" fetch --tags origin`, review the [new tag](https://github.com/addyosmani/agent-skills/tags) and rerun the install block with `0.6.19` replaced by that tag. `git archive` reads the tag directly, so you do not need to switch branches. Reinstalling removes obsolete files and any skills you omit from the selection.
+To update, run `git -C "$HOME/agent-skills" fetch --tags origin`, review the [new tag](https://github.com/addyosmani/agent-skills/tags) and rerun the install block with that tag.
 
 ### Optional: Install RTK inside jai
 
-[RTK](https://github.com/rtk-ai/rtk) shortens the output of supported shell commands before OpenCode reads it. Use the `agent` helper above to install RTK alongside OpenCode on the jail's `PATH` and enable its plugin for all tasks. Both tools use the private `opencode.home` and need no extra jai directory grants.
+To shorten shell command output, install [RTK](https://github.com/rtk-ai/rtk) in the OpenCode jail:
 
 ```sh
 agent bash -o pipefail -ec '
@@ -101,54 +95,90 @@ agent rtk init -g --opencode --hook-only --no-patch
 agent rtk hook opencode --agent build 'git status'
 ```
 
-Expect `rtk 1.3.0` and `{"command":"rtk git status"}`. The last command checks the rewrite without running Git. OpenCode loads `~/.config/opencode/plugins/rtk.ts` automatically on the next run. Skip the installer's manual Claude Code step. After a task runs supported shell commands, check `agent rtk gain --history` for recent rewrites and estimated token savings.
+Expect `rtk 1.3.0` and `{"command":"rtk git status"}`. Skip the installer's Claude Code step. After a task, check `agent rtk gain --history`.
 
 ## 3. Configure the server
 
+**Upgrading:** Keep your existing files and keys. Rename `server:` to `network:` and move `max_queued` to the top level beside `max_concurrent`. Keep `host`, `port` and any Unix socket settings under `network:`. The service rejects the old layout.
+
+**New installation only:** Copy the [example configuration](abiline.yaml) and generate two independent keys:
+
 ```sh
 sudo install -o root -g abiline -m 0640 docs/abiline.yaml /etc/abiline/abiline.yaml
-sudoedit /etc/abiline/abiline.yaml
-```
-
-In the [annotated YAML](abiline.yaml):
-
-- Replace `your-github-login` in `allowed_usernames` with the GitHub accounts allowed to request work. The server checks authors across all repositories, ignoring case. An empty or omitted list allows any verified author.
-- Set `agent.effort_levels.default.model` to the model you selected, or omit `effort_levels` to let OpenCode choose. Optionally set [models and reasoning by effort level](#effort-levels).
-- Keep `JAI_` reserved and the strict launchers in place. Do not grant the jails access to the state root, worktree parent or other homes. Strict mode does not restrict networking.
-- Configure [task tags](#task-tags) for projects that need setup or cleanup. Untagged tasks run neither command.
-
-Authenticated API requests share a server-wide limit of one request per second with a burst of five. Failed authentication and unmatched routes share a separate limit of the same size. Requests above their limit receive HTTP 429; `abi-cli` retries them automatically.
-
-`server.max_queued` caps executions waiting to start across all tasks and defaults to 100. Running executions do not count toward this limit. A full queue rejects new task reservations and submissions (including restart requests that would queue a replacement) with HTTP 409 and `task queue is full`. Replaying an accepted submission still returns its original receipt.
-
-For hooks, install each script with `sudo install -o root -g abiline -m 0640 before-run.sh /etc/abiline/` (adjust the filename for each phase) and enable the matching YAML paths. The controller reads the files and passes them on stdin. The scripts need no executable bit or jail access to `/etc/abiline`.
-
-Create a fine-grained GitHub personal access token (PAT) for the selected repositories under one owner. Grant **Contents**, **Issues** and **Pull requests** read/write and **Metadata** read. Use a separate automation account so you can review its PRs.
-
-Leave **Workflows** disabled unless you want Abiline to publish changes to `.github/workflows/`. For those changes, also grant **Workflows: Read and write** on the server PAT. **Actions** write access is not required. The GitHub Actions runner token does not push commits.
-
-Generate the two independent keys **once** and fill in `GITHUB_PAT` in the editor:
-
-```sh
 sudo sh -euC <<'SH'
 umask 077
 api=$(openssl rand -hex 32)
 key=$(openssl rand -base64 32)
 cat > /etc/abiline/credentials.env <<EOF
-# Shared bearer key: copy only this value to the protected GitHub environment's ABI_AGENT_API_KEY secret.
+# Share only this bearer key with the trusted CI runners.
 ABI_AGENT_API_KEY=$api
 # Independent 32-byte key: back up separately from SQLite to recover saved tasks.
 TASK_ENCRYPTION_KEY=$key
-# Controller-only fine-grained token for GitHub API calls and Git transport.
+# Server only. Omit unused providers.
 GITHUB_PAT=
+GITLAB_TOKEN=
 EOF
 SH
-sudoedit /etc/abiline/credentials.env
 ```
+
+Run `sudoedit /etc/abiline/abiline.yaml /etc/abiline/credentials.env`:
+
+1. Configure the token and allowed users for [GitHub](github.md#1-configure-the-server), [GitLab](gitlab.md#server) or [both](#github-and-gitlab-on-one-server). Remove unused provider blocks. With neither block, GitHub is enabled by default.
+2. Set `agent.effort_levels.default.model` to your tested model, or omit `effort_levels` to let OpenCode choose. See [effort levels](#effort-levels).
+3. Keep the strict jai launchers and the `JAI_` reserved prefix. Do not grant jails access to the state directory, worktree parent or other homes. Strict mode does not restrict networking.
+4. Set `max_concurrent` for running requests (default `2`) and `max_queued` for waiting requests (default `100`). A full queue rejects new work with `409`. Retry once space is available. For rate limits (`429`), `abi-cli` retries up to five times.
+
+Back up `TASK_ENCRYPTION_KEY` separately from the state directory. Share only `ABI_AGENT_API_KEY` with trusted runners.
+
+### GitHub and GitLab on one server
+
+Create a [GitHub token](github.md#1-configure-the-server) and a [GitLab token](gitlab.md#gitlab-personal-access-token). Set `GITHUB_PAT` and `GITLAB_TOKEN` in `/etc/abiline/credentials.env`. Include both blocks in `/etc/abiline/abiline.yaml`:
+
+```yaml
+github:
+  allowed_usernames: [alice]
+gitlab:
+  url: https://gitlab.example.com
+  allowed_usernames: [alice.smith]
+  allowed_groups: [example/team, another-org]
+```
+
+Use the same `ABI_AGENT_API_KEY` for both runners. Each can use a different `ABI_SERVER_URL`. Both share execution limits, OpenCode settings, hooks and task tags. [Prefix restricted tag repositories](#task-tags) with `github:` or `gitlab:`.
+
+### Unix socket
+
+To reach Abiline from a container on the same host without host networking, add `unix_socket` to the existing `network` block in `/etc/abiline/abiline.yaml`:
+
+```yaml
+network:
+  unix_socket: /run/abiline/abiline.sock
+```
+
+Keep loopback HTTP enabled. Set `ABI_SERVER_URL=unix:///run/abiline/abiline.sock` on the runner. Both connections require the API key.
+
+The [supplied unit](abiline.service) creates `/run/abiline` with mode `0750`. For upgrades, install both binaries and the updated unit, or add these settings with `sudo systemctl edit abiline.service`:
+
+```ini
+[Service]
+RuntimeDirectory=abiline
+RuntimeDirectoryMode=0750
+```
+
+On a new installation, complete [step 4](#4-start-and-verify) first. Then verify on the host:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl restart abiline.service
+sudo curl --unix-socket /run/abiline/abiline.sock -i -X POST http://localhost/events
+```
+
+Expect HTTP `401` without a key when GitLab is enabled. For GitHub alone, use `/tasks/init`. For a [GitLab Docker executor](gitlab.md#docker-executor-on-the-abiline-host), mount the runtime directory into the job container.
+
+The default socket mode is `0660`. For another path, use an unused absolute path in a dedicated directory owned by the service account and not writable by group or others. For remapped container IDs, follow [Docker user namespace remapping](gitlab.md#docker-user-namespace-remapping).
 
 ## 4. Start and verify
 
-For shared hosts, [abiline.service](abiline.service) includes commented examples of CPU, memory and swap limits for the controller and all its subprocesses. Uncomment and tune them to fit your host, or reduce `max_concurrent` in [abiline.yaml](abiline.yaml).
+On shared hosts, adjust the optional CPU, memory and swap limits in [abiline.service](abiline.service) before installing it. For GitLab alone, replace `/tasks/init` with `/events` in the probe.
 
 ```sh
 sudo systemd-analyze verify docs/abiline.service
@@ -160,11 +190,13 @@ curl -i --retry 10 --retry-connrefused --retry-delay 1 -X POST http://127.0.0.1:
 sudo journalctl -u abiline.service -b -n 30 --no-pager
 ```
 
-Expect `active (running)`, `systemd restart recovery enabled`, `listening` and HTTP `401` without a key. Run the [jail checks](testing.md#test-all-four-jails) as the service user, then continue with [client installation](client-installation.md).
+Expect `active (running)`, `systemd restart recovery enabled`, `listening` and HTTP `401` without a key. Run the [jail checks](testing.md#test-all-four-jails) as the service user, then set up [GitHub Actions](github.md#2-install-the-runner), the [GitLab dispatch project](gitlab.md#dispatch-project) or both.
+
+After editing the configuration or credentials on a running server, run `sudo systemctl restart abiline.service`.
 
 ## Effort levels
 
-Under `agent.effort_levels`, set a `model` and an optional `reasoning_level` for `default`. Add `easy` and `hard` only if you want to override the default for those [issue effort levels](github-workflows.md#choose-an-effort-level).
+To support [issue effort levels](tasks.md#choose-a-repository-task-tag-or-effort-level), set `default` under `agent.effort_levels`. Add `easy` or `hard` to override it. Replace the sample model IDs with models available in the service jail.
 
 ```yaml
 agent:
@@ -179,29 +211,29 @@ agent:
       reasoning_level: high
 ```
 
-Tasks without an explicit level and tasks that select an unconfigured `easy` or `hard` use `default`. To let OpenCode choose the model for all tasks, omit `effort_levels`.
-
-Each configured level replaces both defaults. For `easy` above, Abiline passes `--model provider/small` without a reasoning variant. For `hard`, it passes `--model provider/standard#high`. Use a variant supported by the model.
+Missing levels use `default`. Each configured level replaces both settings. Set `reasoning_level` only if the model supports that variant.
 
 ## Execution commands
 
-The [example configuration](abiline.yaml) explicitly selects strict jai for each command it enables. Omitting a launcher selects the **raw defaults** below. Raw commands run as the service account and can read its files, even with a filtered environment. This matters for workspace Git as well as OpenCode: the agent can change Git configuration to run external programs.
+Keep the strict jai commands in [abiline.yaml](abiline.yaml) for filesystem isolation. **Omitting a launcher runs the raw command as the service account**, with access to its files. This includes Git, which can run external programs from repository configuration.
 
-| Setting | Default | What the server supplies |
+| Setting | Raw default | How to configure it |
 |---|---|---|
-| `agent.opencode_command` | `[opencode]` | `run --standalone --session ID --format json`, optional `--model provider/model#variant`, prompt on stdin in the worktree, task and passthrough variables |
-| `workspace.git_command` | `[/usr/bin/git]` | Git options and arguments for inspecting the worktree, committing changes and creating bundles |
-| `hooks.command` | `[/bin/sh, -s]` | Operator script on stdin in the worktree, with task variables |
-| `task_tags.<name>.setup` | Disabled | Task ID as the last argument in `/`, with only `PATH`, `HOME` and `LANG` |
-| `task_tags.<name>.cleanup` | Disabled | Task ID as the last argument in `/`, with any saved task variables |
+| `agent.opencode_command` | `[opencode]` | Provide the launcher and executable. Leave `run`, session and model flags to Abiline. |
+| `workspace.git_command` | `[/usr/bin/git]` | Run Git in a separate jail from OpenCode. |
+| `hooks.command` | `[/bin/sh, -s]` | Read the script from stdin in the worktree. |
+| `task_tags.<name>.setup` | Disabled | Accept the task ID as the last argument. Run from `/` with `PATH`, `HOME` and `LANG`. |
+| `task_tags.<name>.cleanup` | Disabled | Accept the task ID as the last argument. Run from `/` with any saved task variables. |
 
-Use a YAML list of literal arguments. The server resolves the first item on `PATH` or accepts an absolute executable path. It checks executability at startup without running the command, expanding shell syntax or adding isolation flags. Wrappers must forward arguments, stdin, stdout and exit status.
+Use a YAML list of literal arguments. Start with an absolute executable path or a command on `PATH`. Wrappers must forward arguments, stdin, stdout and exit status.
 
-**Task variables** come only from tag setup. The server encrypts them for reuse across executions and cleanup. **Passthrough variables** come from the service environment. The server reads the names listed in `agent.passthrough_environment` on each run and forwards their values only to OpenCode. Workflows cannot supply either set.
+For hooks, install each script with `sudo install -o root -g abiline -m 0640 before-run.sh /etc/abiline/` and set the matching path under `hooks`. Keep scratch files under `.abiline/`. Hooks must leave the rest of the checkout and index unchanged.
+
+Use tag setup for task variables. To pass service variables only to OpenCode, list their names under `agent.passthrough_environment`.
 
 ### Task tags
 
-Configure setup, cleanup or both under `task_tags`. Names must start with a letter or digit and contain 1 to 64 lowercase ASCII letters, digits, hyphens or underscores. Install the commands on the server before [selecting a tag](github-workflows.md#server-managed-task-tags).
+Configure setup, cleanup or both under `task_tags`. Use 1 to 64 lowercase ASCII letters, digits, hyphens or underscores, starting with a letter or digit. Install the commands before [selecting a tag](tasks.md#choose-a-repository-task-tag-or-effort-level).
 
 ```yaml
 task_tags:
@@ -211,16 +243,16 @@ task_tags:
     cleanup: [jai, -C, default, -mstrict, -j, abiline-postgres, -D, /opt/abi/postgres/cleanup.sh]
 ```
 
-`repositories` matches the source repository, even when the issue lives elsewhere. For a PR it matches the PR's repository. Supply a nonempty list of exact `owner/repo` names (case-insensitive) or omit it to allow all sources. The server checks access at reservation, submission, execution and cleanup.
+List exact code repository paths under `repositories`, even if issues live elsewhere. Matching ignores case. Omit the list to allow all sources. With both providers enabled, qualify each entry: `repositories: [github:my-org/backend, gitlab:example/team/backend]`.
 
-For this example, install [setup.sh](examples/postgres/setup.sh) and [cleanup.sh](examples/postgres/cleanup.sh) as root-owned executables at the paths above. Both derive the database name from the task ID (`$1`). Configure `createdb` and `dropdb` in the tag jail with a login that can create and drop its own test databases. Keep administrator credentials and private ownership records inside that jail.
+Install [setup.sh](examples/postgres/setup.sh) and [cleanup.sh](examples/postgres/cleanup.sh) as root-owned executables at the paths above. Configure `createdb` and `dropdb` in the tag jail with a login that can create and drop its own test databases. Keep administrator credentials inside that jail.
 
 Each command has the `hooks.timeout_seconds` deadline:
 
 - **Setup** runs once before `hooks.after_create`. Leave stdout empty or write a JSON object of strings such as `{"DB_NAME":"abi_task_example"}` (256 KiB total, 32 KiB per value). Duplicate names, reserved names, passthrough names and null values fail setup. Failed or interrupted setup blocks further runs.
-- **Cleanup** runs after active work stops on closure or idle expiry. With setup configured, cleanup is due only if setup started, even if it failed. A cleanup-only tag requires cleanup after any accepted submission, even if the first execution never ran. Make cleanup idempotent and tolerate missing resources and setup output.
+- **Cleanup** runs after active work stops on `task-finish`, closure or idle expiry. With setup configured, cleanup runs only if setup started, even if it failed. A cleanup-only tag runs after any accepted submission, even if the task never ran. Make cleanup safe to repeat and tolerate missing resources and setup output.
 
-Reservations record which commands are required. Keep the tag, repository access and commands available until tasks finish. Missing, denied or failed cleanup leaves the task in `finalizing` with its encrypted variables intact for retry.
+Keep the tag, repository access and commands available until tasks finish. Failed cleanup leaves the task in `finalizing` for retry.
 
 ### Non-secret CI settings
 
@@ -244,11 +276,11 @@ task=task_REPLACE_ME
 sudo journalctl -u abiline.service --no-pager -o cat | jq -Rc --arg task "$task" 'fromjson? | select(.task_id == $task)'
 ```
 
-Follow OpenCode activity for an issue or PR by its repository and number:
+Follow OpenCode activity for an issue, PR or MR by its repository and number. The `provider` field identifies `github` or `gitlab`. GitHub targets also retain the `github_issue` and `github_pr` aliases.
 
 ```bash
 ref='owner/repo#42'
-sudo journalctl -fu abiline.service -o cat | jq --unbuffered -Rc --arg ref "$ref" 'fromjson? | select(.session_id != null and (.github_issue == $ref or .github_pr == $ref))'
+sudo journalctl -fu abiline.service -o cat | jq --unbuffered -Rc --arg ref "$ref" 'fromjson? | select(.session_id != null and (.issue == $ref or .pull_request == $ref))'
 ```
 
 Each active run logs an `OpenCode heartbeat` every 30 seconds. `elapsed_seconds` measures time since the run started. `quiet_seconds` measures time since the last session event, or since startup if `last_event` is `none`. A long model response or tool call can be quiet even when the run is healthy.
@@ -320,14 +352,14 @@ Follow `sudo journalctl -fu abiline.service`. After editing YAML or credentials,
 
 ## Recovery
 
-- **Missing receipt:** [Replay the saved submission](github-workflows.md#logs-and-recovery) if the state file contains a confirmed task ID. Otherwise rerun the original workflow to recover its reservation before closure or expiry. An unsubmitted reservation runs no tag commands.
+- **Missing receipt:** [Replay the saved submission](github.md#logs-and-recovery) if the state file contains a confirmed task ID. Otherwise rerun the original workflow to recover its reservation before closure or expiry. An unsubmitted reservation runs no tag commands.
 - **Interrupted setup:** Check the journal and the tag jail's records for the task ID. The server will not repeat setup. Restore missing commands or repository access before retrying cleanup.
 - **Interrupted execution:** After a reboot or verified restart of the same unit, the server marks interrupted runs failed, retries idempotent cleanup and resumes pending publication without rerunning OpenCode. It checks remote commits and draft PRs before repeating writes. An uncertain push can hold the branch and delay cleanup.
 - **Work on hold:** If the server cannot verify that prior processes stopped, it logs the affected IDs. Pause dispatch, verify inactivity and check GitHub for changes before intervening. Attempts without a recorded boot ID need manual reconciliation even after reboot. Preserve the database, private Git repository and worktree, including unpublished changes. Follow-ups require the expected clean branch.
 
 ### Recover a rejected commit
 
-For a concurrent push, check the result comment first. If it names `refs/abiline/unpublished/<execution_id>`, the user can [retry in the same task](github-workflows.md#logs-and-recovery). If the issue branch already existed before the first confirmed push, verify who owns `agent/<task_id>` and preserve any existing work. Abiline will not adopt that branch by name. If a published branch disappeared or diverged before PR linkage, restore its confirmed history before retrying.
+For a concurrent push, check the result comment first. If it names `refs/abiline/unpublished/<execution_id>`, the user can [retry in the same task](github.md#logs-and-recovery). If the issue branch already existed before the first confirmed push, verify who owns `agent/<task_id>` and preserve any existing work. Abiline will not adopt that branch by name. If a published branch disappeared or diverged before PR linkage, restore its confirmed history before retrying.
 
 The controller pins the validated commit in its private Git repository under `refs/abiline/candidates/<execution_id>`. For a failed PR update, inspect the changes from the last published head and export a bundle for review in a trusted checkout. Use the `task_id` and `execution_id` from the journal and the original PR head SHA as `base`. The bundle requires that base commit in the receiving checkout.
 

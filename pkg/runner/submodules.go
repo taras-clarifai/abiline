@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,9 +14,13 @@ var (
 	ErrSubmoduleRemoval = errors.New("Removing or moving a submodule requires manual workspace reconciliation.")
 )
 
-func checkoutSubmodules(ctx context.Context, path, pat string) error {
-	_, err := controllerGit(ctx, path, pat, "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
-		"-c", "url.https://github.com/.insteadOf=git@github.com:", "submodule", "update", "--init", "--recursive", "--checkout")
+func (w Workspace) checkoutSubmodules(ctx context.Context, path, pat string) error {
+	base, err := url.Parse(w.GitBase)
+	if err != nil {
+		return err
+	}
+	_, err = controllerGit(ctx, path, w.auth(pat), "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+		"-c", "url."+w.GitBase+"/.insteadOf=git@"+base.Hostname()+":", "submodule", "update", "--init", "--recursive", "--checkout")
 	return err
 }
 
@@ -29,7 +34,7 @@ func (w Workspace) stageSubmodules(ctx context.Context, pat, head string, update
 	if !w.Submodules {
 		return nil
 	}
-	diff, err := controllerGit(ctx, w.Repository, "", "diff", "--raw", "--no-renames", "--ignore-submodules=none", w.Expected, head)
+	diff, err := w.bareGit(ctx, "diff", "--raw", "--no-renames", "--ignore-submodules=none", w.Expected, head)
 	if err != nil {
 		return err
 	}
@@ -46,16 +51,14 @@ func (w Workspace) stageSubmodules(ctx context.Context, pat, head string, update
 	if err != nil {
 		return err
 	}
-	for _, args := range [][]string{
+	if err := setupCheckout(ctx, update.stage, [][]string{
 		{"clone", "--shared", "--no-checkout", "--template=", w.Repository, "."},
 		{"remote", "set-url", "origin", w.Remote},
 		{"checkout", "--detach", head},
-	} {
-		if _, err := controllerGit(ctx, update.stage, "", args...); err != nil {
-			return err
-		}
+	}); err != nil {
+		return err
 	}
-	if err := checkoutSubmodules(ctx, update.stage, pat); err != nil {
+	if err := w.checkoutSubmodules(ctx, update.stage, pat); err != nil {
 		return errors.Join(ErrSubmodules, err)
 	}
 	update.pins, err = w.changedPins(ctx, update.stage)
@@ -98,7 +101,7 @@ func (w Workspace) changedPins(ctx context.Context, stage string) ([]submodulePi
 	for _, pin := range previous {
 		old[pin.path] = pin.sha
 	}
-	incoming, err := controllerGit(ctx, stage, "", args...)
+	incoming, err := controllerGit(ctx, stage, nil, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -160,7 +163,7 @@ func (w Workspace) prepareSubmodule(ctx context.Context, source, path string) er
 	if _, err := w.localGit(ctx, "-C", path, "init", "--template="); err != nil {
 		return err
 	}
-	remote, err := controllerGit(ctx, source, "", "remote", "get-url", "origin")
+	remote, err := controllerGit(ctx, source, nil, "remote", "get-url", "origin")
 	if err != nil {
 		return err
 	}

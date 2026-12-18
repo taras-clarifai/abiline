@@ -21,18 +21,14 @@ import (
 const requestLimit = 256 << 10
 
 var (
-	taskIDPattern      = regexp.MustCompile(`^task_[a-zA-Z0-9_-]{1,100}$`)
-	execIDPattern      = regexp.MustCompile(`^exec_[a-zA-Z0-9_-]{1,100}$`)
-	errIssueSource     = errors.New("issue source must be a GitHub owner/repo")
-	errIssueDirective  = errors.New("use a single abi-repo: owner/repo line to select the issue source")
-	errTagDirective    = errors.New("use a single abi-tag: name line to select the task tag")
-	errEffortDirective = errors.New("use a single abi-effort: line with easy, default or hard")
-	errSubmodules      = errors.New("ABI_SUBMODULES must be true or false")
-	errTaskTag         = errors.New("--tag or ABI_TASK_TAG must be a single valid task tag")
-	errInvalidInit     = errors.New("server returned an invalid init receipt")
-	errInvalidSubmit   = errors.New("server returned an invalid submit receipt")
-	errRequestSize     = errors.New("submission exceeds the server's 256 KiB request limit")
-	errCommandSize     = errors.New("command exceeds 8 KiB")
+	taskIDPattern    = regexp.MustCompile(`^task_[a-zA-Z0-9_-]{1,100}$`)
+	execIDPattern    = regexp.MustCompile(`^exec_[a-zA-Z0-9_-]{1,100}$`)
+	errSubmodules    = errors.New("ABI_SUBMODULES must be true or false")
+	errTaskTag       = errors.New("--tag or ABI_TASK_TAG must be a single valid task tag")
+	errInvalidInit   = errors.New("server returned an invalid init receipt")
+	errInvalidSubmit = errors.New("server returned an invalid submit receipt")
+	errRequestSize   = errors.New("submission exceeds the server's 256 KiB request limit")
+	errCommandSize   = errors.New("command exceeds 8 KiB")
 )
 
 type initOptions struct {
@@ -73,13 +69,13 @@ func initialize(ctx context.Context, args []string, log io.Writer, gh *github.Cl
 		return err
 	}
 	if dispatch.control != "" {
-		return client.control(ctx, common.ControlRequest{
+		return client.postJSON(ctx, common.EndpointTasksControl, common.ControlRequest{
 			Target:  dispatch.target,
 			Event:   dispatch.event,
 			Command: dispatch.control,
 			Message: dispatch.message,
 			Context: discussion,
-		})
+		}, http.StatusNoContent)
 	}
 	request := common.SubmitRequest{
 		Target:  dispatch.target,
@@ -181,7 +177,7 @@ func resolveDispatch(ctx context.Context, event githubEvent, options initOptions
 		fmt.Fprintln(log, "Skipped:", reason)
 		return resolvedDispatch{}, nil
 	}
-	if len(resolved.message) > common.MaxGitHubMessageBytes {
+	if len(resolved.message) > common.MaxMessageBytes {
 		return resolved, errCommandSize
 	}
 	if resolved.event.Type == common.EventIssueOpened || resolved.message == "" && resolved.event.Type == issueCommentEvent {
@@ -223,43 +219,16 @@ func (d resolvedDispatch) reservation(options initOptions) (common.InitRequest, 
 		Target:     d.target,
 		Event:      d.event,
 		Submodules: options.submodules,
+		Tag:        options.tag,
 	}
 	if d.pull != nil {
-		request.Tag = options.tag
 		return request, nil
 	}
-	directives := d.directives
-	source := options.source
-	if len(directives.Repos) != 0 {
-		if len(directives.Repos) != 1 || !common.ValidateGitHubRepository(directives.Repos[0]) {
-			return request, errIssueDirective
-		}
-		source = directives.Repos[0]
-	} else if source == "" {
-		source = d.target.Repository
-	} else if !common.ValidateGitHubRepository(source) {
-		return request, errIssueSource
-	}
-	tag := options.tag
-	if len(directives.Tags) != 0 {
-		if len(directives.Tags) != 1 || !common.ValidateTaskTag(directives.Tags[0]) {
-			return request, errTagDirective
-		}
-		tag = directives.Tags[0]
-	}
-	if len(directives.Efforts) != 0 {
-		effort, ok := common.ParseEffort(directives.Efforts[0])
-		if len(directives.Efforts) != 1 || !ok {
-			return request, errEffortDirective
-		}
-		request.Effort = effort
-	}
-	request.Tag = tag
-	request.NewIssueSource = &common.IssueSource{
-		Repository: source,
+	err := d.directives.Apply(&request, common.IssueSource{
+		Repository: options.source,
 		BaseBranch: options.base,
-	}
-	return request, nil
+	}, common.ValidateGitHubRepository)
+	return request, err
 }
 
 func (a *api) reserve(ctx context.Context, statePath string, request common.SubmitRequest, reservation common.InitRequest) error {

@@ -1,0 +1,171 @@
+# GitLab dispatch
+
+Create one private dispatch project and add one webhook to each participating project. Only the dispatch project needs a CI file.
+
+## Server
+
+During [server installation](server-installation.md#3-configure-the-server):
+
+1. Give a dedicated automation account access to all participating projects. Grant at least Developer access on code projects and permission to read and update issues, labels and comments in trackers.
+2. Create a [personal access token](#gitlab-personal-access-token) for that account. Set `GITLAB_TOKEN` in `/etc/abiline/credentials.env`. Keep it and `TASK_ENCRYPTION_KEY` on the server.
+3. Add this block to `/etc/abiline/abiline.yaml`. Remove `github` unless you [use both providers](server-installation.md#github-and-gitlab-on-one-server). When upgrading, move top-level `allowed_usernames` under the provider and replace `gitlab.projects` with `gitlab.allowed_groups`.
+
+```yaml
+gitlab:
+  url: https://gitlab.example.com
+  allowed_usernames: [alice, bob.smith]
+  allowed_groups:
+    - example/team
+    - another-org
+```
+
+- Omit `url` for GitLab.com. For Self-Managed, use the HTTPS installation URL including any path prefix, without `/api/v4`.
+- Set both allowlists. They ignore case. List only users trusted to run code in every allowed project.
+- Include tracker and code groups, including `abi-repo` destinations. Keep the dispatch project outside those groups. Use full group paths without wildcards or trailing slashes. `example/team` includes all subgroups but excludes `example/team-tools` and personal projects.
+- Set `gitlab.submodules: true` for recursive submodule checkout on new tasks. Use full project paths in [task tag restrictions](server-installation.md#task-tags).
+
+Return to [server configuration](server-installation.md#3-configure-the-server) to finish setup. Restart the service after changing the allowlists. To add a project in an allowed group, grant the automation account and token access and [add a webhook](#one-webhook-per-project).
+
+Abiline rejects moved projects and replacements at previously used paths. Before renaming a project, finish outstanding tasks and prepare a new state directory.
+
+## GitLab personal access token
+
+Sign in as the automation account. Select your avatar, then **Edit profile > Access > Personal access tokens > Generate token**. Choose a token type below, set a name and expiration date, and select permissions. Click **Generate token** and copy the value into `GITLAB_TOKEN` before leaving the page. Restart the service after rotating the token.
+
+### Fine-grained token
+
+Select [Fine-grained token](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens/). Under **Group and project access**, include the trackers and code repositories, including any `abi-repo` targets. Under **Add resource permissions**, select:
+
+| Tab | Resource | Permissions |
+| --- | --- | --- |
+| Group and project | Project | Read |
+| Group and project | Branch | Read |
+| Group and project | Code | Download, Push |
+| Group and project | Work Item | Read, Create, Update |
+| Group and project | Merge Request | Read, Create, Update |
+| User | User | Read |
+
+GitLab checks both the account's access and the token's permissions. If a request fails with `insufficient_granular_scope`, check the [REST API permissions](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_rest/) for your GitLab version. For clone or push failures, check the [Git permissions](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_other/). Use [Try it](#try-it) to verify both the API and Git access.
+
+### Legacy (classic) token
+
+Select [Legacy token](https://docs.gitlab.com/user/profile/personal_access_tokens/#create-a-personal-access-token) and grant `api`. This includes Git over HTTPS. `write_repository` alone is insufficient. Limit the account's memberships because the token covers all its projects.
+
+## Dispatch project
+
+1. Create a private `abiline-dispatch` project. Copy [the pipeline](gitlab/.gitlab-ci.yml) to `.gitlab-ci.yml` on its protected default branch. Restrict changes to trusted maintainers.
+2. Under **Settings > CI/CD > Variables**, set [**Minimum role to use pipeline variables**](https://docs.gitlab.com/ci/variables/#restrict-pipeline-variables) to **No one allowed**. This blocks per-run overrides such as `variables[ABI_SERVER_URL]`. You can still edit project variables. GitLab supplies [TRIGGER_PAYLOAD](https://docs.gitlab.com/ci/triggers/#access-webhook-payload) automatically.
+3. Register a protected, project-specific self-hosted runner tagged `abi`. Disable untagged jobs. Use a separate OS account from the server. For Docker, follow the [mount instructions](#docker-executor-on-the-abiline-host). On a shell runner, install the CLI from the same checkout as the server:
+
+   ```sh
+   make build
+   sudo install -m 0755 bin/abi-cli /usr/local/bin/
+   ```
+
+4. Under **Settings > CI/CD > Variables**, select **Add variable** for each entry below. Select [**Protect variable**](https://docs.gitlab.com/ci/variables/#protect-a-cicd-variable) to make it available only on protected branches or tags.
+5. Create a [pipeline trigger token](https://docs.gitlab.com/ci/triggers/#create-a-pipeline-trigger-token) with a trusted account allowed to run pipelines on the protected branch. Keep it private.
+
+| Variable | Value |
+|---|---|
+| `ABI_AGENT_API_KEY` | Copy from `/etc/abiline/credentials.env`. Set **Visibility** to **Masked** or **Masked and hidden**. |
+| `ABI_SERVER_URL` | For Docker, `unix:///run/abiline/abiline.sock`. For a remote server, use HTTPS. For a shell runner on the server host, omit to use `http://127.0.0.1:8765`. |
+| `ABI_BOT_LOGIN` | Username of the account that owns `GITLAB_TOKEN`, without `@`. Use `user.username` from a note webhook, not the display name or pipeline trigger owner. Defaults to the mention name (`abi`). |
+
+Use a different account to issue commands. If you changed `control_bot`, pass the same name to `abi-cli gitlab --bot NAME`. Keep job logs private. Do not print or archive the payload.
+
+### Docker executor on the Abiline host
+
+Use the server's [Unix socket](server-installation.md#unix-socket) with Docker's default networking. Install the matching CLI on the Docker host:
+
+```sh
+make build
+sudo install -m 0755 bin/abi-cli /usr/local/bin/
+```
+
+Enable and verify the socket on the host. Add both mounts to `[runners.docker]` in `/etc/gitlab-runner/config.toml`, keeping existing volumes. For a containerized runner, edit its mounted configuration. Use source paths on the Docker daemon host.
+
+```toml
+[runners.docker]
+  volumes = [
+    "/cache",
+    "/usr/local/bin/abi-cli:/usr/local/bin/abi-cli:ro",
+    "/run/abiline:/run/abiline:ro"
+  ]
+```
+
+Mount the directory, not the socket file, so a new job sees the socket after a server restart. Do not mount `/var/lib/abiline` or `/etc/abiline`. If Docker remaps user IDs, follow [Docker user namespace remapping](#docker-user-namespace-remapping). Otherwise, for non-root jobs, run `id -g abiline` on the host and add `group_add = ["1234"]` under `[runners.docker]`, replacing `1234` with that numeric GID.
+
+Set the dispatch project's protected `ABI_SERVER_URL` to `unix:///run/abiline/abiline.sock` (three slashes) and keep `ABI_AGENT_API_KEY` set. Retry the job. The [pipeline](gitlab/.gitlab-ci.yml) needs no changes.
+
+If the job fails, run `id`, `command -v abi-cli` and `ls -ldn /run/abiline /run/abiline/abiline.sock` in the job. If the image includes curl, `curl --unix-socket /run/abiline/abiline.sock -i -X POST http://localhost/events` should return `401` without a key. If the CLI says the URL must be HTTPS or loopback HTTP, the job is still using an older binary.
+
+### Docker user namespace remapping
+
+If the job runs as root but sees `/run/abiline` owned by `65534:65534` and gets `Permission denied`, Docker may be mapping container IDs to different host IDs. Adding the host GID to `group_add` does not give the job that host group. Remove the `group_add` entry for Abiline and keep both read-only mounts.
+
+You can test the permissions on the host before upgrading. This lets any local user who can reach the socket connect. The API still requires `ABI_AGENT_API_KEY`. Other users can traverse the directory by name but cannot list or modify it.
+
+```sh
+sudo chmod 0751 /run/abiline
+sudo chmod 0662 /run/abiline/abiline.sock
+```
+
+Retry the job. To persist these permissions across service restarts, install the updated `abiline` server and update the existing `network:` block in `/etc/abiline/abiline.yaml`:
+
+```yaml
+network:
+  unix_socket: /run/abiline/abiline.sock
+  unix_socket_allow_others: true
+```
+
+Run `sudo systemctl edit abiline.service` and set:
+
+```ini
+[Service]
+RuntimeDirectoryMode=0751
+```
+
+Restart the service and check the new permissions:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl restart abiline.service
+sudo stat -c '%a %n' /run/abiline /run/abiline/abiline.sock
+```
+
+Expect `751` for the directory and `662` for the socket. Retry the job in a new container. The IDs can still appear as `65534:65534`.
+
+## One webhook per project
+
+In each participating project, open **Settings > Webhooks** and add a [pipeline trigger URL](https://docs.gitlab.com/ci/triggers/#use-a-webhook). Replace `123` with the **dispatch** project ID, `main` with its default branch and `TOKEN` with the trigger token:
+
+```text
+https://gitlab.example.com/api/v4/projects/123/ref/main/trigger/pipeline?token=TOKEN
+```
+
+Enable **Comments**, **Issues** (or **Work item** events for issues) and **Merge request** events on that one webhook. Keep SSL verification enabled and use the standard JSON payload. Leave push, pipeline and confidential events disabled. Do not install the webhook on the dispatcher. On Self-Managed, the instance must allow outbound webhooks to the trigger URL.
+
+## Try it
+
+1. As an allowed user, open an issue with the following description, substituting a code project in an allowed group. Omit `abi-repo` to work in the issue project.
+
+   ```text
+   @abi task-start
+   Add a short usage example to the README.
+   abi-repo: example/team/backend
+   abi-effort: easy
+   ```
+
+2. Check the dispatch pipeline and the issue for an eyes reaction, progress label and result. If there are changes, follow the link to the draft MR. Retry the original dispatch job to verify it does not queue a second execution.
+3. Leave an unresolved diff comment. Post `@abi Address the review feedback.` as a **new top-level MR comment**. For large discussions or diffs, include essential details in the request.
+4. Check progress with `@abi task-status`. Merge or close the MR to end the task. See [task commands and issue options](tasks.md).
+
+## Troubleshooting
+
+GitLab still creates a pipeline for the automation account's comments. Check `ABI_BOT_LOGIN` if those jobs reach the server. The server rejects commands from its own token owner even if the username is allowlisted.
+
+Opening commands and comment commands require matching GitLab creation and update timestamps. If an issue changed before dispatch, post a new ordinary `@abi ...` comment instead. Confidential issues, internal notes, fork MRs and direct diff-thread commands are unsupported. Abiline does not group formal reviews, reply in threads or resolve discussions.
+
+Adding a progress label triggers another issue webhook. Its `object_attributes.action` is `update` even when `state` is `opened` and the description still contains `@abi task-start`. The CLI skips that update. Check the original `open` job for `POST /events -> 202 Accepted`.
+
+Webhook success confirms pipeline creation only. If work does not start, check the dispatch job, then the service log using the CLI's request ID. For `event=issue_comment`, match the logged `id` to `object_attributes.id` in the webhook to identify the exact note. Irrelevant events finish successfully without contacting Abiline. For transient failures, retry the original job. The server deduplicates work by project and event identity and checks current state before finalizing.

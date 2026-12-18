@@ -1,6 +1,7 @@
 package mention
 
 import (
+	"errors"
 	"regexp"
 	"strings"
 	"unicode"
@@ -14,6 +15,40 @@ type Directives struct {
 	Repos   []string
 	Tags    []string
 	Efforts []string
+}
+
+var (
+	errIssueDirective  = errors.New("use a single abi-repo: owner/repo line to select the issue source")
+	errTagDirective    = errors.New("use a single abi-tag: name line to select the task tag")
+	errEffortDirective = errors.New("use a single abi-effort: line with easy, default or hard")
+)
+
+func (d Directives) Apply(request *common.InitRequest, source common.IssueSource, validRepo func(string) bool) error {
+	if len(d.Repos) != 0 {
+		if len(d.Repos) != 1 || !validRepo(d.Repos[0]) {
+			return errIssueDirective
+		}
+		source.Repository = d.Repos[0]
+	} else if source.Repository == "" {
+		source.Repository = request.Target.Repository
+	} else if !validRepo(source.Repository) {
+		return errIssueDirective
+	}
+	if len(d.Tags) != 0 {
+		if len(d.Tags) != 1 || !common.ValidateTaskTag(d.Tags[0]) {
+			return errTagDirective
+		}
+		request.Tag = d.Tags[0]
+	}
+	if len(d.Efforts) != 0 {
+		effort, ok := common.ParseEffort(d.Efforts[0])
+		if len(d.Efforts) != 1 || !ok {
+			return errEffortDirective
+		}
+		request.Effort = effort
+	}
+	request.NewIssueSource = &source
+	return nil
 }
 
 type issueMode int

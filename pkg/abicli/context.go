@@ -38,7 +38,7 @@ func issueContext(ctx context.Context, gh *github.Client, t trigger, issue *gith
 	fmt.Fprintf(log, "Collected %d discussion comments\n", len(discussion))
 	text.WriteString("\nDiscussion:\n")
 	text.WriteString(strings.Join(discussion, ""))
-	return strings.TrimSpace(clipText(text.String(), common.MaxGitHubContextBytes)), nil
+	return strings.TrimSpace(clipText(text.String(), common.MaxContextBytes)), nil
 }
 
 func writeHeader(text *strings.Builder, kind string, t common.Target, title, url string, author *github.User, labels []*github.Label) {

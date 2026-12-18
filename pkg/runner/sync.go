@@ -18,7 +18,7 @@ var (
 // PendingBaseUpdate checks the base and the intended destination in one remote snapshot.
 func (w Workspace) PendingBaseUpdate(ctx context.Context, pat string) (string, error) {
 	base, branch := "refs/heads/"+w.BaseBranch, "refs/heads/"+w.Branch
-	refs, err := controllerGit(ctx, w.Repository, pat, "ls-remote", "--refs", w.Remote, base, branch)
+	refs, err := controllerGit(ctx, w.Repository, w.auth(pat), "ls-remote", "--refs", w.Remote, base, branch)
 	if err != nil {
 		return "", err
 	}
@@ -36,7 +36,7 @@ func (w Workspace) PendingBaseUpdate(ctx context.Context, pat string) (string, e
 	if head == w.Expected {
 		return "", nil
 	}
-	previous, err := controllerGit(ctx, w.Repository, "", "rev-parse", "--verify", "refs/abiline/base^{commit}")
+	previous, err := w.bareGit(ctx, "rev-parse", "--verify", "refs/abiline/base^{commit}")
 	if err != nil || previous == head {
 		return "", err
 	}
@@ -54,7 +54,7 @@ func (w Workspace) ReuseHead(ctx context.Context) (string, error) {
 	}
 	var target string
 	if w.Published == "" || w.Expected == w.Published {
-		target, err = controllerGit(ctx, w.Repository, "", "for-each-ref", "--format=%(objectname)", syncRef)
+		target, err = w.bareGit(ctx, "for-each-ref", "--format=%(objectname)", syncRef)
 		if err != nil {
 			return "", err
 		}
@@ -82,11 +82,11 @@ func (w Workspace) ReuseHead(ctx context.Context) (string, error) {
 func (w Workspace) ClearSync(ctx context.Context, target string) error {
 	// Advance the outgoing change scan's baseline only after SQLite records the new checkout.
 	if w.Published == "" && w.Expected == target {
-		if _, err := controllerGit(ctx, w.Repository, "", "update-ref", "refs/abiline/base", target); err != nil {
+		if _, err := w.bareGit(ctx, "update-ref", "refs/abiline/base", target); err != nil {
 			return err
 		}
 	}
-	_, err := controllerGit(ctx, w.Repository, "", "update-ref", "-d", syncRef, target)
+	_, err := w.bareGit(ctx, "update-ref", "-d", syncRef, target)
 	return err
 }
 
@@ -122,7 +122,7 @@ func (w Workspace) SyncHead(ctx context.Context, pat string, target SyncTarget) 
 	if err := w.requireCleanCheckout(ctx); err != nil {
 		return err
 	}
-	if _, err := controllerGit(ctx, w.Repository, "", "update-ref", syncRef, target.SHA); err != nil {
+	if _, err := w.bareGit(ctx, "update-ref", syncRef, target.SHA); err != nil {
 		return err
 	}
 	if err := w.checkoutBranchAt(ctx, target.SHA); err != nil {
@@ -140,16 +140,16 @@ func (w Workspace) SyncHead(ctx context.Context, pat string, target SyncTarget) 
 
 func (w Workspace) fetchSyncTarget(ctx context.Context, pat string, target SyncTarget) error {
 	const incoming = "refs/abiline/incoming"
-	if _, err := controllerGit(ctx, w.Repository, pat, "fetch", "--no-tags", "--no-recurse-submodules",
+	if _, err := controllerGit(ctx, w.Repository, w.auth(pat), "fetch", "--no-tags", "--no-recurse-submodules",
 		w.Remote, "+refs/heads/"+target.Branch+":"+incoming); err != nil {
 		return err
 	}
-	actual, err := controllerGit(ctx, w.Repository, "", "rev-parse", "--verify", incoming+"^{commit}")
+	actual, err := w.bareGit(ctx, "rev-parse", "--verify", incoming+"^{commit}")
 	if err != nil || actual != target.SHA {
 		return errors.Join(ErrRemoteChanged, err)
 	}
 	if target.FastForwardOnly {
-		if _, err := controllerGit(ctx, w.Repository, "", "merge-base", "--is-ancestor", w.Expected, target.SHA); err != nil {
+		if _, err := w.bareGit(ctx, "merge-base", "--is-ancestor", w.Expected, target.SHA); err != nil {
 			return errors.Join(ErrBranchReplaced, err)
 		}
 	}
@@ -173,7 +173,7 @@ func (w Workspace) importHead(ctx context.Context, source, destination, revision
 	if err != nil {
 		return err
 	}
-	export := controllerCommand(ctx, source, "", "pack-objects", "--stdout", "--revs")
+	export := controllerCommand(ctx, source, nil, "pack-objects", "--stdout", "--revs")
 	export.Stdin = strings.NewReader(revisions + "\n")
 	export.Stdout = writer
 	importer.Stdin = reader

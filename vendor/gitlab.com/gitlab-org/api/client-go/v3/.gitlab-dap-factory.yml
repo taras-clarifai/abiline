@@ -1,0 +1,16 @@
+home: gitlab-org/swf-config
+status:
+  triage: Start
+  plan: New
+  build: In dev
+  verify: In review
+stages:
+  plan:
+    start: manual
+    exit: manual
+  build:
+    start: manual
+    exit: manual
+  verify:
+    start: manual
+    exit: manual

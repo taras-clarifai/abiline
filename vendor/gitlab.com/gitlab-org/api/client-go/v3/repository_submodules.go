@@ -1,0 +1,129 @@
+//
+// Copyright 2021, Sander van Harmelen
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+package gitlab
+
+import (
+	"encoding/json"
+	"net/http"
+	"time"
+)
+
+var routeProjectsIDRepositorySubmodulesID = route("projects/%s/repository/submodules/%s")
+
+type (
+	RepositorySubmodulesServiceInterface interface {
+		UpdateSubmodule(pid any, submodule string, opt *UpdateSubmoduleOptions, options ...RequestOptionFunc) (*SubmoduleCommit, *Response, error)
+	}
+
+	// RepositorySubmodulesService handles communication with the repository
+	// submodules related methods of the GitLab API.
+	//
+	// GitLab API docs: https://docs.gitlab.com/api/repository_submodules/
+	RepositorySubmodulesService struct {
+		client *Client
+	}
+)
+
+var _ RepositorySubmodulesServiceInterface = (*RepositorySubmodulesService)(nil)
+
+// SubmoduleCommit represents a GitLab submodule commit.
+//
+// GitLab API docs: https://docs.gitlab.com/api/repository_submodules/
+type SubmoduleCommit struct {
+	ID             string            `json:"id"`
+	ShortID        string            `json:"short_id"`
+	Title          string            `json:"title"`
+	AuthorName     string            `json:"author_name"`
+	AuthorEmail    string            `json:"author_email"`
+	CommitterName  string            `json:"committer_name"`
+	CommitterEmail string            `json:"committer_email"`
+	CreatedAt      *time.Time        `json:"created_at"`
+	Message        string            `json:"message"`
+	ParentIDs      []string          `json:"parent_ids"`
+	CommittedDate  *time.Time        `json:"committed_date"`
+	AuthoredDate   *time.Time        `json:"authored_date"`
+	Trailers       map[string]string `json:"trailers"`
+	// ExtendedTrailers maps each trailer to every value it has in the commit
+	// message, which is how GitLab sends extended_trailers. UnmarshalJSON
+	// fills it; until client-go v4.0 the JSON key stays on
+	// ExtendedTrailerValues, so encoding a SubmoduleCommit is unchanged.
+	ExtendedTrailers map[string][]string `json:"-"`
+	// ExtendedTrailerValues holds the same values as ExtendedTrailers.
+	//
+	// Deprecated: use ExtendedTrailers instead. To be removed in client-go
+	// v4.0.
+	ExtendedTrailerValues map[string][]string `json:"extended_trailers"`
+	WebURL                string              `json:"web_url"`
+	Status                *BuildStateValue    `json:"status"`
+	ProjectID             int64               `json:"project_id"`
+	LastPipeline          *PipelineInfo       `json:"last_pipeline"`
+}
+
+func (r SubmoduleCommit) String() string {
+	return Stringify(r)
+}
+
+// UnmarshalJSON implements the json.Unmarshaler interface. It decodes
+// extended_trailers into both ExtendedTrailers and the deprecated
+// ExtendedTrailerValues.
+func (r *SubmoduleCommit) UnmarshalJSON(data []byte) error {
+	type alias SubmoduleCommit
+	raw := struct {
+		*alias
+		ExtendedTrailers json.RawMessage `json:"extended_trailers"`
+	}{
+		alias: (*alias)(r),
+	}
+
+	// As encoding/json does, decode as much as possible and return the first
+	// error.
+	err := json.Unmarshal(data, &raw)
+	if len(raw.ExtendedTrailers) == 0 {
+		// No "extended_trailers" field present.
+		return err
+	}
+	if e := json.Unmarshal(raw.ExtendedTrailers, &r.ExtendedTrailerValues); err == nil {
+		err = e
+	}
+	if e := json.Unmarshal(raw.ExtendedTrailers, &r.ExtendedTrailers); err == nil {
+		err = e
+	}
+	return err
+}
+
+// UpdateSubmoduleOptions represents the available UpdateSubmodule() options.
+//
+// GitLab API docs:
+// https://docs.gitlab.com/api/repository_submodules/#update-existing-submodule-reference-in-repository
+type UpdateSubmoduleOptions struct {
+	Branch        *string `url:"branch,omitempty" json:"branch,omitempty"`
+	CommitSHA     *string `url:"commit_sha,omitempty" json:"commit_sha,omitempty"`
+	CommitMessage *string `url:"commit_message,omitempty" json:"commit_message,omitempty"`
+}
+
+// UpdateSubmodule updates an existing submodule reference.
+//
+// GitLab API docs:
+// https://docs.gitlab.com/api/repository_submodules/#update-existing-submodule-reference-in-repository
+func (s *RepositorySubmodulesService) UpdateSubmodule(pid any, submodule string, opt *UpdateSubmoduleOptions, options ...RequestOptionFunc) (*SubmoduleCommit, *Response, error) {
+	return do[*SubmoduleCommit](s.client,
+		withMethod(http.MethodPut),
+		withPath(routeProjectsIDRepositorySubmodulesID, ProjectID{pid}, submodule),
+		withAPIOpts(opt),
+		withRequestOpts(options...),
+	)
+}

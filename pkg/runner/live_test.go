@@ -116,7 +116,7 @@ func TestLiveOpenCode(t *testing.T) {
 			}
 		})
 		spaces[i].Path = path
-		if _, err := controllerGit(ctx, path, "", "init", "--template="); err != nil {
+		if _, err := controllerGit(ctx, path, nil, "init", "--template="); err != nil {
 			t.Fatal(err)
 		}
 		sessions[i] = "ses_" + strings.ReplaceAll(uuid.NewString(), "-", "")
@@ -142,7 +142,7 @@ func TestLiveOpenCode(t *testing.T) {
 		space.GitCommand = cfg.resolve(t, cfg.GitCommand)
 		hookCommand := cfg.resolve(t, cfg.HookCommand)
 		tagLauncher := cfg.resolve(t, cfg.TagLauncher)
-		if _, err := controllerGit(ctx, space.Path, "", "-c", "user.name=Abiline", "-c", "user.email=abiline@localhost",
+		if _, err := controllerGit(ctx, space.Path, nil, "-c", "user.name=Abiline", "-c", "user.email=abiline@localhost",
 			"commit", "--allow-empty", "-m", "Live test"); err != nil {
 			t.Fatal(err)
 		}

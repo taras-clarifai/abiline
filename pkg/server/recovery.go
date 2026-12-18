@@ -88,7 +88,7 @@ func (s *Service) recoverTasks(ctx context.Context) error {
 	}
 	for _, task := range reservations {
 		reservation := common.WithLogScope(ctx)
-		setTaskLogAttrs(reservation, task.ID, task.OriginRepository, task.OriginType, task.OriginNumber, task.SourceRepository, task.PullNumber)
+		s.setTaskLogAttrs(reservation, task.ID, task.OriginRepository, task.OriginType, task.OriginNumber, task.SourceRepository, task.PullNumber)
 		s.logger.WarnContext(reservation, "initialization unresolved")
 	}
 	if err := s.checkEncryptionKey(ctx); err != nil {
@@ -129,7 +129,7 @@ func (s *Service) checkEncryptionKey(ctx context.Context) error {
 		return nil
 	}
 	common.LogAttrs(ctx).ExecutionID = sample.ID
-	setTaskLogAttrs(ctx, sample.TaskID, sample.OriginRepository, sample.OriginType, sample.OriginNumber,
+	s.setTaskLogAttrs(ctx, sample.TaskID, sample.OriginRepository, sample.OriginType, sample.OriginNumber,
 		sample.SourceRepository, sample.PullNumber)
 	return &batchItemError{
 		ctx: ctx,
@@ -138,7 +138,7 @@ func (s *Service) checkEncryptionKey(ctx context.Context) error {
 }
 
 func (s *Service) recoverCleanup(ctx context.Context, task db.ListInterruptedCleanupsRow, _ int64) error {
-	setTaskLogAttrs(ctx, task.ID, task.OriginRepository, task.OriginType, task.OriginNumber, task.SourceRepository, task.PullNumber)
+	s.setTaskLogAttrs(ctx, task.ID, task.OriginRepository, task.OriginType, task.OriginNumber, task.SourceRepository, task.PullNumber)
 	if !s.canRecover(task.CleanupBootID.String, task.CleanupSystemdInvocation) {
 		s.logger.WarnContext(ctx, "cleanup requires operator reconciliation")
 		return nil
@@ -149,7 +149,7 @@ func (s *Service) recoverCleanup(ctx context.Context, task db.ListInterruptedCle
 
 func (s *Service) recoverExecution(ctx context.Context, execution db.ListInterruptedExecutionsRow, _ int64) error {
 	common.LogAttrs(ctx).ExecutionID = execution.ID
-	setTaskLogAttrs(ctx, execution.TaskID, execution.OriginRepository, execution.OriginType, execution.OriginNumber,
+	s.setTaskLogAttrs(ctx, execution.TaskID, execution.OriginRepository, execution.OriginType, execution.OriginNumber,
 		execution.SourceRepository, execution.PullNumber)
 	s.logger.DebugContext(ctx, "checking interrupted execution", common.LogExecutionStatus, execution.Status)
 	if execution.Status == "publishing" || execution.Status == "reconciling" {

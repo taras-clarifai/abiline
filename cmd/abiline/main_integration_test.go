@@ -15,18 +15,51 @@ import (
 	"testing"
 	"time"
 
+	"gitlab.com/intmaker/abiline/pkg/abicli"
 	"gitlab.com/intmaker/abiline/pkg/db"
+	"gitlab.com/intmaker/abiline/pkg/server"
 )
 
 type stopDuringValidation func()
 
 func (s stopDuringValidation) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Host == "gitlab.com" && r.URL.Path == "/api/v4/projects/7" {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"id":7,"path_with_namespace":"owner/repo","namespace":{"kind":"group"}}`)),
+		}, nil
+	}
 	s()
 	<-r.Context().Done()
 	return nil, r.Context().Err()
 }
 
+func TestIntegrationSocketDirectory(t *testing.T) {
+	dir := t.TempDir()
+	cfg := server.NetworkConfig{
+		UnixSocket:            filepath.Join(dir, "abi.sock"),
+		UnixSocketAllowOthers: true,
+	}
+	for mode, want := range map[os.FileMode]error{0750: errSocketTraversal, 0777: errSocketDirectory} {
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := listenUnix(t.Context(), cfg); !errors.Is(err, want) {
+			t.Fatalf("directory mode %04o: got %v, want %v", mode, err, want)
+		}
+	}
+}
+
 func TestIntegrationLifecycle(t *testing.T) {
+	t.Run("group", func(t *testing.T) {
+		testLifecycle(t, "", 0750, 0660)
+	})
+	t.Run("remapped", func(t *testing.T) {
+		testLifecycle(t, ", unix_socket_allow_others: true", 0751, 0662)
+	})
+}
+
+func testLifecycle(t *testing.T, socketOptions string, dirMode, socketMode os.FileMode) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	transport := http.DefaultTransport
@@ -35,10 +68,21 @@ func TestIntegrationLifecycle(t *testing.T) {
 	t.Setenv("STATE_DIRECTORY", filepath.Join(t.TempDir(), "state"))
 	t.Setenv("ABI_AGENT_API_KEY", "dummy-api-key")
 	t.Setenv("GITHUB_PAT", "dummy-github-pat")
+	t.Setenv("GITLAB_TOKEN", "dummy-gitlab-token")
 	t.Setenv("TASK_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 	t.Setenv("PATH", t.TempDir())
 	config := filepath.Join(t.TempDir(), "abiline.yml")
-	if err := os.WriteFile(config, []byte("server: {port: 0}\nagent: {opencode_command: [/bin/false]}\n"), 0600); err != nil {
+	runtimeDir := t.TempDir()
+	if err := os.Chmod(runtimeDir, dirMode); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(runtimeDir, "abi.sock")
+	settings := `network: {port: 0, unix_socket: ` + socket + socketOptions + `}
+agent: {opencode_command: [/bin/false]}
+github: {}
+gitlab: {allowed_usernames: [alice], allowed_groups: [owner]}
+`
+	if err := os.WriteFile(config, []byte(settings), 0600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -87,6 +131,39 @@ func TestIntegrationLifecycle(t *testing.T) {
 	if _, err := os.Stat(databasePath); err != nil {
 		t.Fatalf("startup did not create its persistent database: %v", err)
 	}
+	if files, err := filepath.Glob(filepath.Join(os.Getenv("STATE_DIRECTORY"), "gitlab-*.sqlite")); err != nil || len(files) != 1 {
+		t.Fatalf("expected a separate GitLab database: %v, %v", files, err)
+	}
+	response, err = client.Post("http://"+event.Address+"/events", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := response.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected authenticated GitLab endpoint, got %s", response.Status)
+	}
+	info, err := os.Stat(socket)
+	if err != nil || info.Mode() != os.ModeSocket|socketMode {
+		t.Fatalf("expected socket with mode %04o: %v, %v", socketMode, info, err)
+	}
+	payload := filepath.Join(t.TempDir(), "event.json")
+	const closed = `{"object_kind":"issue","project":{"id":7},"object_attributes":{"iid":42,"action":"close"}}`
+	if err := os.WriteFile(payload, []byte(closed), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ABI_SERVER_URL", "unix://"+socket)
+	args := []string{"gitlab", "--event", payload}
+	t.Setenv("ABI_AGENT_API_KEY", "wrong")
+	if err := abicli.Run(ctx, args, io.Discard); err == nil || !strings.Contains(err.Error(), "HTTP 401") {
+		t.Fatalf("expected socket authentication failure, got %v", err)
+	}
+	t.Setenv("ABI_AGENT_API_KEY", "dummy-api-key")
+	var log strings.Builder
+	if err := abicli.Run(ctx, args, &log); err != nil || !strings.Contains(log.String(), "POST /events -> 204") {
+		t.Fatalf("socket dispatch: %v, %s", err, &log)
+	}
 	competing, stopCompeting := context.WithTimeout(ctx, time.Second)
 	defer stopCompeting()
 	if err := run(competing, []string{"-config", config}, io.Discard); !errors.Is(err, db.ErrStateLocked) {
@@ -116,6 +193,9 @@ func TestIntegrationLifecycle(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("controller did not shut down")
+	}
+	if _, err := os.Lstat(socket); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("socket not removed at shutdown: %v", err)
 	}
 	restart, stopRestart := context.WithTimeout(context.Background(), time.Second)
 	defer stopRestart()

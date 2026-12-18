@@ -28,7 +28,7 @@ func (s *Service) controlTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) applyControl(ctx context.Context, request common.ControlRequest) error {
-	if err := validateTrigger(ctx, &request.Target, request.Event); err != nil {
+	if err := s.validateTrigger(ctx, &request.Target, request.Event); err != nil {
 		return err
 	}
 	if err := validateControl(request); err != nil {
@@ -44,7 +44,7 @@ func (s *Service) applyControl(ctx context.Context, request common.ControlReques
 	}
 	command, message, _ := mention.Parse(verified.body, s.cfg.ControlBot, request.Target.Type == targetIssue)
 	if command != request.Command || message != request.Message {
-		return reject(errInvalidRequest, "control command or message does not match the GitHub event")
+		return reject(errInvalidRequest, "control command or message does not match the triggering event")
 	}
 	var status string
 	var interruption interruptResult
@@ -75,7 +75,7 @@ func (s *Service) applyControl(ctx context.Context, request common.ControlReques
 }
 
 func (s *Service) controlTarget(ctx context.Context, request common.ControlRequest) (db.Task, *activeRun, error) {
-	// Status reads the task and execution together after GitHub verification.
+	// Status reads the task and execution together after remote verification.
 	if request.Command == common.ControlStatus {
 		return db.Task{}, nil, nil
 	}
@@ -86,11 +86,11 @@ func (s *Service) controlTarget(ctx context.Context, request common.ControlReque
 	if task.ID == "" {
 		return task, nil, nil
 	}
-	setStoredTaskLogAttrs(ctx, task)
+	s.setStoredTaskLogAttrs(ctx, task)
 	if request.Command == common.ControlFinish {
 		return task, nil, nil
 	}
-	// Pin the run before GitHub verification so a slow request cannot stop its successor.
+	// Pin the run before remote verification so a slow request cannot stop its successor.
 	return task, s.currentRun(task.ID), nil
 }
 
@@ -107,7 +107,7 @@ func validateControl(request common.ControlRequest) error {
 		if strings.TrimSpace(request.Message) == "" {
 			return reject(errInvalidRequest, "restart requires a nonempty message")
 		}
-		if len(request.Message) > common.MaxGitHubMessageBytes || len(request.Context) > common.MaxGitHubContextBytes {
+		if len(request.Message) > common.MaxMessageBytes || len(request.Context) > common.MaxContextBytes {
 			return reject(errInvalidRequest, "restart message or context exceeds the size limit")
 		}
 	default:
@@ -144,7 +144,7 @@ func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun
 	defer s.runsMu.Unlock()
 	run := s.runs[task.ID]
 	var replacement common.ExecutionReceipt
-	err := s.store.Transaction(ctx, func(q *db.Queries) error {
+	err := s.queueTransaction(ctx, func(q *db.Queries) error {
 		rows, err := q.RecordControlEvent(ctx, db.RecordControlEventParams{
 			TargetRepository: request.Target.Repository,
 			EventType:        request.Event.Type,
@@ -222,20 +222,15 @@ func (s *Service) verifyControl(ctx context.Context, target common.Target, event
 	if event.Type == eventIssueComment {
 		comment, err := s.verifiedComment(ctx, target, event)
 		return verifiedControl{
-			body: comment.GetBody(),
-			at:   comment.GetCreatedAt().Time,
+			body: comment.body,
+			at:   comment.at,
 		}, err
 	}
 	pull, err := s.getPull(ctx, target.Repository, target.Number)
 	if err != nil {
 		return verifiedControl{}, err
 	}
-	review, err := s.verifiedReview(ctx, target.Repository, target.Number, event, pull.GetHead().GetSHA())
-	return verifiedControl{
-		body:     review.GetBody(),
-		at:       review.GetSubmittedAt().Time,
-		reviewID: review.GetNodeID(),
-	}, err
+	return s.verifiedReview(ctx, target.Repository, target.Number, event, pull.sha)
 }
 
 func (s *Service) taskStatus(ctx context.Context, target common.Target) (string, error) {
@@ -259,7 +254,7 @@ func (s *Service) taskStatus(ctx context.Context, target common.Target) (string,
 	if task.ID == "" {
 		return "No task is tracked for this issue or pull request.", nil
 	}
-	setStoredTaskLogAttrs(ctx, task)
+	s.setStoredTaskLogAttrs(ctx, task)
 	text := fmt.Sprintf("Task `%s` | Lifecycle: %s | Age: %s", task.ID, task.Lifecycle,
 		time.Since(time.Unix(task.CreatedAt, 0)).Truncate(time.Second))
 	if task.Effort == "" {

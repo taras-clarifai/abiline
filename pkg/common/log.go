@@ -10,6 +10,9 @@ const (
 	LogRequestID       = "request_id"
 	LogTaskID          = "task_id"
 	LogExecutionID     = "execution_id"
+	LogProvider        = "provider"
+	LogIssue           = "issue"
+	LogPullRequest     = "pull_request"
 	LogGitHubIssue     = "github_issue"
 	LogGitHubPR        = "github_pr"
 	LogRoute           = "route"
@@ -26,8 +29,9 @@ type LogFields struct {
 	Operation   string
 	TaskID      string
 	ExecutionID string
-	GitHubIssue string
-	GitHubPR    string
+	Provider    string
+	Issue       string
+	PullRequest string
 }
 
 // Each request, worker or batch item owns a copy, including IDs discovered after it starts.
@@ -60,8 +64,13 @@ func (h contextHandler) Handle(ctx context.Context, record slog.Record) error {
 	add(LogOperation, fields.Operation)
 	add(LogTaskID, fields.TaskID)
 	add(LogExecutionID, fields.ExecutionID)
-	add(LogGitHubIssue, fields.GitHubIssue)
-	add(LogGitHubPR, fields.GitHubPR)
+	add(LogProvider, fields.Provider)
+	add(LogIssue, fields.Issue)
+	add(LogPullRequest, fields.PullRequest)
+	if fields.Provider == "github" {
+		add(LogGitHubIssue, fields.Issue)
+		add(LogGitHubPR, fields.PullRequest)
+	}
 	return h.Handler.Handle(ctx, record)
 }
 

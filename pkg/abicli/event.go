@@ -159,13 +159,16 @@ func reviewTrigger(repo string, number int, review *github.PullRequestReview, bo
 	}, nil
 }
 
-func (t trigger) skipReason() string {
-	login := os.Getenv("ABI_BOT_LOGIN")
-	if login == "" {
-		login = t.bot
+func botLogin(bot string) string {
+	if login := os.Getenv("ABI_BOT_LOGIN"); login != "" {
+		return login
 	}
+	return bot
+}
+
+func (t trigger) skipReason() string {
 	if t.message == "" && t.control == "" || strings.EqualFold(t.author.GetType(), "Bot") ||
-		strings.EqualFold(t.author.GetLogin(), login) {
+		strings.EqualFold(t.author.GetLogin(), botLogin(t.bot)) {
 		return "no actionable bot command"
 	}
 	if t.control == common.ControlRestart && t.message == "" {

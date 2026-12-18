@@ -46,6 +46,11 @@ type Execution struct {
 	SystemdInvocation string
 }
 
+type GitlabProject struct {
+	Path      string
+	ProjectID int64
+}
+
 type Task struct {
 	ID                       string
 	OriginType               string

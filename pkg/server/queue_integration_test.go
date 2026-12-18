@@ -9,13 +9,101 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
 	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
+	"golang.org/x/time/rate"
 )
+
+func TestIntegrationBothProviders(t *testing.T) {
+	gh, store, _ := newIssueFixture(t, []string{"maintainer"})
+	gh.cfg.MaxConcurrent = 1
+	gh.cfg.MaxQueued = 1
+	gh.cfg.GitToken = "github-token"
+	cfg := *gh.cfg
+	cfg.GitHub = nil
+	cfg.GitToken = "gitlab-token"
+	cfg.DatabasePath = filepath.Join(filepath.Dir(cfg.DatabasePath), "gitlab.sqlite")
+	cfg.GitLab = gitLabTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("PRIVATE-TOKEN") != "gitlab-token" || r.Header.Get("Authorization") != "" {
+			t.Error("wrong credentials for GitLab")
+		}
+		switch r.URL.Path {
+		case "/api/v4/projects/7":
+			fmt.Fprint(w, `{"id":7,"path_with_namespace":"owner/tracker","namespace":{"kind":"group"},"default_branch":"main","permissions":{"project_access":{"access_level":30}}}`)
+		case "/api/v4/projects/7/issues/42":
+			fmt.Fprint(w, `{"id":123,"project_id":7,"iid":42,"state":"opened"}`)
+		case "/api/v4/projects/7/issues/42/notes/100":
+			fmt.Fprint(w, `{"id":100,"project_id":7,"noteable_iid":42,"noteable_type":"Issue","author":{"id":1,"username":"alice"},"body":"@abi fix this","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`)
+		case "/api/v4/user":
+			fmt.Fprint(w, `{"id":99}`)
+		case "/api/v4/projects/7/issues/42/discussions":
+			fmt.Fprint(w, `[]`)
+		case "/api/v4/projects/7/repository/branches/main":
+			fmt.Fprint(w, `{"name":"main","commit":{"id":"2222222222222222222222222222222222222222"}}`)
+		case "/api/v4/projects/7/issues/42/notes/100/award_emoji":
+			fmt.Fprint(w, `{}`)
+		default:
+			t.Errorf("unexpected GitLab request: %s", r.URL)
+			http.NotFound(w, r)
+		}
+	})
+	cfg.GitLab.AllowedGroups = []string{"owner"}
+	ctx := t.Context()
+	sibling, err := store.OpenSibling(ctx, cfg.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := sibling.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	gl, err := NewService(&cfg, sibling, gh.logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := NewController(gh, gl).handler(rate.Inf)
+	id := reserveFixture(t, handler)
+	body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
+		"event":{"type":"issue_comment","id":"100"},"message":"first prompt"}`, id)
+	if r := post(handler, "/tasks", "key", body); r.Code != 202 {
+		t.Fatalf("GitHub submission: %d %s", r.Code, r.Body)
+	}
+	const event = `{"project_id":7,"target":"issue","number":42,"event":"issue_comment","id":100}`
+	if r := post(handler, "/events", "key", event); r.Code != 409 || !strings.Contains(r.Body.String(), "task queue is full") {
+		t.Errorf("GitLab admission while queue full: %d %s", r.Code, r.Body)
+	}
+	first, err := gh.claim(ctx)
+	if err != nil || first.TaskID != id {
+		t.Fatalf("GitHub claim: %+v, %v", first, err)
+	}
+	r := post(handler, "/events", "key", event)
+	if r.Code != 202 || strings.Contains(r.Body.String(), id) {
+		t.Fatalf("GitLab submission with identical repository, issue and event: %d %s", r.Code, r.Body)
+	}
+	if replay := post(handler, "/tasks", "key", body); replay.Code != 202 {
+		t.Fatalf("GitHub replay while GitLab queue full: %d %s", replay.Code, replay.Body)
+	}
+	if _, err := gl.claim(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("GitLab claim while GitHub busy: %v", err)
+	}
+	if err := gh.finish(ctx, first.ID, id, "succeeded", "done", ""); err != nil {
+		t.Fatal(err)
+	}
+	if next, err := gl.claim(ctx); err != nil || !strings.Contains(r.Body.String(), next.TaskID) {
+		t.Fatalf("GitLab claim after GitHub finished: %+v, %v", next, err)
+	}
+	for _, s := range []*Service{gh, gl} {
+		if strings.Contains(s.redact("github-token gitlab-token"), "token") {
+			t.Error("provider credential exposed in feedback")
+		}
+	}
+}
 
 func TestIntegrationExecutionQueueLimit(t *testing.T) {
 	service, _, _ := newIssueFixture(t, nil, func(w http.ResponseWriter, r *http.Request) bool {
@@ -35,7 +123,7 @@ func TestIntegrationExecutionQueueLimit(t *testing.T) {
 		}
 		return true
 	})
-	service.cfg.Server.MaxQueued = 1
+	service.cfg.MaxQueued = 1
 	service.cfg.MaxConcurrent = 2
 	handler := service.routes()
 	firstID := reserveFixture(t, handler)
@@ -105,7 +193,7 @@ func TestIntegrationExecutionQueueLimit(t *testing.T) {
 
 func TestIntegrationFullQueueDoesNotInterruptRunningTask(t *testing.T) {
 	service := workerFixture(t, controlComment("103", "@abi task-restart Use pagination"))
-	service.cfg.Server.MaxQueued = 1
+	service.cfg.MaxQueued = 1
 	claim, done := startActiveRun(t, service, ":")
 	handler := service.Handler()
 	queued := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},

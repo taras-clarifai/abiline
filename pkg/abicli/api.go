@@ -22,7 +22,7 @@ import (
 )
 
 var (
-	errServerURL = errors.New("ABI_SERVER_URL must be an HTTPS URL or loopback HTTP URL")
+	errServerURL = errors.New("ABI_SERVER_URL must be an HTTPS URL, loopback HTTP URL or unix:///absolute/socket/path")
 	errAPIKey    = errors.New("ABI_AGENT_API_KEY is missing or invalid")
 	errTransport = errors.New("server response unavailable")
 )
@@ -47,7 +47,7 @@ func newAPI(log io.Writer) (*api, error) {
 	if strings.TrimSpace(key) == "" || strings.ContainsAny(key, "\r\n") {
 		return nil, errAPIKey
 	}
-	return &api{
+	client := &api{
 		baseURL: strings.TrimRight(baseURL.String(), "/"),
 		key:     key,
 		http: &http.Client{
@@ -57,12 +57,27 @@ func newAPI(log io.Writer) (*api, error) {
 			},
 		},
 		log: log,
-	}, nil
+	}
+	if baseURL.Scheme == "unix" {
+		client.baseURL = "http://localhost"
+		client.http.Transport = &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", baseURL.Path)
+			},
+		}
+	}
+	return client, nil
 }
 
 func validServerURL(u *url.URL) bool {
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return false
+	}
+	if u.Scheme == "unix" {
+		return u.Host == "" && !u.OmitHost && common.ValidateUnixSocketPath(u.Path)
+	}
 	host := u.Hostname()
-	if host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+	if host == "" {
 		return false
 	}
 	if u.Scheme == "https" {
@@ -71,26 +86,21 @@ func validServerURL(u *url.URL) bool {
 	return u.Scheme == "http" && (strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback())
 }
 
-func (a *api) control(ctx context.Context, request common.ControlRequest) error {
+func (a *api) postJSON(ctx context.Context, path string, request any, accepted ...int) error {
 	body, err := json.Marshal(request)
 	if err != nil {
 		return err
 	}
-	_, err = a.post(ctx, common.EndpointTasksControl, body, http.StatusNoContent)
+	_, err = a.post(ctx, path, body, accepted...)
 	return err
 }
 
 func (a *api) finalize(ctx context.Context, t common.Target, reason string) error {
-	body, err := json.Marshal(common.FinalizeRequest{
+	fmt.Fprintf(a.log, "Finalizing %s %s#%d (%s)\n", t.Type, t.Repository, t.Number, reason)
+	return a.postJSON(ctx, common.EndpointTasksFinalize, common.FinalizeRequest{
 		Target: t,
 		Reason: reason,
-	})
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(a.log, "Finalizing %s %s#%d (%s)\n", t.Type, t.Repository, t.Number, reason)
-	_, err = a.post(ctx, common.EndpointTasksFinalize, body, http.StatusAccepted, http.StatusNoContent)
-	return err
+	}, http.StatusAccepted, http.StatusNoContent)
 }
 
 type responseError struct {
@@ -155,6 +165,9 @@ func (a *api) postOnce(ctx context.Context, path string, body []byte, accepted [
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("POST %s: %w", path, ctx.Err())
+		}
+		if op, ok := errors.AsType[*net.OpError](err); ok && op.Net == "unix" {
+			return nil, fmt.Errorf("POST %s: %w: unix socket: %v", path, errTransport, op.Err)
 		}
 		return nil, fmt.Errorf("POST %s: %w", path, errTransport)
 	}

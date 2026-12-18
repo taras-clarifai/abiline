@@ -18,29 +18,45 @@ import (
 )
 
 func (s *Service) claim(ctx context.Context) (db.ClaimExecutionRow, error) {
+	limit := int64(s.cfg.MaxConcurrent)
+	for _, other := range s.controller.services {
+		if other == s {
+			continue
+		}
+		busy, err := other.store.CountConcurrentExecutions(ctx)
+		if err != nil {
+			return db.ClaimExecutionRow{}, err
+		}
+		limit -= busy
+	}
 	return s.store.ClaimExecution(ctx, db.ClaimExecutionParams{
 		BootID:            s.bootID,
 		SystemdInvocation: s.systemdInvocation,
-		MaxConcurrent:     int64(s.cfg.MaxConcurrent),
+		MaxConcurrent:     limit,
 	})
 }
 
 func (s *Service) notifyWorker() {
 	select {
-	case s.workReady <- struct{}{}:
+	case s.controller.workReady <- struct{}{}:
 	default:
 	}
 }
 
-func (s *Service) RunWorkers(ctx context.Context) {
+func (c *Controller) RunWorkers(ctx context.Context) {
+	s := c.services[0]
 	s.logger.DebugContext(ctx, "starting execution workers", "max_concurrent", s.cfg.MaxConcurrent)
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+	next, idle := 0, 0
 	for ctx.Err() == nil {
+		s := c.services[next]
+		next = (next + 1) % len(c.services)
 		claim, err := s.claim(ctx)
 		if err == nil {
+			idle = 0
 			s.notify()
 			workers.Go(func() {
 				work := common.WithLogScope(ctx)
@@ -48,7 +64,7 @@ func (s *Service) RunWorkers(ctx context.Context) {
 				fields.Operation = "execute queued task"
 				fields.TaskID = claim.TaskID
 				fields.ExecutionID = claim.ID
-				setGitHubTarget(fields, claim.TargetRepository, claim.TargetType, claim.TargetNumber)
+				s.setTargetLogAttrs(fields, claim.TargetRepository, claim.TargetType, claim.TargetNumber)
 				if err := s.execute(work, claim.ID); err != nil {
 					s.logError(work, "execution requires reconciliation", err)
 				}
@@ -59,11 +75,16 @@ func (s *Service) RunWorkers(ctx context.Context) {
 		if !errors.Is(err, sql.ErrNoRows) && ctx.Err() == nil {
 			s.logError(ctx, "cannot claim queued execution", err)
 		}
+		idle++
+		if idle < len(c.services) {
+			continue
+		}
+		idle = 0
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-		case <-s.workReady:
+		case <-c.workReady:
 		}
 	}
 }
@@ -75,7 +96,7 @@ func (s *Service) execute(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	setTaskLogAttrs(ctx, execution.TaskID, execution.OriginRepository, execution.OriginType, execution.OriginNumber,
+	s.setTaskLogAttrs(ctx, execution.TaskID, execution.OriginRepository, execution.OriginType, execution.OriginNumber,
 		execution.SourceRepository, execution.PullNumber)
 	s.logger.InfoContext(ctx, "execution claimed", "event_type", execution.EventType, "event_id", execution.EventID)
 	outcome, err := s.executeAgent(ctx, execution)
@@ -471,6 +492,9 @@ func (s *Service) loadOpenTask(ctx context.Context, id string) (db.Task, error) 
 	if err == nil && task.Lifecycle != lifecycleOpen {
 		return task, errConflict
 	}
+	if err == nil && (!s.cfg.validRepository(task.SourceRepository) || !s.cfg.validRepository(task.OriginRepository)) {
+		return task, errNotAllowed
+	}
 	return task, err
 }
 
@@ -497,18 +521,22 @@ func (s *Service) prepare(ctx context.Context, id string) (runner.Workspace, db.
 		return s.workspace(task), task, err
 	}
 	// A standalone PR may have moved while its first execution waited in the queue.
-	branch, err := s.currentTaskHead(ctx, task)
+	head, err := s.currentTaskHead(ctx, task)
 	if err != nil {
 		return space, task, err
 	}
-	head := branch.GetSHA()
+
 	refresh := head != "" && head != task.PublishedSha
 	if refresh {
 		space.Expected, space.Published = head, head
 		task.PublishedSha = head
 	}
+	space.Expected, err = s.verifiedWorkspaceHead(ctx, task.SourceRepository, space.BaseBranch, space.Expected)
+	if err != nil {
+		return space, task, err
+	}
 	s.logger.DebugContext(ctx, "creating workspace", "fetch_branch", space.BaseBranch, "branch", task.Branch)
-	sha, err := space.Create(ctx, s.cfg.GitHubPAT)
+	sha, err := space.Create(ctx, s.cfg.GitToken)
 	if err != nil {
 		return space, task, err
 	}
@@ -544,6 +572,7 @@ func (s *Service) workspace(task db.Task) runner.Workspace {
 		Path:       filepath.Join(s.cfg.WorktreesPath, task.ID),
 		Repository: filepath.Join(s.cfg.RepositoriesPath, task.ID),
 		Remote:     s.remoteURL(task.SourceRepository),
+		GitBase:    s.cfg.gitBase(),
 		Branch:     task.Branch,
 		BaseBranch: fetchBranch,
 		Expected:   task.ExpectedSha,

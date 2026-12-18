@@ -26,9 +26,13 @@ func (s *Service) finalizeTask(w http.ResponseWriter, r *http.Request) {
 		s.respondError(w, r, err)
 		return
 	}
+	s.finalize(w, r, request)
+}
+
+func (s *Service) finalize(w http.ResponseWriter, r *http.Request, request common.FinalizeRequest) {
 	ctx := r.Context()
 	t := request.Target
-	if err := validateRequestTarget(ctx, &t); err != nil {
+	if err := s.validateRequestTarget(ctx, &t); err != nil {
 		s.respondError(w, r, err)
 		return
 	}
@@ -46,7 +50,7 @@ func (s *Service) finalizeTask(w http.ResponseWriter, r *http.Request) {
 		s.respondError(w, r, err)
 		return
 	}
-	setStoredTaskLogAttrs(ctx, task)
+	s.setStoredTaskLogAttrs(ctx, task)
 	s.logger.DebugContext(ctx, "checking task for finalization", "reason", request.Reason, "lifecycle", task.Lifecycle)
 	if task.Lifecycle == lifecycleOpen {
 		if err := s.verifyClosed(ctx, t); err != nil {
@@ -77,8 +81,8 @@ func (s *Service) verifyClosed(ctx context.Context, t common.Target) error {
 	if err != nil {
 		return err
 	}
-	s.logger.DebugContext(ctx, "checking pull request state", "expected_state", "closed", "actual_state", pull.GetState())
-	if pull.GetState() != "closed" {
+	s.logger.DebugContext(ctx, "checking pull request state", "expected_state", "closed", "actual_state", pull.state)
+	if pull.state != "closed" {
 		return reject(errConflict, "pull request must be closed to finalize the task")
 	}
 	return nil
@@ -147,7 +151,7 @@ func (s *Service) expireTasks(ctx context.Context, now int64) error {
 		return err
 	}
 	return runBatch(ctx, now, tasks, func(ctx context.Context, task db.ListExpiredTasksRow, _ int64) error {
-		setTaskLogAttrs(ctx, task.ID, task.OriginRepository, task.OriginType, task.OriginNumber, task.SourceRepository, task.PullNumber)
+		s.setTaskLogAttrs(ctx, task.ID, task.OriginRepository, task.OriginType, task.OriginNumber, task.SourceRepository, task.PullNumber)
 		if err := s.requestFinalization(ctx, task.ID, expired, deadline); err != nil {
 			return err
 		}
@@ -211,6 +215,7 @@ type batchItemError struct {
 }
 
 func (e *batchItemError) Error() string { return e.err.Error() }
+
 func (e *batchItemError) Unwrap() error { return e.err }
 
 func batchLogContext(ctx context.Context, err error) context.Context {
@@ -245,7 +250,7 @@ func (s *Service) cleanFinalizedTasks(ctx context.Context, now int64) error {
 }
 
 func (s *Service) cleanupAttempt(ctx context.Context, task db.ListPendingCleanupRow, now int64) error {
-	setTaskLogAttrs(ctx, task.ID, task.OriginRepository, task.OriginType, task.OriginNumber, task.SourceRepository, task.PullNumber)
+	s.setTaskLogAttrs(ctx, task.ID, task.OriginRepository, task.OriginType, task.OriginNumber, task.SourceRepository, task.PullNumber)
 	rows, err := s.store.BeginCleanup(ctx, db.BeginCleanupParams{
 		ID:           task.ID,
 		CleanupAfter: now + retrySeconds(task.CleanupAttempts),

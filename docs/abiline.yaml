@@ -1,26 +1,36 @@
-# Loopback HTTP API for a trusted client on this host.
-server:
-  # Use a loopback address, also when the client connects through a tunnel.
+network:
+  # Use loopback even with a tunnel. Match the port in ABI_SERVER_URL.
   host: 127.0.0.1
-  # Match the port in the client's ABI_SERVER_URL (8765 by default).
   port: 8765
-  # Maximum number of executions waiting to start across all tasks.
-  max_queued: 100
+  # For Docker, mount /run/abiline and set ABI_SERVER_URL=unix:///run/abiline/abiline.sock.
+  # unix_socket: /run/abiline/abiline.sock
+  # For remapped Docker users, also set RuntimeDirectoryMode=0751 in abiline.service.
+  # This lets any local user who can reach the socket connect. The API key is still required.
+  # unix_socket_allow_others: true
 
-# Limit concurrent executions across tasks; each task still runs serially.
+# Limit running and waiting requests across both providers.
 max_concurrent: 2
-# Replace with verified GitHub authors. Empty or omitted allows any verified author.
-allowed_usernames: [your-github-login]
-# Must match abi-cli init --bot for task-start and task controls, without the @.
+max_queued: 100
+
+# Enable either or both providers. GitHub is the default if neither block is present.
+# Set GITHUB_PAT for GitHub. An empty GitHub list allows any verified author.
+github:
+  allowed_usernames: [your-github-login]
+# For GitLab, uncomment this block and set GITLAB_TOKEN. Remove github for GitLab alone.
+# gitlab:
+#   url: https://gitlab.com
+#   allowed_usernames: [your-gitlab-login]
+#   # Full group paths, including all projects in their subgroups.
+#   allowed_groups: [example/team, another-org]
+# Must match --bot in abi-cli init or abi-cli gitlab, without the @.
 control_bot: abi
 # Override systemd's STATE_DIRECTORY only for a different private state root (0700).
 # root_directory: /var/lib/abiline
 
-# OpenCode runs in the task worktree with a persistent session per task.
 agent:
-  # Prefix for progress labels, e.g. "abi: finished". The CLI mention is independent.
+  # Set the progress label prefix, e.g. "abi: finished".
   name: abi
-  # Literal argv prefix. Abiline appends run, standalone, session, JSON and model flags.
+  # Use strict jai to isolate OpenCode from server files.
   opencode_command: [jai, -C, opencode, -mstrict, opencode]
   # Omit effort_levels to let OpenCode choose the model.
   effort_levels:
@@ -34,30 +44,28 @@ agent:
     # hard:
     #   model: provider/standard
     #   reasoning_level: high
-  # Stop a single OpenCode invocation after this many seconds.
+  # Limit each OpenCode run.
   timeout_seconds: 3600
   # Optional service variables for OpenCode only, read on each run.
   # passthrough_environment: [MY_SERVICE_URL]
-  # Optional Go templates. Both default to the triggering request followed by GitHub context.
+  # Optional Go templates. Both default to the triggering request followed by discussion context.
   # issue_prompt: |-
   #   {{ .UserRequest }}
   #
   #   {{ .TaskContext }}
-  # Optional replacement for PR comments and reviews, including PRs created from issues.
+  # Optional replacement for GitHub PR comments and reviews or GitLab MR comments.
   # pr_prompt: |-
   #   {{ .UserRequest }}
   #
   #   {{ .TaskContext }}
 
-# Keep task checkouts separate from controller Git and SQLite.
 workspace:
   # Pre-create this searchable but unlistable parent (0711) for strict jai.
   # Omit for direct commands to use worktrees/ under the private state root.
   worktrees_directory: /var/lib/abiline-worktrees
-  # Run workspace Git in its own strict home. The controller handles remote operations.
+  # Run workspace Git in its own strict home.
   git_command: [jai, -C, default, -mstrict, -j, abiline-git, /usr/bin/git]
 
-# Task lifetime and environment policy.
 environment:
   # Finalize idle tasks after 48 hours; completion resets the timer.
   ttl_seconds: 172800
@@ -66,7 +74,7 @@ environment:
   # Allow values of these non-secret setup variables in Git across all projects. Reports still redact them.
   # publishable_names: [CI_DATABASE_MODE, NODE_VERSION]
 
-# Optional operator scripts. Use absolute paths readable by the controller.
+# Optional scripts. Use absolute paths readable by the service account.
 hooks:
   # Read each script on stdin in the assigned worktree, with a separate strict home.
   command: [jai, -C, default, -mstrict, -j, abiline-hooks, /bin/sh, -s]
@@ -81,11 +89,12 @@ hooks:
   # Validate changes before publication; exit nonzero to block it.
   # before_publish: /etc/abiline/before-publish.sh
 
-# Optional server commands. A task selects at most one tag at reservation.
+# Optional setup and cleanup. Select one tag per task.
 # Both commands receive the task ID last. Setup may print a JSON object of task variables.
 # task_tags:
 #   postgres:
-#     # Omit to allow any source repository.
+#     # Omit to allow any source repository. With both providers qualify each entry,
+#     # e.g. [github:my-org/backend, gitlab:example/team/backend].
 #     repositories: [my-org/backend]
 #     setup: [jai, -C, default, -mstrict, -j, abiline-postgres, -D, /opt/abi/postgres/setup.sh]
 #     cleanup: [jai, -C, default, -mstrict, -j, abiline-postgres, -D, /opt/abi/postgres/cleanup.sh]

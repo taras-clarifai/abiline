@@ -9,21 +9,22 @@ import (
 )
 
 var (
-	errBranchCheck = errors.New("Could not verify the issue branch. Retry after checking GitHub access.")
+	errBranchCheck = errors.New("Could not verify the issue branch. Retry after checking repository access.")
 	errBranchGone  = errors.New("The published branch is missing. Ask a maintainer to restore it before retrying.")
 	errBranchOwner = errors.New("A pull request already exists for the issue branch but could not be verified. Ask a maintainer to check branch ownership before retrying.")
 )
 
 func (s *Service) issueBranchHead(ctx context.Context, task db.Task) (string, error) {
 	if task.PublishedSha == "" {
-		base, err := s.workspace(task).PendingBaseUpdate(ctx, s.cfg.GitHubPAT)
+		base, err := s.workspace(task).PendingBaseUpdate(ctx, s.cfg.GitToken)
 		if err != nil {
 			s.logError(ctx, "cannot verify unpublished issue branch", err, "branch", task.Branch)
 			return "", safePhaseError(err, errBranchCheck)
 		}
-		return base, nil
+		_, err = s.verifiedWorkspaceHead(ctx, task.SourceRepository, task.BaseBranch, base)
+		return base, err
 	}
-	head, err := s.workspace(task).RemoteHead(ctx, s.cfg.GitHubPAT)
+	head, err := s.workspace(task).RemoteHead(ctx, s.cfg.GitToken)
 	if err != nil {
 		s.logError(ctx, "cannot inspect issue branch", err, "branch", task.Branch)
 		return "", safePhaseError(err, errBranchCheck)
@@ -39,7 +40,7 @@ func (s *Service) issueBranchHead(ctx context.Context, task db.Task) (string, er
 		}
 		return "", errBranchCheck
 	}
-	if pull != nil && (pull.GetState() != "open" || pull.GetHead().GetSHA() != head) {
+	if pull != nil && (pull.state != "open" || pull.sha != head) {
 		return "", errBranchOwner
 	}
 	return head, s.verifyWritableHead(ctx, task.SourceRepository, task.Branch, head)
@@ -71,7 +72,7 @@ func (s *Service) syncWorkspace(ctx context.Context, task *db.Task, head string)
 	target := syncTarget(*task, head)
 	s.logger.InfoContext(ctx, "synchronizing updated branch", "branch", target.Branch,
 		"published_sha", task.PublishedSha, "actual_sha", head)
-	if err := s.workspace(*task).SyncHead(ctx, s.cfg.GitHubPAT, target); err != nil {
+	if err := s.workspace(*task).SyncHead(ctx, s.cfg.GitToken, target); err != nil {
 		s.logError(ctx, "branch synchronization failed", err, "expected_sha", head)
 		return safePhaseError(err, errSyncHead)
 	}

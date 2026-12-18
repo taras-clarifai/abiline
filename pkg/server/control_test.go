@@ -411,7 +411,9 @@ func TestIntegrationStopOpenCode(t *testing.T) {
 		w.WriteHeader(http.StatusBadGateway)
 		return true
 	})
-	service.cfg.AllowedUsers = []string{"maintainer"}
+	service.cfg.GitHub = &GitHubConfig{
+		AllowedUsers: []string{"maintainer"},
+	}
 	claim, done := startActiveRun(t, service, `
 echo committed > README
 git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qam partial
@@ -474,7 +476,9 @@ func TestIntegrationFinishActiveTask(t *testing.T) {
 		w.WriteHeader(http.StatusBadGateway)
 		return true
 	})
-	service.cfg.AllowedUsers = []string{"maintainer"}
+	service.cfg.GitHub = &GitHubConfig{
+		AllowedUsers: []string{"maintainer"},
+	}
 	claim, done := startActiveRun(t, service, "echo partial > README")
 	handler := service.Handler()
 	followup := `{"task_id":"` + claim.TaskID + `","target":{"repository":"owner/tracker","type":"issue","number":42},

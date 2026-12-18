@@ -1,0 +1,427 @@
+//go:build integration
+
+package server
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os/exec"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestIntegrationGitLabGroupBoundary(t *testing.T) {
+	fixture := workerFixture(t)
+	fixture.cfg.GitLab = gitLabTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
+		switch path := strings.TrimPrefix(r.URL.EscapedPath(), "/api/v4/projects/"); path {
+		case "1":
+			fmt.Fprint(w, `{"id":1,"path_with_namespace":"team-other/project","namespace":{"kind":"group"}}`)
+		case "2":
+			fmt.Fprint(w, `{"id":2,"path_with_namespace":"team/project","namespace":{"kind":"user"}}`)
+		case "3":
+			fmt.Fprint(w, `{"id":4,"path_with_namespace":"team/project","namespace":{"kind":"group"}}`)
+		case "5":
+			fmt.Fprint(w, `{"id":5,"path_with_namespace":"team/sub/tracker","namespace":{"kind":"group"}}`)
+		case "5/issues/1", "5/issues/2":
+			source := "other/repo"
+			issue := strings.TrimPrefix(path, "5/issues/")
+			if issue == "2" {
+				source = "team/code"
+			}
+			fmt.Fprintf(w, `{"id":41,"project_id":5,"iid":%s,"state":"opened","author":{"id":1,"username":"alice"},"description":"@abi task-start\nFix it\nabi-repo: %s","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`, issue, source)
+		case "team%2Fcode":
+			fmt.Fprint(w, `{"id":6,"path_with_namespace":"team/different","namespace":{"kind":"group"}}`)
+		default:
+			t.Errorf("unexpected GitLab request: %s", r.URL)
+			http.NotFound(w, r)
+		}
+	})
+	s, err := NewService(fixture.cfg, fixture.store, fixture.logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := s.routes()
+	for _, tt := range []struct{ project, issue, want int }{
+		{0, 1, 400}, {1, 1, 403}, {2, 1, 403}, {3, 1, 404}, {5, 1, 400}, {5, 2, 404},
+	} {
+		body := fmt.Sprintf(`{"project_id":%d,"target":"issue","number":%d,"event":"issue_opened","id":41}`, tt.project, tt.issue)
+		if got := post(handler, "/events", "key", body); got.Code != tt.want {
+			t.Errorf("%s: got %d %s", body, got.Code, got.Body)
+		}
+	}
+	for _, id := range []int64{1, 2, 3, 4, 6} {
+		if _, err := s.store.GetGitLabProjectPath(t.Context(), id); !errors.Is(err, sql.ErrNoRows) {
+			t.Errorf("unexpected project binding for %d: %v", id, err)
+		}
+	}
+}
+
+func gitLabFixtureHead(t *testing.T, remote string) string {
+	t.Helper()
+	head, err := exec.Command("git", "-C", remote, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(head))
+}
+
+func TestIntegrationGitLabSourceIdentity(t *testing.T) {
+	fixture := workerFixture(t)
+	var moved atomic.Bool
+	head := gitLabFixtureHead(t, fixture.remoteURL(""))
+	cfg := fixture.cfg
+	cfg.GitLab = gitLabTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
+		switch strings.TrimPrefix(r.URL.Path, "/api/v4/projects/") {
+		case "7":
+			path := "team/sub/code"
+			if moved.Load() {
+				path = "team/sub/moved"
+			}
+			fmt.Fprintf(w, `{"id":7,"path_with_namespace":%q,"namespace":{"kind":"group"},"default_branch":"main","permissions":{"project_access":{"access_level":30}}}`, path)
+		case "8":
+			fmt.Fprint(w, `{"id":8,"path_with_namespace":"team/sub/code","namespace":{"kind":"group"}}`)
+		case "7/repository/branches/main":
+			fmt.Fprintf(w, `{"name":"main","commit":{"id":%q}}`, head)
+		case "7/issues/5":
+			fmt.Fprint(w, `{"id":123,"project_id":7,"iid":5,"title":"Fix it","state":"opened","author":{"id":1,"username":"alice"},"description":"@abi task-start","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`)
+		case "7/issues/5/award_emoji":
+			fmt.Fprint(w, `{}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+		}
+	})
+	s, err := NewService(cfg, fixture.store, fixture.logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.remoteURL = fixture.remoteURL
+	body := `{"project_id":7,"target":"issue","number":5,"event":"issue_opened","id":123}`
+	if got := post(s.routes(), "/events", "key", body); got.Code != 202 {
+		t.Fatalf("dispatch: %d %s", got.Code, got.Body)
+	}
+	ctx := t.Context()
+	claim, err := s.claim(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved.Store(true)
+	if _, _, err := s.prepare(ctx, claim.TaskID); !errors.Is(err, errNotFound) {
+		t.Errorf("expected moved project rejection, got %v", err)
+	}
+	moved.Store(false)
+	_, task, err := s.prepare(ctx, claim.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if update, err := s.issueBranchHead(ctx, task); err != nil || update != "" {
+		t.Fatalf("unexpected base update: %s %v", update, err)
+	}
+	moved.Store(true)
+	if _, err := s.issueBranchHead(ctx, task); err == nil {
+		t.Error("accepted a moved project during sync")
+	}
+	moved.Store(false)
+	fixtureGit(t, s.remoteURL(""), "-c", "user.name=Other", "-c", "user.email=other@localhost", "commit", "--allow-empty", "-m", "different project")
+	if _, err := s.issueBranchHead(ctx, task); err == nil {
+		t.Error("accepted a Git head unrelated to the configured project")
+	}
+	reopenFixture(t, fixture)
+	restarted, err := NewService(cfg, fixture.store, fixture.logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := strings.Replace(body, `"project_id":7`, `"project_id":8`, 1)
+	if got := post(restarted.routes(), "/events", "key", replacement); got.Code != 409 {
+		t.Errorf("replacement after restart: %d %s", got.Code, got.Body)
+	}
+	moved.Store(true)
+	closeEvent := `{"project_id":7,"target":"issue","number":5,"event":"closed"}`
+	if got := post(restarted.routes(), "/events", "key", closeEvent); got.Code != 404 {
+		t.Errorf("renamed project after restart: %d %s", got.Code, got.Body)
+	}
+	moved.Store(false)
+	cfg.GitLab.AllowedGroups = []string{"other"}
+	if got := post(restarted.routes(), "/events", "key", body); got.Code != 403 {
+		t.Errorf("replay after group removal: %d %s", got.Code, got.Body)
+	}
+}
+
+func TestIntegrationGitLabDispatch(t *testing.T) {
+	fixture := workerFixture(t)
+	remote := fixture.remoteURL("")
+	base := gitLabFixtureHead(t, remote)
+	var merged, status, result, labeled atomic.Bool
+	var mr, branch, sha atomic.Value
+	var creates, reactions, calls atomic.Int32
+	cfg := fixture.cfg
+	cfg.Agent.Name = "abi"
+	cfg.GitToken = "provider-key"
+	cfg.GitLab = gitLabTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("PRIVATE-TOKEN") != "provider-key" {
+			t.Error("missing provider credential")
+		}
+		path := strings.TrimPrefix(r.URL.Path, "/api/v4/projects/")
+		switch {
+		case r.URL.Path == "/api/v4/user":
+			fmt.Fprint(w, `{"id":99,"username":"bot"}`)
+		case path == "7":
+			fmt.Fprint(w, `{"id":7,"path_with_namespace":"Team/Issues/Tracker","namespace":{"kind":"group"}}`)
+		case path == "9":
+			fmt.Fprint(w, `{"id":9,"path_with_namespace":"team-other/tracker","namespace":{"kind":"group"}}`)
+		case path == "7/issues/5" && r.Method == "GET":
+			fmt.Fprint(w, `{"id":123,"project_id":7,"iid":5,"title":"Fix it","state":"opened","author":{"id":1,"username":"alice"},"description":"@abi task-start\nabi-repo: team/sub/code\nabi-effort: hard","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`)
+		case path == "7/issues/5/notes/50":
+			fmt.Fprint(w, `{"id":50,"project_id":7,"noteable_iid":5,"noteable_type":"Issue","author":{"id":1,"username":"alice"},"body":"@abi check the test","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`)
+		case path == "8" || r.URL.EscapedPath() == "/api/v4/projects/team%2Fsub%2Fcode":
+			fmt.Fprint(w, `{"id":8,"path_with_namespace":"team/sub/code","namespace":{"kind":"group"},"default_branch":"main","permissions":{"group_access":{"access_level":30}}}`)
+		case path == "8/repository/branches/main":
+			fmt.Fprintf(w, `{"name":"main","protected":true,"commit":{"id":%q}}`, base)
+		case path == "8/merge_requests" && r.Method == "POST":
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !strings.HasPrefix(body["title"], "Draft: ") || !strings.Contains(body["description"], "team/issues/tracker#5") {
+				t.Errorf("draft: %v, %v", body, err)
+			}
+			creates.Add(1)
+			head, err := exec.Command("git", "-C", remote, "rev-parse", "refs/heads/"+body["source_branch"]).Output()
+			if err != nil {
+				t.Error(err)
+			}
+			sha.Store(strings.TrimSpace(string(head)))
+			branch.Store(body["source_branch"])
+			mr.Store(fmt.Sprintf(`{"iid":5,"source_project_id":8,"target_project_id":8,"source_branch":%q,"target_branch":"main","sha":%q,"description":%q,"state":"opened"}`, branch.Load(), sha.Load(), body["description"]))
+			w.WriteHeader(503) // Draft created but receipt lost.
+		case path == "8/merge_requests":
+			if mr.Load() == nil {
+				fmt.Fprint(w, "[]")
+			} else {
+				fmt.Fprintf(w, "[%s]", mr.Load())
+			}
+		case r.Method == "PUT" && (path == "8/merge_requests/5" || path == "7/issues/5"):
+			var labels map[string]string
+			if json.NewDecoder(r.Body).Decode(&labels) != nil || labels["add_labels"] == "" || labels["remove_labels"] == "" {
+				t.Error("expected incremental label update")
+			}
+			labeled.Store(true)
+			fmt.Fprint(w, `{}`)
+		case path == "8/merge_requests/5":
+			body := mr.Load().(string)
+			if merged.Load() {
+				body = strings.Replace(body, `"opened"`, `"merged"`, 1)
+			}
+			fmt.Fprint(w, body)
+		case strings.HasPrefix(path, "8/repository/branches/"):
+			fmt.Fprintf(w, `{"name":%q,"can_push":true,"commit":{"id":%q}}`, branch.Load(), sha.Load())
+		case strings.HasSuffix(path, "/award_emoji"):
+			reactions.Add(1)
+			fmt.Fprint(w, `{}`)
+		case strings.HasSuffix(path, "/notes") && r.Method == "POST":
+			var note struct{ Body string }
+			if err := json.NewDecoder(r.Body).Decode(&note); err != nil {
+				t.Error(err)
+			}
+			if path == "7/issues/5/notes" && strings.Contains(note.Body, "team/sub/code/-/merge_requests/5") {
+				result.Store(true)
+			}
+			if path == "8/merge_requests/5/notes" && strings.Contains(note.Body, "task_") {
+				status.Store(true)
+			}
+			fmt.Fprint(w, `{"id":777}`)
+		case strings.HasPrefix(path, "8/merge_requests/5/notes/"):
+			id := strings.TrimPrefix(path, "8/merge_requests/5/notes/")
+			author, command := "alice", "@abi fix feedback"
+			if id == "41" {
+				command = "@abi task-status"
+			}
+			if id == "42" {
+				author = "mallory"
+			}
+			fmt.Fprintf(w, `{"id":%s,"author":{"id":1,"username":%q},"noteable_type":"MergeRequest","noteable_iid":5,"project_id":8,"body":%q,"created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`, id, author, command)
+		case path == "8/merge_requests/5/discussions":
+			fmt.Fprint(w, `[{"notes":[{"id":19,"type":"DiffNote","resolvable":true,"author":{"username":"bob"},"position":{"new_path":"pkg/auth.go","new_line":17},"body":"validate input"},{"id":20,"internal":true,"body":"hidden"}]},
+				{"notes":[{"id":21,"resolved":true,"body":"hidden"},{"id":22,"body":"hidden"}]},
+				{"notes":[{"id":40,"body":"hidden"}]},{"notes":[{"id":41,"body":"hidden"}]}]`)
+		case path == "8/merge_requests/5/diffs":
+			fmt.Fprint(w, `[{"new_path":"pkg/other.go"}]`)
+		case strings.HasSuffix(path, "/notes") || strings.HasSuffix(path, "/discussions"):
+			fmt.Fprint(w, "[]")
+		default:
+			t.Errorf("unexpected GitLab request: %s %s", r.Method, path)
+			http.NotFound(w, r)
+		}
+	})
+	s, err := NewService(cfg, fixture.store, fixture.logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.remoteURL = fixture.remoteURL
+	setAgentScript(t, s, "echo changed > README")
+	handler := s.routes()
+	send := func(body string, want int) string {
+		t.Helper()
+		r := post(handler, "/events", "key", body)
+		if r.Code != want {
+			t.Fatalf("%s: got %d %s", body, r.Code, r.Body)
+		}
+		return r.Body.String()
+	}
+	const open = `{"project_id":7,"target":"issue","number":5,"event":"issue_opened","id":123}`
+	const note = `{"project_id":8,"target":"pull_request","number":5,"event":"issue_comment","id":40}`
+	ctx := t.Context()
+	if post(handler, "/events", "bad", open).Code != 401 || post(handler, "/tasks", "key", open).Code != 404 {
+		t.Fatal("expected only authenticated events")
+	}
+	send(strings.Replace(open, `{`, `{"message":"injected",`, 1), 400)
+	send(strings.Replace(open, `"project_id":7`, `"project_id":9`, 1), 403)
+	calls.Store(0)
+	first := send(open, 202)
+	t.Logf("opening command: %d GitLab requests", calls.Load())
+	if n := calls.Load(); n > 6 {
+		t.Errorf("opening command used %d GitLab requests", n)
+	}
+	claim, err := s.claim(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.execute(ctx, claim.ID); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	for _, at := range []int64{now, now + 600} {
+		if err := s.publishPending(ctx, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	task, err := s.store.GetTaskByID(ctx, claim.TaskID)
+	if err != nil || task.PullNumber.Int64 != 5 || creates.Load() != 1 || task.Effort != "hard" {
+		t.Fatalf("draft not recovered: %v %d %v", task.PullNumber, creates.Load(), err)
+	}
+	if err := s.deliverComments(ctx, now+600); err != nil || !result.Load() {
+		t.Fatalf("missing result: %v", err)
+	}
+	if err := s.reconcileLabels(ctx, now+600); err != nil || !labeled.Load() {
+		t.Fatalf("missing label: %v", err)
+	}
+	const followIssue = `{"project_id":7,"target":"issue","number":5,"event":"issue_comment","id":50}`
+	cfg.GitLab.AllowedGroups = []string{"team/issues"}
+	send(followIssue, 403)
+	cfg.GitLab.AllowedGroups = []string{"team"}
+	calls.Store(0)
+	if replay := send(open, 202); replay != first || calls.Load() != 0 {
+		t.Fatal("replayed delivery changed receipt")
+	}
+	send(strings.Replace(note, "40", "42", 1), 403)
+	send(strings.Replace(note, "40", "41", 1), 204)
+	if !status.Load() {
+		t.Fatal("no MR status reply")
+	}
+	calls.Store(0)
+	send(note, 202)
+	t.Logf("MR follow-up: %d GitLab requests", calls.Load())
+	if n := calls.Load(); n > 12 {
+		t.Errorf("MR follow-up used %d GitLab requests", n)
+	}
+	follow, err := s.claim(ctx)
+	if err != nil || follow.TaskID != task.ID || reactions.Load() != 3 {
+		t.Fatalf("wrong task or reaction count: %v %d", err, reactions.Load())
+	}
+	row, err := s.store.GetExecutionByID(ctx, follow.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt, err := s.renderPrompt(row)
+	if err != nil || !strings.Contains(prompt, "validate input") || !strings.Contains(prompt, "pkg/auth.go:17") || !strings.Contains(prompt, "pkg/other.go") || strings.Contains(prompt, "hidden") {
+		t.Fatalf("context: %q, %v", prompt, err)
+	}
+	if err := s.execute(ctx, follow.ID); err != nil {
+		t.Fatal(err)
+	}
+	send(followIssue, 202)
+	send(`{"project_id":8,"target":"pull_request","number":5,"event":"closed"}`, 409)
+	merged.Store(true)
+	send(`{"project_id":8,"target":"pull_request","number":5,"event":"closed"}`, 202)
+	task, err = s.store.GetTaskByID(ctx, task.ID)
+	if err != nil || task.Lifecycle != "finalized" {
+		t.Fatalf("merge did not finalize: %s %v", task.Lifecycle, err)
+	}
+}
+
+func TestIntegrationGitLabExistingMR(t *testing.T) {
+	fixture := workerFixture(t)
+	sha := gitLabFixtureHead(t, fixture.remoteURL(""))
+	fixtureGit(t, fixture.remoteURL(""), "branch", "topic", sha)
+	var reactions, calls atomic.Int32
+	fixture.cfg.GitLab = gitLabTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch path := strings.TrimPrefix(r.URL.Path, "/api/v4/"); path {
+		case "user":
+			fmt.Fprint(w, `{"id":99}`)
+		case "projects/7":
+			fmt.Fprint(w, `{"id":7,"path_with_namespace":"team/sub/code","namespace":{"kind":"group"},"default_branch":"main","permissions":{"project_access":{"access_level":30}}}`)
+		case "projects/7/repository/branches/topic":
+			fmt.Fprintf(w, `{"name":"topic","can_push":true,"commit":{"id":%q}}`, sha)
+		case "projects/7/merge_requests/6":
+			fmt.Fprintf(w, `{"iid":6,"source_project_id":7,"target_project_id":7,"source_branch":"topic","target_branch":"main","state":"opened","sha":%q}`, sha)
+		case "projects/7/merge_requests/6/diffs", "projects/7/merge_requests/6/discussions":
+			fmt.Fprint(w, `[]`)
+		case "projects/7/merge_requests/6/notes":
+			fmt.Fprint(w, `{"id":25}`)
+		default:
+			if strings.HasSuffix(path, "/award_emoji") {
+				reactions.Add(1)
+				fmt.Fprint(w, `{}`)
+				return
+			}
+			id := strings.TrimPrefix(path, "projects/7/merge_requests/6/notes/")
+			command := "check this branch"
+			if id == "2" {
+				command = "task-finish"
+			}
+			fmt.Fprintf(w, `{"id":%s,"noteable_iid":6,"project_id":7,"noteable_type":"MergeRequest","body":"@abi %s","author":{"id":1,"username":"alice"},"created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z","internal":%t}`, id, command, id == "3")
+		}
+	})
+	host, err := newGitLabHost(fixture.cfg, fixture.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.provider = host
+	handler := fixture.routes()
+	send := func(id, want int) {
+		t.Helper()
+		body := fmt.Sprintf(`{"project_id":7,"target":"pull_request","number":6,"event":"issue_comment","id":%d}`, id)
+		if got := post(handler, "/events", "key", body); got.Code != want {
+			t.Fatalf("note %d: %d %s", id, got.Code, got.Body)
+		}
+	}
+	send(3, 404)
+	calls.Store(0)
+	send(1, 202)
+	t.Logf("new MR task: %d GitLab requests", calls.Load())
+	if n := calls.Load(); n > 10 {
+		t.Errorf("new MR task used %d GitLab requests", n)
+	}
+	send(1, 202)
+	ctx := t.Context()
+	claim, err := fixture.claim(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setAgentScript(t, fixture, `test "$(git branch --show-current)" = topic`)
+	if err := fixture.execute(ctx, claim.ID); err != nil {
+		t.Fatal(err)
+	}
+	if row, err := fixture.store.GetExecutionByID(ctx, claim.ID); err != nil || row.Status != "succeeded" {
+		t.Fatalf("existing MR: %s %v", row.Status, err)
+	}
+	send(2, 204)
+	send(2, 204)
+	task, err := fixture.store.GetTaskByID(ctx, claim.TaskID)
+	if err != nil || task.Lifecycle != "finalized" || reactions.Load() != 2 {
+		t.Fatalf("finish: %v %s reactions=%d", err, task.Lifecycle, reactions.Load())
+	}
+}

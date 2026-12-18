@@ -1,5 +1,13 @@
 package common
 
+type EventReference struct {
+	ProjectID int64  `json:"project_id"`
+	Target    string `json:"target"`
+	Number    int    `json:"number"`
+	Event     string `json:"event"`
+	ID        int64  `json:"id,omitempty"`
+}
+
 type Target struct {
 	Repository string `json:"repository"`
 	Type       string `json:"type"`
@@ -51,8 +59,8 @@ type InitResponse struct {
 }
 
 const (
-	MaxGitHubMessageBytes = 8 << 10
-	MaxGitHubContextBytes = 32 << 10
+	MaxMessageBytes = 8 << 10
+	MaxContextBytes = 32 << 10
 )
 
 type SubmitRequest struct {
@@ -74,7 +82,11 @@ const (
 	ControlStop    = "stop"
 	ControlRestart = "restart"
 	ControlFinish  = "finish"
-	StatusMarker   = "<!-- abiline:status -->"
+)
+
+const (
+	StatusMarker          = "<!-- abiline:status -->"
+	ExecutionMarkerPrefix = "<!-- abiline:execution:"
 )
 
 type ControlRequest struct {

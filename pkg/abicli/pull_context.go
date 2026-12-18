@@ -53,7 +53,7 @@ func pullContext(ctx context.Context, gh *github.Client, t trigger, pull *github
 		}
 		fmt.Fprintf(&text, "\nChanged files:\n%s", clipText(changed.String(), fieldLimit))
 	}
-	return strings.TrimSpace(clipText(text.String(), common.MaxGitHubContextBytes)), nil
+	return strings.TrimSpace(clipText(text.String(), common.MaxContextBytes)), nil
 }
 
 func (t trigger) reviewEntry(review *github.PullRequestReview) string {

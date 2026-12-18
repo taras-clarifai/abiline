@@ -19,6 +19,26 @@ func (transport retryTransport) RoundTrip(req *http.Request) (*http.Response, er
 	return transport(req)
 }
 
+func TestServerURL(t *testing.T) {
+	t.Setenv("ABI_AGENT_API_KEY", "test-key")
+	for _, raw := range []string{"unix:///run/abiline/abiline.sock", "https://abi.example.com", "http://[::1]:8765"} {
+		t.Setenv("ABI_SERVER_URL", raw)
+		if _, err := newAPI(io.Discard); err != nil {
+			t.Errorf("%s: %v", raw, err)
+		}
+	}
+	for _, raw := range []string{
+		"unix://host/run/socket", "unix:relative", "unix:///", "unix:///run/socket?key=x",
+		"unix:///run/socket#fragment", "unix:///run/%00", "unix:///run/../socket",
+		"http://host.docker.internal:8765", "https://user@abi.example.com",
+	} {
+		t.Setenv("ABI_SERVER_URL", raw)
+		if _, err := newAPI(io.Discard); !errors.Is(err, errServerURL) {
+			t.Errorf("expected invalid URL for %q, got %v", raw, err)
+		}
+	}
+}
+
 func TestServerRejectionReason(t *testing.T) {
 	for _, test := range []struct {
 		body string

@@ -4,17 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"github.com/google/go-github/v93/github"
 	"github.com/jpillora/backoff"
 	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
@@ -26,24 +23,15 @@ const (
 	workingReply    = "Working on it."
 )
 
-var errInvalidCommentResponse = errors.New("GitHub did not return a result comment ID")
-var errReviewReaction = errors.New("GitHub did not confirm the review reaction")
+var errInvalidCommentResponse = errors.New("provider did not return a result comment ID")
 var checksLine = regexp.MustCompile(`(?i)checks:[ \t]*([^\r\n]+)`)
 
 func (s *Service) acknowledgeSubmission(ctx context.Context, target common.Target, event common.TriggerEvent) {
 	if target.Type == targetPull {
 		s.postFeedback(ctx, target, workingReply)
 	}
-	switch event.Type {
-	case common.EventIssueOpened:
-		owner, repo, _ := strings.Cut(target.Repository, "/")
-		ctx, cancel := context.WithTimeout(ctx, feedbackTimeout)
-		defer cancel()
-		if _, _, err := s.reactions.Reactions.CreateIssueReaction(ctx, owner, repo, target.Number, "eyes"); err != nil {
-			s.logError(ctx, "could not react to triggering issue", err)
-		}
-	case eventIssueComment:
-		s.reactToComment(ctx, target.Repository, event.ID)
+	if event.Type != eventPullReview {
+		s.acknowledge(ctx, target, event, "")
 	}
 }
 
@@ -54,65 +42,22 @@ func (s *Service) acknowledgeControl(ctx context.Context, request common.Control
 	} else if applied && request.Command == common.ControlRestart && request.Target.Type == targetPull {
 		s.postFeedback(ctx, request.Target, workingReply)
 	}
-	switch request.Event.Type {
-	case eventIssueComment:
-		s.reactToComment(ctx, request.Target.Repository, request.Event.ID)
-	case eventPullReview:
-		if err := s.reactToReview(ctx, reviewID); err != nil {
-			s.logError(ctx, "could not react to triggering review", err)
-		}
-	}
+	s.acknowledge(ctx, request.Target, request.Event, reviewID)
 }
 
-func (s *Service) reactToComment(ctx context.Context, repository, commentID string) {
-	owner, repo, _ := strings.Cut(repository, "/")
+func (s *Service) acknowledge(ctx context.Context, t common.Target, e common.TriggerEvent, reviewID string) {
 	ctx, cancel := context.WithTimeout(ctx, feedbackTimeout)
 	defer cancel()
-	id, _ := strconv.ParseInt(commentID, 10, 64)
-	s.logger.DebugContext(ctx, "reacting to triggering comment", "comment_id", id)
-	if _, _, err := s.reactions.Reactions.CreateIssueCommentReaction(ctx, owner, repo, id, "eyes"); err != nil {
-		s.logError(ctx, "could not react to triggering comment", err, "comment_id", id)
+	if err := s.react(ctx, t, e, reviewID); err != nil {
+		s.logError(ctx, "could not react to triggering event", err, "event_id", e.ID)
 	}
-}
-
-// GitHub's REST reaction endpoints cover inline comments, but not the review body.
-func (s *Service) reactToReview(ctx context.Context, nodeID string) error {
-	if nodeID == "" {
-		return errReviewReaction
-	}
-	ctx, cancel := context.WithTimeout(ctx, feedbackTimeout)
-	defer cancel()
-	req, err := s.reactions.NewRequest(ctx, http.MethodPost, "graphql", map[string]any{
-		"query":     `mutation($id: ID!) { addReaction(input: {subjectId: $id, content: EYES}) { reaction { id } } }`,
-		"variables": map[string]string{"id": nodeID},
-	})
-	if err != nil {
-		return err
-	}
-	var result struct {
-		Data struct {
-			AddReaction struct {
-				Reaction struct{ ID string }
-			}
-		}
-	}
-	if _, err := s.reactions.Do(req, &result); err != nil {
-		return err
-	}
-	if result.Data.AddReaction.Reaction.ID == "" {
-		return errReviewReaction
-	}
-	return nil
 }
 
 func (s *Service) postFeedback(ctx context.Context, target common.Target, body string) {
 	ctx, cancel := context.WithTimeout(ctx, feedbackTimeout)
 	defer cancel()
-	owner, repo, _ := strings.Cut(target.Repository, "/")
-	if _, _, err := s.feedback.Issues.CreateComment(ctx, owner, repo, target.Number, github.IssueCommentRequest{
-		Body: body,
-	}); err != nil {
-		s.logError(ctx, "could not post GitHub feedback", err)
+	if _, err := s.postComment(ctx, target, body); err != nil {
+		s.logError(ctx, "could not post feedback", err)
 	}
 }
 
@@ -126,7 +71,7 @@ func (s *Service) deliverComments(ctx context.Context, now int64) error {
 
 func (s *Service) deliverComment(ctx context.Context, execution db.ListPendingCommentsRow, now int64) error {
 	common.LogAttrs(ctx).ExecutionID = execution.ID
-	setTaskLogAttrs(ctx, execution.TaskID, execution.OriginRepository, execution.OriginType, execution.OriginNumber,
+	s.setTaskLogAttrs(ctx, execution.TaskID, execution.OriginRepository, execution.OriginType, execution.OriginNumber,
 		execution.SourceRepository, execution.PullNumber)
 	now = max(now, time.Now().Unix())
 	s.logger.DebugContext(ctx, "delivering result comment", "attempt", execution.CommentAttempts+1, common.LogExecutionStatus, execution.Status)
@@ -157,7 +102,7 @@ func (s *Service) deliverComment(ctx context.Context, execution db.ListPendingCo
 		s.logError(ctx, "cannot decrypt result details", err)
 		return nil
 	}
-	if retryableGitHub(err) {
+	if s.retryable(err) {
 		s.logError(ctx, "will retry result comment", err, "attempt", execution.CommentAttempts+1)
 		return nil
 	}
@@ -170,68 +115,28 @@ func (s *Service) ensureResultComment(ctx context.Context, execution db.ListPend
 	if err != nil {
 		return 0, err
 	}
-	owner, repo, _ := strings.Cut(execution.TargetRepository, "/")
-	number := int(execution.TargetNumber)
-	marker := "<!-- abiline:execution:" + execution.ID + " -->"
+	target := common.Target{
+		Repository: execution.TargetRepository,
+		Type:       execution.TargetType,
+		Number:     int(execution.TargetNumber),
+	}
+	marker := common.ExecutionMarkerPrefix + execution.ID + " -->"
 	if execution.CommentAttempts > 0 {
 		s.logger.DebugContext(ctx, "checking for existing result comment")
-		id, err := s.findResultComment(ctx, owner, repo, number, marker, execution.CommentStartedAt)
+		id, err := s.findResultComment(ctx, target, marker, execution.CommentStartedAt)
 		if err != nil || id != 0 {
 			return id, err
 		}
 	}
 	s.logger.DebugContext(ctx, "posting result comment")
-	comment, _, err := s.feedback.Issues.CreateComment(ctx, owner, repo, number, github.IssueCommentRequest{
-		Body: text + "\n\n" + marker,
-	})
+	id, err := s.postComment(ctx, target, text+"\n\n"+marker)
 	if err != nil {
 		return 0, err
 	}
-	if comment.GetID() <= 0 {
+	if id <= 0 {
 		return 0, errInvalidCommentResponse
 	}
-	return comment.GetID(), nil
-}
-
-func (s *Service) findResultComment(ctx context.Context, owner, repo string, number int, marker string, startedAt sql.NullInt64) (int64, error) {
-	authorID := s.commentAuthorID.Load()
-	if authorID == 0 {
-		user, _, err := s.feedback.Users.Get(ctx, "")
-		if err != nil {
-			return 0, err
-		}
-		authorID = user.GetID()
-		if authorID <= 0 {
-			return 0, errInvalidCommentResponse
-		}
-		s.commentAuthorID.Store(authorID)
-	}
-	options := &github.IssueListCommentsOptions{
-		ListOptions: github.ListOptions{PerPage: 100},
-	}
-	if startedAt.Valid {
-		since := time.Unix(startedAt.Int64, 0).UTC().Add(-time.Minute)
-		options.Since = &since
-	}
-	for {
-		comments, response, err := s.feedback.Issues.ListComments(ctx, owner, repo, number, options)
-		if err != nil {
-			return 0, err
-		}
-		for _, comment := range comments {
-			if comment.GetID() > 0 && comment.GetUser().GetID() == authorID &&
-				strings.HasSuffix(strings.TrimSpace(comment.GetBody()), marker) {
-				return comment.GetID(), nil
-			}
-		}
-		if response.NextPage == 0 {
-			return 0, nil
-		}
-		if response.NextPage <= options.Page {
-			return 0, errGitHub
-		}
-		options.Page = response.NextPage
-	}
+	return id, nil
 }
 
 func (s *Service) resultText(execution db.ListPendingCommentsRow) (string, error) {
@@ -264,8 +169,7 @@ func (s *Service) resultText(execution db.ListPendingCommentsRow) (string, error
 		text += "\n\n" + truncateComment(report, reportLimit)
 	}
 	if execution.PullNumber.Valid {
-		text += fmt.Sprintf("\n\nPull request: https://github.com/%s/pull/%d",
-			execution.SourceRepository, execution.PullNumber.Int64)
+		text += "\n\n" + s.pullLink(execution.SourceRepository, execution.PullNumber.Int64)
 	}
 	return strings.ToValidUTF8(text, string(utf8.RuneError)), nil
 }
@@ -282,7 +186,10 @@ func (s *Service) redact(text string) string {
 }
 
 func (s *Service) secretValues(environment map[string]string, excludeNames ...string) []string {
-	secrets := []string{s.cfg.APIKey, s.cfg.GitHubPAT, os.Getenv("TASK_ENCRYPTION_KEY")}
+	secrets := []string{s.cfg.APIKey, os.Getenv("TASK_ENCRYPTION_KEY")}
+	for _, service := range s.controller.services {
+		secrets = append(secrets, service.cfg.GitToken)
+	}
 	for name, value := range environment {
 		if !slices.Contains(excludeNames, name) {
 			secrets = append(secrets, value)
@@ -330,16 +237,6 @@ func retrySeconds(attempt int64) int64 {
 	return int64(delays.ForAttempt(float64(attempt)) / time.Second)
 }
 
-func retryableGitHub(err error) bool {
-	var rate *github.RateLimitError
-	var abuse *github.AbuseRateLimitError
-	if errors.As(err, &rate) || errors.As(err, &abuse) {
-		return true
-	}
-	response, ok := errors.AsType[*github.ErrorResponse](err)
-	if !ok || response.Response == nil {
-		return true
-	}
-	status := response.Response.StatusCode
+func retryableStatus(status int) bool {
 	return status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500
 }

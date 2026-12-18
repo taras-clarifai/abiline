@@ -12,13 +12,10 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
-	"github.com/google/go-github/v93/github"
 	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
-	"gitlab.com/intmaker/abiline/pkg/runner"
 	"golang.org/x/time/rate"
 )
 
@@ -34,23 +31,37 @@ var (
 	admissionHash     = maphash.MakeSeed()
 )
 
+type Controller struct {
+	services  []*Service
+	queueMu   sync.Mutex
+	workReady chan struct{}
+}
+
+func NewController(services ...*Service) *Controller {
+	c := &Controller{
+		services:  services,
+		workReady: make(chan struct{}, 1),
+	}
+	for _, s := range services {
+		s.controller = c
+	}
+	return c
+}
+
 type Service struct {
-	cfg               *Config
-	store             *db.Store
-	cipher            *db.Cipher
-	github            *github.Client
-	feedback          *github.Client
-	reactions         *github.Client
+	cfg    *Config
+	store  *db.Store
+	cipher *db.Cipher
+	provider
 	logger            *slog.Logger
 	maintenance       []maintenanceJob
 	remoteURL         func(string) string
-	workReady         chan struct{}
+	controller        *Controller
 	bootID            string
 	systemdInvocation string
 	admissionLocks    [64]sync.Mutex
 	runsMu            sync.Mutex
 	runs              map[string]*activeRun
-	commentAuthorID   atomic.Int64
 }
 
 // A closure lookup and the final check before reserving the same target must not overlap.
@@ -58,7 +69,29 @@ func (s *Service) admissionLock(t common.Target) *sync.Mutex {
 	return &s.admissionLocks[maphash.Comparable(admissionHash, t)%uint64(len(s.admissionLocks))]
 }
 
-func NewService(cfg *Config, store *db.Store, github *github.Client, logger *slog.Logger) (*Service, error) {
+func NewService(cfg *Config, store *db.Store, logger *slog.Logger) (*Service, error) {
+	if cfg.GitLab != nil {
+		unbound, err := store.HasUnboundGitLabTasks(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		if unbound {
+			return nil, errGitLabUnbound
+		}
+		host, err := newGitLabHost(cfg, store)
+		if err != nil {
+			return nil, err
+		}
+		return newService(cfg, store, host, logger)
+	}
+	host, err := newGitHubHost(cfg, logger)
+	if err != nil {
+		return nil, err
+	}
+	return newService(cfg, store, host, logger)
+}
+
+func newService(cfg *Config, store *db.Store, host provider, logger *slog.Logger) (*Service, error) {
 	cipher, err := db.NewCipher(cfg.EncryptionKey)
 	if err != nil {
 		return nil, err
@@ -67,29 +100,18 @@ func NewService(cfg *Config, store *db.Store, github *github.Client, logger *slo
 	if err != nil {
 		return nil, err
 	}
-	// Keep reaction, comment and task API rate-limit caches independent.
-	feedback, err := github.Clone()
-	if err != nil {
-		return nil, err
-	}
-	reactions, err := github.Clone()
-	if err != nil {
-		return nil, err
-	}
 	service := &Service{
 		cfg:               cfg,
 		store:             store,
 		cipher:            cipher,
-		github:            github,
-		feedback:          feedback,
-		reactions:         reactions,
+		provider:          host,
 		logger:            logger,
-		remoteURL:         runner.GitHubRemote,
-		workReady:         make(chan struct{}, 1),
+		remoteURL:         func(repo string) string { return cfg.gitBase() + "/" + repo + ".git" },
 		runs:              make(map[string]*activeRun),
 		bootID:            strings.TrimSpace(string(boot)),
 		systemdInvocation: currentSystemdInvocation(),
 	}
+	NewController(service)
 	service.maintenance = []maintenanceJob{
 		newMaintenanceJob("expire idle tasks", service.expireTasks, requestTimeout),
 		newMaintenanceJob("deliver pending comments", service.deliverComments, 0),
@@ -103,8 +125,12 @@ func NewService(cfg *Config, store *db.Store, github *github.Client, logger *slo
 	return service, nil
 }
 
+func (c *Controller) Handler() http.Handler {
+	return c.handler(rate.Every(time.Second))
+}
+
 func (s *Service) Handler() http.Handler {
-	return s.handler(rate.Every(time.Second))
+	return s.controller.Handler()
 }
 
 func (s *Service) limitRequests(limiter, warnings *rate.Limiter, next http.Handler) http.Handler {
@@ -123,7 +149,8 @@ func (s *Service) limitRequests(limiter, warnings *rate.Limiter, next http.Handl
 	})
 }
 
-func (s *Service) handler(limit rate.Limit) http.Handler {
+func (c *Controller) handler(limit rate.Limit) http.Handler {
+	s := c.services[0]
 	authenticated := rate.NewLimiter(limit, 5)
 	rejected := rate.NewLimiter(limit, 5)
 	rejectedWarnings := rate.NewLimiter(rate.Every(time.Second), 1)
@@ -141,10 +168,16 @@ func (s *Service) handler(limit rate.Limit) http.Handler {
 		return common.BearerAuth(s.cfg.APIKey, s.limitRequests(authenticated, nil, logged), denied)
 	}
 	mux := http.NewServeMux()
-	mux.Handle("POST "+common.EndpointTasksInit, protected(s.initTask))
-	mux.Handle("POST "+common.EndpointTasks, protected(s.submitTask))
-	mux.Handle("POST "+common.EndpointTasksControl, protected(s.controlTask))
-	mux.Handle("POST "+common.EndpointTasksFinalize, protected(s.finalizeTask))
+	for _, service := range c.services {
+		if host, ok := service.provider.(*gitLabHost); ok {
+			mux.Handle("POST "+common.EndpointEvents, protected(service.gitLabEvent(host)))
+		} else {
+			mux.Handle("POST "+common.EndpointTasksInit, protected(service.initTask))
+			mux.Handle("POST "+common.EndpointTasks, protected(service.submitTask))
+			mux.Handle("POST "+common.EndpointTasksControl, protected(service.controlTask))
+			mux.Handle("POST "+common.EndpointTasksFinalize, protected(service.finalizeTask))
+		}
+	}
 	unknown := s.limitRequests(rejected, rejectedWarnings, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		probe := *r
 		probe.Method = http.MethodPost
@@ -174,6 +207,7 @@ type rejection struct {
 }
 
 func (e rejection) Error() string { return e.reason }
+
 func (e rejection) Unwrap() error { return e.kind }
 
 func reject(kind error, reason string) error {
@@ -227,6 +261,8 @@ func (s *Service) respondError(w http.ResponseWriter, r *http.Request, err error
 		status, message = http.StatusConflict, errConflict.Error()
 	case errors.Is(err, errGitHub):
 		status, message = http.StatusBadGateway, errGitHub.Error()
+	case errors.Is(err, errGitLab):
+		status, message = http.StatusBadGateway, errGitLab.Error()
 	default:
 		s.logError(r.Context(), "request failed", err, common.LogStatus, status)
 	}

@@ -25,7 +25,7 @@ IFS=' ' read -r local source ref old || exit 1
 
 func (w Workspace) RemoteHead(ctx context.Context, pat string) (string, error) {
 	ref := "refs/heads/" + w.Branch
-	value, err := controllerGit(ctx, w.Repository, pat, "ls-remote", "--refs", w.Remote, ref)
+	value, err := controllerGit(ctx, w.Repository, w.auth(pat), "ls-remote", "--refs", w.Remote, ref)
 	if err != nil || value == "" {
 		return value, err
 	}
@@ -37,7 +37,7 @@ func (w Workspace) RemoteHead(ctx context.Context, pat string) (string, error) {
 }
 
 func (w Workspace) verifyCandidate(ctx context.Context, execution, candidate string) error {
-	pinned, err := controllerGit(ctx, w.Repository, "", "rev-parse", "--verify", "refs/abiline/candidates/"+execution)
+	pinned, err := w.bareGit(ctx, "rev-parse", "--verify", "refs/abiline/candidates/"+execution)
 	if err != nil || pinned != candidate || !shaPattern.MatchString(candidate) {
 		return errors.Join(ErrWorkspaceIdentity, err)
 	}
@@ -98,7 +98,7 @@ func (w Workspace) Push(ctx context.Context, pat, execution, candidate, expected
 		return ErrRemoteChanged
 	}
 	if expected != "" {
-		if _, err := controllerGit(ctx, w.Repository, "", "merge-base", "--is-ancestor", expected, candidate); err != nil {
+		if _, err := w.bareGit(ctx, "merge-base", "--is-ancestor", expected, candidate); err != nil {
 			return errors.Join(ErrRemoteChanged, err)
 		}
 	} else {
@@ -115,7 +115,7 @@ func (w Workspace) Push(ctx context.Context, pat, execution, candidate, expected
 		return err
 	}
 	ref := "refs/heads/" + w.Branch
-	cmd := controllerCommand(ctx, w.Repository, pat, "-c", "core.hooksPath="+hooks, "push", "--porcelain", "--no-follow-tags",
+	cmd := controllerCommand(ctx, w.Repository, w.auth(pat), "-c", "core.hooksPath="+hooks, "push", "--porcelain", "--no-follow-tags",
 		"--recurse-submodules=no", w.Remote, candidate+":"+ref)
 	cmd.Env = append(cmd.Env, "ABILINE_CANDIDATE="+candidate, "ABILINE_PUSH_REF="+ref, "ABILINE_EXPECTED="+expected)
 	diagnostics := &boundedOutput{limit: 32 << 10}

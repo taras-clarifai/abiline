@@ -31,7 +31,7 @@ import (
 )
 
 func (s *Service) routes() http.Handler {
-	return s.handler(rate.Inf)
+	return s.controller.handler(rate.Inf)
 }
 
 const initIssue = `{"target":{"repository":"Owner/Tracker","type":"issue","number":42},
@@ -1367,10 +1367,6 @@ func newIssueFixture(t *testing.T, allowed []string, extraHandlers ...func(http.
 	}))
 	t.Cleanup(api.Close)
 	baseURL := api.URL + "/"
-	gitHub, err := github.NewClient(github.WithHTTPClient(api.Client()), github.WithURLs(&baseURL, nil))
-	if err != nil {
-		t.Fatal(err)
-	}
 	path := filepath.Join(t.TempDir(), "tasks.sqlite")
 	store, err := db.Open(context.Background(), path)
 	if err != nil {
@@ -1379,14 +1375,23 @@ func newIssueFixture(t *testing.T, allowed []string, extraHandlers ...func(http.
 	cfg := &Config{
 		APIKey:        "key",
 		ControlBot:    "abi",
-		AllowedUsers:  allowed,
 		EncryptionKey: make([]byte, 32),
 		DatabasePath:  path,
 		Environment: EnvironmentConfig{
 			TTLSeconds: 172800,
 		},
 	}
-	service, err := NewService(cfg, store, gitHub, common.NewLogger(io.Discard))
+	if allowed != nil {
+		cfg.GitHub = &GitHubConfig{
+			AllowedUsers: allowed,
+		}
+	}
+	logger := common.NewLogger(io.Discard)
+	host, err := newGitHubHost(cfg, logger, github.WithHTTPClient(api.Client()), github.WithURLs(&baseURL, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := newService(cfg, store, host, logger)
 	if err != nil {
 		t.Fatal(errors.Join(err, store.Close()))
 	}

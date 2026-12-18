@@ -245,6 +245,37 @@ func TestIntegrationIssueFollowupOnReadyPull(t *testing.T) {
 	}
 }
 
+func TestIntegrationGitLabTargetLogs(t *testing.T) {
+	fixture := workerFixture(t)
+	fixture.cfg.GitLab = gitLabTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v4/projects/7" {
+			fmt.Fprint(w, `{"id":7,"path_with_namespace":"team/sub/code","namespace":{"kind":"group"}}`)
+			return
+		}
+		t.Errorf("unexpected GitLab request: %s", r.URL)
+	})
+	var logs bytes.Buffer
+	service, err := NewService(fixture.cfg, fixture.store, common.NewLogger(&logs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := service.Handler()
+	for _, kind := range []string{"issue", "pull_request"} {
+		body := fmt.Sprintf(`{"project_id":7,"target":%q,"number":5,"event":"closed"}`, kind)
+		if got := post(handler, "/events", "key", body); got.Code != 204 {
+			t.Fatalf("close: %d %s", got.Code, got.Body)
+		}
+		var event map[string]any
+		if err := json.NewDecoder(&logs).Decode(&event); err != nil {
+			t.Fatal(err)
+		}
+		if event["provider"] != "gitlab" || event[kind] != "team/sub/code#5" ||
+			event["github_issue"] != nil || event["github_pr"] != nil {
+			t.Errorf("unexpected GitLab target: %v", event)
+		}
+	}
+}
+
 func TestIntegrationTaskRouteLogs(t *testing.T) {
 	service, store, _ := newIssueFixture(t, []string{"maintainer"}, func(w http.ResponseWriter, r *http.Request) bool {
 		if r.URL.Path != "/repos/owner/backend/pulls/12" {
@@ -270,7 +301,8 @@ func TestIntegrationTaskRouteLogs(t *testing.T) {
 		if err := decoder.Decode(&event); err != nil {
 			t.Fatalf("read log for %s: %v", route, err)
 		}
-		if event["request_id"] != requestID || event["route"] != "POST "+route ||
+		if event["provider"] != "github" || event["issue"] != "owner/tracker#42" || event["pull_request"] != event["github_pr"] ||
+			event["request_id"] != requestID || event["route"] != "POST "+route ||
 			event["github_issue"] != "owner/tracker#42" || event["task_id"] != taskID {
 			t.Fatalf("unexpected request log: %v", event)
 		}

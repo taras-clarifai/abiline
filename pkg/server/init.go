@@ -5,14 +5,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/google/go-github/v93/github"
 	"github.com/google/uuid"
 	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
@@ -27,23 +25,23 @@ const (
 
 var commitSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-func validateRequestTarget(ctx context.Context, t *common.Target) error {
+func (s *Service) validateRequestTarget(ctx context.Context, t *common.Target) error {
 	t.Repository = strings.ToLower(t.Repository)
-	if (t.Type != targetIssue && t.Type != targetPull) || t.Number <= 0 || !common.ValidateGitHubRepository(t.Repository) {
+	if (t.Type != targetIssue && t.Type != targetPull) || t.Number <= 0 || !s.cfg.validRepository(t.Repository) {
 		return reject(errInvalidRequest, "invalid target repository, type or number")
 	}
-	setGitHubTarget(common.LogAttrs(ctx), t.Repository, t.Type, int64(t.Number))
+	s.setTargetLogAttrs(common.LogAttrs(ctx), t.Repository, t.Type, int64(t.Number))
 	return nil
 }
 
-func validateIssueSource(source *common.IssueSource, allowDefaultBranch bool) bool {
+func (s *Service) validateIssueSource(source *common.IssueSource, allowDefaultBranch bool) bool {
 	source.Repository = strings.ToLower(source.Repository)
-	return common.ValidateGitHubRepository(source.Repository) &&
+	return s.cfg.validRepository(source.Repository) &&
 		(allowDefaultBranch && source.BaseBranch == "" || validBranch(source.BaseBranch))
 }
 
-func validateTrigger(ctx context.Context, t *common.Target, e common.TriggerEvent) error {
-	if err := validateRequestTarget(ctx, t); err != nil {
+func (s *Service) validateTrigger(ctx context.Context, t *common.Target, e common.TriggerEvent) error {
+	if err := s.validateRequestTarget(ctx, t); err != nil {
 		return err
 	}
 	id, err := strconv.ParseInt(e.ID, 10, 64)
@@ -102,11 +100,8 @@ func (s *Service) initTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) reserve(ctx context.Context, request common.InitRequest) (common.InitResponse, error) {
-	if err := validateTrigger(ctx, &request.Target, request.Event); err != nil {
+	if err := s.validateTrigger(ctx, &request.Target, request.Event); err != nil {
 		return common.InitResponse{}, err
-	}
-	if _, ok := s.cfg.TaskTags[request.Tag]; request.Tag != "" && !ok {
-		return common.InitResponse{}, reject(errInvalidRequest, "unknown task tag")
 	}
 	t := request.Target
 	s.logger.DebugContext(ctx, "reserving task", "event_type", request.Event.Type, "event_id", request.Event.ID)
@@ -116,20 +111,32 @@ func (s *Service) reserve(ctx context.Context, request common.InitRequest) (comm
 		return s.reservePull(ctx, request)
 	}
 	source := request.Source
-	if source != nil && (request.NewIssueSource != nil || !validateIssueSource(source, false)) {
+	if source != nil && (request.NewIssueSource != nil || !s.validateIssueSource(source, false)) {
 		return common.InitResponse{}, reject(errInvalidRequest, "source requires a repository and base branch and cannot be combined with new_issue_source")
 	}
 	if err := s.verifyIssueTrigger(ctx, t, request.Event, ""); err != nil {
 		return common.InitResponse{}, err
 	}
 
-	reply, err := s.existingReservation(ctx, request, nil)
+	return s.reserveVerified(ctx, request, nil)
+}
+
+func (s *Service) reserveVerified(ctx context.Context, request common.InitRequest, pull *pullRequest) (common.InitResponse, error) {
+	t := request.Target
+	if _, ok := s.cfg.TaskTags[request.Tag]; request.Tag != "" && !ok {
+		return common.InitResponse{}, reject(errInvalidRequest, "unknown task tag")
+	}
+	reply, err := s.existingReservation(ctx, request, pull)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return reply, err
 	}
+	if pull != nil {
+		return s.reserveNewPull(ctx, request, pull)
+	}
+	source := request.Source
 	if source == nil {
 		source = request.NewIssueSource
-		if source == nil || !validateIssueSource(source, true) {
+		if source == nil || !s.validateIssueSource(source, true) {
 			return common.InitResponse{}, reject(errInvalidRequest, "a new issue task requires a valid source repository and optional base branch")
 		}
 	}
@@ -145,7 +152,7 @@ func (s *Service) reserve(ctx context.Context, request common.InitRequest) (comm
 	return s.insertReservation(ctx, request, nil)
 }
 
-func (s *Service) insertReservation(ctx context.Context, request common.InitRequest, pull *github.PullRequest) (common.InitResponse, error) {
+func (s *Service) insertReservation(ctx context.Context, request common.InitRequest, pull *pullRequest) (common.InitResponse, error) {
 	params := db.ReserveTaskParams{
 		ID:               "task_" + uuid.NewString(),
 		OriginType:       request.Target.Type,
@@ -160,13 +167,13 @@ func (s *Service) insertReservation(ctx context.Context, request common.InitRequ
 	}
 	if pull != nil {
 		params.SourceRepository = request.Target.Repository
-		params.BaseBranch = pull.GetBase().GetRef()
-		params.Branch = pull.GetHead().GetRef()
+		params.BaseBranch = pull.base
+		params.Branch = pull.branch
 		params.PullNumber = sql.NullInt64{
 			Int64: params.OriginNumber,
 			Valid: true,
 		}
-		params.ExpectedSha = pull.GetHead().GetSHA()
+		params.ExpectedSha = pull.sha
 		params.PublishedSha = params.ExpectedSha
 	} else {
 		source := request.Source
@@ -183,7 +190,7 @@ func (s *Service) insertReservation(ctx context.Context, request common.InitRequ
 	params.TagSetup = len(tag.Setup) != 0
 	params.TagCleanup = len(tag.Cleanup) != 0
 	var rows int64
-	err = s.store.Transaction(ctx, func(q *db.Queries) error {
+	err = s.queueTransaction(ctx, func(q *db.Queries) error {
 		var err error
 		rows, err = q.ReserveTask(ctx, params)
 		if err != nil || rows == 0 {
@@ -223,12 +230,12 @@ func checkTaskEvent(task db.Task, event common.TriggerEvent) error {
 	return nil
 }
 
-func (s *Service) existingReservation(ctx context.Context, request common.InitRequest, pull *github.PullRequest) (common.InitResponse, error) {
+func (s *Service) existingReservation(ctx context.Context, request common.InitRequest, pull *pullRequest) (common.InitResponse, error) {
 	task, err := taskForTarget(ctx, s.store.Queries, request.Target)
 	if err != nil {
 		return common.InitResponse{}, err
 	}
-	setStoredTaskLogAttrs(ctx, task)
+	s.setStoredTaskLogAttrs(ctx, task)
 	s.logger.DebugContext(ctx, "found existing task", "lifecycle", task.Lifecycle, "initialized", task.InitializedAt.Valid)
 	if err := checkTaskEvent(task, request.Event); err != nil {
 		return common.InitResponse{}, err
@@ -264,18 +271,14 @@ func (s *Service) verifyIssueState(ctx context.Context, repository string, numbe
 	return err
 }
 
-func (s *Service) verifiedIssue(ctx context.Context, repository string, number int, state string) (*github.Issue, error) {
-	owner, repo, _ := strings.Cut(repository, "/")
-	issue, response, err := s.github.Issues.Get(ctx, owner, repo, number)
+func (s *Service) verifiedIssue(ctx context.Context, repository string, number int, state string) (issueInfo, error) {
+	issue, err := s.issue(ctx, repository, number)
 	if err != nil {
-		return nil, s.githubValidationError(ctx, "get issue", response, err)
+		return issueInfo{}, err
 	}
-	s.logger.DebugContext(ctx, "checking issue state", "expected_state", state, "actual_state", issue.GetState())
-	if issue.GetNumber() != number || issue.IsPullRequest() {
-		return nil, reject(errNotFound, "GitHub did not return the requested issue")
-	}
-	if issue.GetState() != state {
-		return nil, reject(errConflict, "issue must be "+state)
+	s.logger.DebugContext(ctx, "checking issue state", "expected_state", state, "actual_state", issue.state)
+	if issue.state != state {
+		return issueInfo{}, reject(errConflict, "issue must be "+state)
 	}
 	return issue, nil
 }
@@ -289,15 +292,9 @@ func (s *Service) verifyIssueTrigger(ctx context.Context, t common.Target, event
 		_, err := s.verifiedComment(ctx, t, event)
 		return err
 	}
-	if strconv.FormatInt(issue.GetID(), 10) != event.ID {
-		return reject(errInvalidRequest, "opening event ID does not match the issue")
-	}
-	if err := s.authorize(issue.GetUser().GetLogin()); err != nil {
+	request, _, err := s.issueStart(issue, event)
+	if err != nil {
 		return err
-	}
-	request, _ := mention.ParseIssueStart(issue.GetBody(), issue.GetTitle(), s.cfg.ControlBot)
-	if request == "" {
-		return reject(errInvalidRequest, "issue does not contain a valid task-start request")
 	}
 	if message != "" && message != request {
 		return reject(errInvalidRequest, "submission does not match the current issue request")
@@ -305,77 +302,37 @@ func (s *Service) verifyIssueTrigger(ctx context.Context, t common.Target, event
 	return nil
 }
 
-func (s *Service) verifiedComment(ctx context.Context, t common.Target, e common.TriggerEvent) (*github.IssueComment, error) {
-	s.logger.DebugContext(ctx, "verifying triggering comment", "comment_id", e.ID)
-	owner, repo, _ := strings.Cut(t.Repository, "/")
-	id, _ := strconv.ParseInt(e.ID, 10, 64)
-	comment, response, err := s.github.Issues.GetComment(ctx, owner, repo, id)
-	if err != nil {
-		return nil, s.githubValidationError(ctx, "get comment", response, err)
+func (s *Service) issueStart(issue issueInfo, event common.TriggerEvent) (string, mention.Directives, error) {
+	if strconv.FormatInt(issue.id, 10) != event.ID {
+		return "", mention.Directives{}, reject(errInvalidRequest, "opening event ID does not match the issue")
 	}
-	wantURL := fmt.Sprintf("https://api.github.com/repos/%s/issues/%d", t.Repository, t.Number)
-	if comment.GetID() != id || !strings.EqualFold(comment.GetIssueURL(), wantURL) {
-		return nil, reject(errInvalidRequest, "triggering comment does not belong to the requested target")
+	if err := s.cfg.authorize(issue.author); err != nil {
+		return "", mention.Directives{}, err
 	}
-	return comment, s.authorize(comment.GetUser().GetLogin())
+	request, directives := mention.ParseIssueStart(issue.body, issue.title, s.cfg.ControlBot)
+	if request == "" {
+		return "", mention.Directives{}, reject(errInvalidRequest, "issue does not contain a valid task-start request")
+	}
+	return request, directives, nil
 }
 
-func (s *Service) authorize(login string) error {
-	if login == "" || len(s.cfg.AllowedUsers) != 0 && !slices.ContainsFunc(s.cfg.AllowedUsers, func(allowed string) bool {
+func (s *Service) verifiedComment(ctx context.Context, t common.Target, e common.TriggerEvent) (commentInfo, error) {
+	id, _ := strconv.ParseInt(e.ID, 10, 64)
+	c, err := s.comment(ctx, t, id)
+	if err != nil {
+		return commentInfo{}, err
+	}
+	return c, s.cfg.authorize(c.author)
+}
+
+func (c *Config) authorize(login string) error {
+	users := c.allowedUsers()
+	if login == "" || len(users) != 0 && !slices.ContainsFunc(users, func(allowed string) bool {
 		return strings.EqualFold(login, allowed)
 	}) {
 		return errNotAllowed
 	}
 	return nil
-}
-
-func (s *Service) verifySource(ctx context.Context, source *common.IssueSource) error {
-	s.logger.DebugContext(ctx, "checking source repository", "repository", source.Repository, "base_branch", source.BaseBranch)
-	owner, repo, _ := strings.Cut(source.Repository, "/")
-	result, response, err := s.github.Repositories.Get(ctx, owner, repo)
-	if err != nil {
-		return s.githubValidationError(ctx, "get source repository", response, err)
-	}
-	switch {
-	case !strings.EqualFold(result.GetFullName(), source.Repository):
-		return reject(errNotFound, "GitHub returned a different source repository")
-	case result.GetArchived():
-		return errRepoArchived
-	case result.GetDisabled():
-		return errRepoDisabled
-	case !result.GetPermissions().GetPush():
-		return errNoPushAccess
-	}
-	if source.BaseBranch == "" {
-		source.BaseBranch = result.GetDefaultBranch()
-		if !validBranch(source.BaseBranch) {
-			return reject(errInvalidRequest, "source repository has no valid default branch")
-		}
-	}
-	ref := "refs/heads/" + source.BaseBranch
-	actual, response, err := s.github.Git.GetRef(ctx, owner, repo, ref)
-	if err != nil {
-		return s.githubValidationError(ctx, "get source branch", response, err)
-	}
-	if actual.GetRef() != ref || !commitSHA.MatchString(actual.GetObject().GetSHA()) {
-		return reject(errNotFound, "source branch did not resolve to a valid commit")
-	}
-	return nil
-}
-
-func (s *Service) githubValidationError(ctx context.Context, step string, response *github.Response, err error) error {
-	if response != nil && response.Response != nil {
-		s.logFailure(ctx, "GitHub validation failed", errGitHub.Error(), response.Response, "step", step)
-		if response.StatusCode >= 200 && response.StatusCode < 300 {
-			return reject(errGitHub, step+": GitHub returned an invalid response")
-		}
-		if response.StatusCode == http.StatusNotFound {
-			return reject(errNotFound, step+": GitHub returned 404; check the target and server token access")
-		}
-		return reject(errGitHub, fmt.Sprintf("%s: GitHub returned HTTP %d", step, response.StatusCode))
-	}
-	s.logError(ctx, "GitHub validation failed", err, "step", step)
-	return reject(errGitHub, step+": GitHub validation unavailable")
 }
 
 func validBranch(branch string) bool {

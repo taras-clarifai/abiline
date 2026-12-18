@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-github/v93/github"
 	"gitlab.com/intmaker/abiline/pkg/db"
 	"gitlab.com/intmaker/abiline/pkg/runner"
 )
@@ -518,26 +517,19 @@ func TestIntegrationExistingPRPublicationHead(t *testing.T) {
 		BaseBranch:       "main",
 		PublishedSha:     published,
 	}
-	repo := &github.Repository{
-		FullName: github.Ptr(task.SourceRepository),
-	}
-	pull := &github.PullRequest{
-		Number: github.Ptr(12),
-		State:  github.Ptr("open"),
-		Base: &github.PullRequestBranch{
-			Ref:  github.Ptr(task.BaseBranch),
-			Repo: repo,
-		},
-		Head: &github.PullRequestBranch{
-			Ref:  github.Ptr(task.Branch),
-			Repo: repo,
-			SHA:  github.Ptr(task.PublishedSha),
-		},
+	pull := &pullRequest{
+		number:   12,
+		state:    "open",
+		branch:   task.Branch,
+		base:     task.BaseBranch,
+		headRepo: task.SourceRepository,
+		baseRepo: task.SourceRepository,
+		sha:      published,
 	}
 	if err := service.verifyPublicationHead(context.Background(), task, pull, "candidate"); err != nil {
 		t.Fatal(err)
 	}
-	pull.Head.SHA = github.Ptr("changed")
+	pull.sha = "changed"
 	if err := service.verifyPublicationHead(context.Background(), task, pull, "candidate"); !errors.Is(err, errPublicationInvalid) {
 		t.Fatalf("changed head was not rejected: %v", err)
 	}

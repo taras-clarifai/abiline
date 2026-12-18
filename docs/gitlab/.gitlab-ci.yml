@@ -1,0 +1,10 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "trigger" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+
+dispatch:
+  tags: [abi]
+  variables:
+    GIT_STRATEGY: empty
+  script:
+    - abi-cli gitlab --event "$TRIGGER_PAYLOAD"

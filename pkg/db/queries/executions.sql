@@ -1,11 +1,14 @@
 -- name: GetExecutionByEvent :one
-SELECT e.id, e.task_id, e.receipt, e.message, e.status, e.comment_state,
+SELECT e.id, e.task_id, e.target_type, e.target_number, e.receipt, e.message, e.status, e.comment_state,
        t.origin_repository, t.origin_type, t.origin_number, t.source_repository, t.pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id
 WHERE e.target_repository = ? AND e.event_type = ? AND e.event_id = ?;
 
 -- name: CountQueuedExecutions :one
 SELECT count(*) FROM executions WHERE status = 'queued';
+
+-- name: CountConcurrentExecutions :one
+SELECT count(*) FROM executions WHERE status IN ('preparing', 'running', 'publishing');
 
 -- name: EnqueueExecution :exec
 INSERT INTO executions (
@@ -46,7 +49,7 @@ UPDATE executions SET status = 'cancelled', finished_at = unixepoch(), comment_s
 WHERE id = ? AND status = 'queued';
 
 -- name: ListPendingComments :many
-SELECT e.id, e.task_id, e.target_repository, e.target_number, e.status, e.comment_attempts, e.comment_started_at,
+SELECT e.id, e.task_id, e.target_repository, e.target_type, e.target_number, e.status, e.comment_attempts, e.comment_started_at,
        e.result, e.error, t.origin_repository, t.origin_type, t.origin_number, t.source_repository, t.pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id
 WHERE e.comment_state = 'pending' AND e.comment_after <= ?

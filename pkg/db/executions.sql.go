@@ -139,6 +139,17 @@ func (q *Queries) ClaimExecution(ctx context.Context, arg ClaimExecutionParams) 
 	return i, err
 }
 
+const countConcurrentExecutions = `-- name: CountConcurrentExecutions :one
+SELECT count(*) FROM executions WHERE status IN ('preparing', 'running', 'publishing')
+`
+
+func (q *Queries) CountConcurrentExecutions(ctx context.Context) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countConcurrentExecutions)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countQueuedExecutions = `-- name: CountQueuedExecutions :one
 SELECT count(*) FROM executions WHERE status = 'queued'
 `
@@ -222,7 +233,7 @@ func (q *Queries) FinishExecution(ctx context.Context, arg FinishExecutionParams
 }
 
 const getExecutionByEvent = `-- name: GetExecutionByEvent :one
-SELECT e.id, e.task_id, e.receipt, e.message, e.status, e.comment_state,
+SELECT e.id, e.task_id, e.target_type, e.target_number, e.receipt, e.message, e.status, e.comment_state,
        t.origin_repository, t.origin_type, t.origin_number, t.source_repository, t.pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id
 WHERE e.target_repository = ? AND e.event_type = ? AND e.event_id = ?
@@ -237,6 +248,8 @@ type GetExecutionByEventParams struct {
 type GetExecutionByEventRow struct {
 	ID               string
 	TaskID           string
+	TargetType       string
+	TargetNumber     int64
 	Receipt          []byte
 	Message          []byte
 	Status           string
@@ -254,6 +267,8 @@ func (q *Queries) GetExecutionByEvent(ctx context.Context, arg GetExecutionByEve
 	err := row.Scan(
 		&i.ID,
 		&i.TaskID,
+		&i.TargetType,
+		&i.TargetNumber,
 		&i.Receipt,
 		&i.Message,
 		&i.Status,
@@ -441,7 +456,7 @@ func (q *Queries) ListInterruptedExecutions(ctx context.Context) ([]ListInterrup
 }
 
 const listPendingComments = `-- name: ListPendingComments :many
-SELECT e.id, e.task_id, e.target_repository, e.target_number, e.status, e.comment_attempts, e.comment_started_at,
+SELECT e.id, e.task_id, e.target_repository, e.target_type, e.target_number, e.status, e.comment_attempts, e.comment_started_at,
        e.result, e.error, t.origin_repository, t.origin_type, t.origin_number, t.source_repository, t.pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id
 WHERE e.comment_state = 'pending' AND e.comment_after <= ?
@@ -452,6 +467,7 @@ type ListPendingCommentsRow struct {
 	ID               string
 	TaskID           string
 	TargetRepository string
+	TargetType       string
 	TargetNumber     int64
 	Status           string
 	CommentAttempts  int64
@@ -478,6 +494,7 @@ func (q *Queries) ListPendingComments(ctx context.Context, commentAfter int64) (
 			&i.ID,
 			&i.TaskID,
 			&i.TargetRepository,
+			&i.TargetType,
 			&i.TargetNumber,
 			&i.Status,
 			&i.CommentAttempts,

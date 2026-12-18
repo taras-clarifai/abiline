@@ -3,12 +3,8 @@ package server
 import (
 	"context"
 	"errors"
-	"net/http"
-	"net/url"
-	"slices"
-	"strings"
 
-	"github.com/google/go-github/v93/github"
+	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
 )
 
@@ -26,7 +22,7 @@ func (s *Service) reconcileLabels(ctx context.Context, now int64) error {
 }
 
 func (s *Service) reconcileLabel(ctx context.Context, task db.ListPendingLabelsRow, now int64) error {
-	setTaskLogAttrs(ctx, task.ID, task.OriginRepository, task.OriginType, task.OriginNumber, task.SourceRepository, task.PullNumber)
+	s.setTaskLogAttrs(ctx, task.ID, task.OriginRepository, task.OriginType, task.OriginNumber, task.SourceRepository, task.PullNumber)
 	delivery := db.RecordLabelDeliveryParams{
 		ID:             task.ID,
 		LabelDelivered: task.Fingerprint,
@@ -66,52 +62,18 @@ func (s *Service) labelTask(ctx context.Context, task db.ListPendingLabelsRow) e
 	label := s.cfg.Agent.Name + ": " + task.Progress
 	var issueErr error
 	if task.OriginType == targetIssue {
-		issueErr = s.applyLabel(ctx, task.OriginRepository, int(task.OriginNumber), label)
+		issueErr = s.applyLabel(ctx, common.Target{
+			Repository: task.OriginRepository,
+			Number:     int(task.OriginNumber),
+			Type:       targetIssue,
+		}, label)
 	}
 	if task.PullNumber.Valid {
-		return errors.Join(issueErr, s.applyLabel(ctx, task.SourceRepository, int(task.PullNumber.Int64), label))
+		return errors.Join(issueErr, s.applyLabel(ctx, common.Target{
+			Repository: task.SourceRepository,
+			Number:     int(task.PullNumber.Int64),
+			Type:       targetPull,
+		}, label))
 	}
 	return issueErr
-}
-
-func (s *Service) applyLabel(ctx context.Context, repository string, number int, desired string) error {
-	owner, repo, _ := strings.Cut(repository, "/")
-	options := &github.ListOptions{PerPage: 100}
-	var previous []string
-	present := false
-	prefix := s.cfg.Agent.Name + ": "
-	for label, err := range s.github.Issues.ListLabelsByIssueIter(ctx, owner, repo, number, options) {
-		if err != nil {
-			return err
-		}
-		name := label.GetName()
-		if strings.EqualFold(name, desired) {
-			present = true
-			continue
-		}
-		if len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix) &&
-			slices.Contains(progressStates, strings.ToLower(name[len(prefix):])) {
-			previous = append(previous, name)
-		}
-	}
-	if !present {
-		if _, response, err := s.github.Issues.GetLabel(ctx, owner, repo, url.PathEscape(desired)); err != nil {
-			if response == nil || response.StatusCode != http.StatusNotFound {
-				return err
-			}
-			if _, _, err := s.github.Issues.CreateLabel(ctx, owner, repo, github.CreateIssueLabelRequest{Name: desired}); err != nil {
-				return err
-			}
-		}
-		if _, _, err := s.github.Issues.AddLabelsToIssue(ctx, owner, repo, number, []string{desired}); err != nil {
-			return err
-		}
-	}
-	for _, label := range previous {
-		response, err := s.github.Issues.RemoveLabelForIssue(ctx, owner, repo, number, url.PathEscape(label))
-		if err != nil && (response == nil || response.StatusCode != http.StatusNotFound) {
-			return err
-		}
-	}
-	return nil
 }

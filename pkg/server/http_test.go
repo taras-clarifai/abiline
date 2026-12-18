@@ -21,7 +21,12 @@ func TestHTTPRateLimitSharesBurstAndRefills(t *testing.T) {
 			},
 			logger: slog.New(slog.NewTextHandler(&logs, nil)),
 		}
-		handler := service.Handler()
+		gitlab := &Service{
+			cfg:      service.cfg,
+			logger:   service.logger,
+			provider: &gitLabHost{},
+		}
+		handler := NewController(service, gitlab).Handler()
 		check := func(path, key string, want int) {
 			t.Helper()
 			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}"))
@@ -47,7 +52,7 @@ func TestHTTPRateLimitSharesBurstAndRefills(t *testing.T) {
 		check(common.EndpointTasksFinalize, "test-key", http.StatusBadRequest)
 		check(common.EndpointTasksInit, "test-key", http.StatusBadRequest)
 		check(common.EndpointTasks, "test-key", http.StatusBadRequest)
-		check(common.EndpointTasksInit, "test-key", http.StatusBadRequest)
+		check(common.EndpointEvents, "test-key", http.StatusBadRequest)
 		check(common.EndpointTasksInit, "test-key", http.StatusTooManyRequests)
 
 		time.Sleep(999 * time.Millisecond)

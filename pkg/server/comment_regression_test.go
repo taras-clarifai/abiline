@@ -32,7 +32,7 @@ func TestIntegrationReactionFailureDoesNotBlockWork(t *testing.T) {
 		w.WriteHeader(http.StatusForbidden)
 		return true
 	})
-	ready = service.workReady
+	ready = service.controller.workReady
 	setAgentScript(t, service, "echo changed > README")
 	execution := executeIssueFixture(t, service)
 	if !reacted.Load() || execution.Status != "publishing" {
@@ -134,7 +134,7 @@ func TestIntegrationResultCommentRetryUsesOriginalAttemptTime(t *testing.T) {
 	}
 
 	store := reopenFixture(t, service)
-	restarted, err := NewService(service.cfg, store, service.github, service.logger)
+	restarted, err := newService(service.cfg, store, service.provider, service.logger)
 	if err != nil {
 		t.Fatal(err)
 	}

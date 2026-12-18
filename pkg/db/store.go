@@ -43,7 +43,23 @@ func Open(ctx context.Context, path string) (_ *Store, returnErr error) {
 		}
 		return nil, err
 	}
+	store, err := open(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	store.lock = lock
+	return store, nil
+}
 
+// OpenSibling uses the same controller lock. Close siblings before closing the original store.
+func (s *Store) OpenSibling(ctx context.Context, path string) (*Store, error) {
+	if s.lock == nil || filepath.Dir(path) != filepath.Dir(s.lock.Name()) {
+		return nil, os.ErrInvalid
+	}
+	return open(ctx, path)
+}
+
+func open(ctx context.Context, path string) (_ *Store, returnErr error) {
 	dsn := url.URL{
 		Scheme:   "file",
 		Path:     path,
@@ -68,12 +84,15 @@ func Open(ctx context.Context, path string) (_ *Store, returnErr error) {
 	return &Store{
 		Queries: New(conn),
 		conn:    conn,
-		lock:    lock,
 	}, nil
 }
 
 func (s *Store) Close() error {
-	return errors.Join(s.conn.Close(), s.lock.Close())
+	err := s.conn.Close()
+	if s.lock != nil {
+		err = errors.Join(err, s.lock.Close())
+	}
+	return err
 }
 
 func (s *Store) Transaction(ctx context.Context, apply func(*Queries) error) (returnErr error) {

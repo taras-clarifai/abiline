@@ -34,7 +34,7 @@ func (s *Service) submit(ctx context.Context, request common.SubmitRequest) (com
 	if id, ok := strings.CutPrefix(request.TaskID, "task_"); ok && len(id) == 36 && uuid.Validate(id) == nil {
 		common.LogAttrs(ctx).TaskID = request.TaskID
 	}
-	if err := validateTrigger(ctx, &request.Target, request.Event); err != nil {
+	if err := s.validateTrigger(ctx, &request.Target, request.Event); err != nil {
 		return common.ExecutionReceipt{}, err
 	}
 	if strings.TrimSpace(request.TaskID) == "" || strings.TrimSpace(request.Message) == "" {
@@ -49,7 +49,7 @@ func (s *Service) submit(ctx context.Context, request common.SubmitRequest) (com
 	var task db.Task
 	err = s.store.Transaction(ctx, func(q *db.Queries) error {
 		var err error
-		reply, err = findReceipt(ctx, q, request, digest)
+		reply, err = s.findReceipt(ctx, q, request, digest)
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -65,14 +65,19 @@ func (s *Service) submit(ctx context.Context, request common.SubmitRequest) (com
 	}
 	validationErr := s.verifySubmission(ctx, task, request)
 	if validationErr != nil {
-		reply, err = findReceipt(ctx, s.store.Queries, request, digest)
+		reply, err = s.findReceipt(ctx, s.store.Queries, request, digest)
 		if errors.Is(err, sql.ErrNoRows) {
 			return common.ExecutionReceipt{}, validationErr
 		}
 		return reply, err
 	}
+	return s.queueVerified(ctx, request, digest)
+}
+
+func (s *Service) queueVerified(ctx context.Context, request common.SubmitRequest, digest []byte) (common.ExecutionReceipt, error) {
+	var reply common.ExecutionReceipt
 	var queued bool
-	err = s.store.Transaction(ctx, func(q *db.Queries) error {
+	err := s.queueTransaction(ctx, func(q *db.Queries) error {
 		var err error
 		reply, queued, err = s.enqueue(ctx, q, request, digest)
 		return err
@@ -111,7 +116,7 @@ func (s *Service) submissionDigest(request common.SubmitRequest) ([]byte, error)
 }
 
 func (s *Service) enqueue(ctx context.Context, q *db.Queries, request common.SubmitRequest, digest []byte) (common.ExecutionReceipt, bool, error) {
-	reply, err := findReceipt(ctx, q, request, digest)
+	reply, err := s.findReceipt(ctx, q, request, digest)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return reply, false, err
 	}
@@ -150,17 +155,31 @@ func (s *Service) enqueue(ctx context.Context, q *db.Queries, request common.Sub
 	return queuedReceipt(task.ID, id), true, nil
 }
 
+// Serialize admission across databases before taking either store's single connection.
+func (s *Service) queueTransaction(ctx context.Context, apply func(*db.Queries) error) error {
+	s.controller.queueMu.Lock()
+	defer s.controller.queueMu.Unlock()
+	return s.store.Transaction(ctx, apply)
+}
+
 func (s *Service) requireQueueSpace(ctx context.Context, q *db.Queries) error {
-	queued, err := q.CountQueuedExecutions(ctx)
-	if err != nil {
-		return err
-	}
-	limit := s.cfg.Server.MaxQueued
+	limit := s.cfg.MaxQueued
 	if limit == 0 {
 		limit = defaultMaxQueued
 	}
-	if queued >= int64(limit) {
-		return errQueueFull
+	for _, service := range s.controller.services {
+		queries := service.store.Queries
+		if service == s {
+			queries = q
+		}
+		queued, err := queries.CountQueuedExecutions(ctx)
+		if err != nil {
+			return err
+		}
+		limit -= int(queued)
+		if limit <= 0 {
+			return errQueueFull
+		}
 	}
 	return nil
 }
@@ -180,26 +199,30 @@ func (s *Service) acceptingTask(ctx context.Context, q *db.Queries, request comm
 	if !matches && !linked {
 		return task, reject(errNotFound, "submitted target does not belong to this task")
 	}
-	setStoredTaskLogAttrs(ctx, task)
+	s.setStoredTaskLogAttrs(ctx, task)
 	if err := s.checkTaskAdmission(ctx, q, task); err != nil {
 		return task, err
 	}
 	return task, checkTaskEvent(task, request.Event)
 }
 
-func findReceipt(ctx context.Context, q *db.Queries, request common.SubmitRequest, digest []byte) (common.ExecutionReceipt, error) {
-	execution, err := q.GetExecutionByEvent(ctx, db.GetExecutionByEventParams{
-		TargetRepository: request.Target.Repository,
-		EventType:        request.Event.Type,
-		EventID:          request.Event.ID,
-	})
+func executionKey(target common.Target, event common.TriggerEvent) db.GetExecutionByEventParams {
+	return db.GetExecutionByEventParams{
+		TargetRepository: target.Repository,
+		EventType:        event.Type,
+		EventID:          event.ID,
+	}
+}
+
+func (s *Service) findReceipt(ctx context.Context, q *db.Queries, request common.SubmitRequest, digest []byte) (common.ExecutionReceipt, error) {
+	execution, err := q.GetExecutionByEvent(ctx, executionKey(request.Target, request.Event))
 	if err != nil {
 		return common.ExecutionReceipt{}, err
 	}
 	if !hmac.Equal(execution.Receipt, digest) {
 		return common.ExecutionReceipt{}, reject(errConflict, "this event was already submitted with a different payload")
 	}
-	setTaskLogAttrs(ctx, execution.TaskID, execution.OriginRepository, execution.OriginType, execution.OriginNumber,
+	s.setTaskLogAttrs(ctx, execution.TaskID, execution.OriginRepository, execution.OriginType, execution.OriginNumber,
 		execution.SourceRepository, execution.PullNumber)
 	common.LogAttrs(ctx).ExecutionID = execution.ID
 	return queuedReceipt(execution.TaskID, execution.ID), nil

@@ -124,13 +124,20 @@ echo follow-up >> README`)
 }
 
 func TestIntegrationReconcileExistingPull(t *testing.T) {
-	for _, mode := range []string{"stale head", "confirmed head", "changed base"} {
+	for _, mode := range []string{"stale head", "confirmed head", "changed base", "missing pull"} {
 		t.Run(mode, func(t *testing.T) { testReconcileExistingPull(t, mode) })
 	}
 }
 
 func testReconcileExistingPull(t *testing.T, mode string) {
-	service, draft := publishedDraftFixture(t)
+	var missing atomic.Bool
+	service, draft := publishedDraftFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if missing.Load() && r.URL.Path == "/repos/owner/backend/pulls/12" {
+			http.NotFound(w, r)
+			return true
+		}
+		return false
+	})
 	id := draft.Load().ID
 	setAgentScript(t, service, "echo follow-up > README")
 	response := post(service.Handler(), "/tasks", "key", `{"task_id":"`+id+`",
@@ -175,6 +182,8 @@ func testReconcileExistingPull(t *testing.T, mode string) {
 	case "changed base":
 		task.BaseBranch = "other"
 		draft.Store(&task)
+	case "missing pull":
+		missing.Store(true)
 	}
 	runAttempts()
 	execution, err = service.store.GetExecutionByID(ctx, claim.ID)
