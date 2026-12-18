@@ -80,7 +80,7 @@ func (w Workspace) commitChanges(ctx context.Context, secrets []string) error {
 		return ErrWorkspaceIdentity
 	}
 	defer root.Close()
-	paths, err := pathsToStage(ctx, root, files, secrets)
+	paths, err := pathsToStage(ctx, w, root, files, secrets)
 	if err != nil {
 		return err
 	}
@@ -100,7 +100,7 @@ func (w Workspace) commitChanges(ctx context.Context, secrets []string) error {
 	return err
 }
 
-func pathsToStage(ctx context.Context, root *os.Root, files, secrets []string) ([]string, error) {
+func pathsToStage(ctx context.Context, w Workspace, root *os.Root, files, secrets []string) ([]string, error) {
 	unstaged := make([]string, 0, len(files))
 	seen := make(map[string]bool, len(files))
 	for _, line := range files {
@@ -121,7 +121,7 @@ func pathsToStage(ctx context.Context, root *os.Root, files, secrets []string) (
 		if line[:2] != "??" && line[0] != ' ' && line[1] != ' ' {
 			return nil, ErrConflictingIndex
 		}
-		if err := checkLocalFile(root, name, secrets); err != nil {
+		if err := checkLocalFile(ctx, w, root, name, secrets); err != nil {
 			return nil, err
 		}
 		if line[1] != ' ' {
@@ -131,9 +131,19 @@ func pathsToStage(ctx context.Context, root *os.Root, files, secrets []string) (
 	return unstaged, nil
 }
 
-func checkLocalFile(root *os.Root, name string, secrets []string) error {
+func checkLocalFile(ctx context.Context, w Workspace, root *os.Root, name string, secrets []string) error {
 	info, err := root.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
+		// A deleted gitlink (submodule removal) is absent from the worktree but remains in the index as a 160000 entry.
+		entry, lsErr := w.localGit(ctx, "ls-files", "-s", "--", name)
+		if lsErr != nil {
+			return ErrUnsafeChanges
+		}
+		for line := range strings.SplitSeq(entry, "\n") {
+			if strings.HasPrefix(line, "160000 ") {
+				return ErrUnsafeChanges
+			}
+		}
 		return nil
 	}
 	if err != nil || !info.Mode().IsRegular() {
