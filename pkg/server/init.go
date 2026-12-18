@@ -92,7 +92,7 @@ func (s *Service) initTask(w http.ResponseWriter, r *http.Request) {
 	var verified verifiedControl
 	reply, err := s.reserve(r.Context(), request.InitRequest, &verified)
 	if err != nil {
-		s.acknowledgeRejection(r.Context(), request.Target, request.Event, verified)
+		s.acknowledgeRejection(r.Context(), request.Target, request.Event, verified, err)
 		s.respondError(w, r, err)
 		return
 	}
@@ -298,6 +298,7 @@ func (s *Service) verifyIssueTrigger(ctx context.Context, t common.Target, event
 	if err != nil {
 		return err
 	}
+	verified.body = issue.body
 	if message != "" && message != request {
 		return reject(errInvalidRequest, "submission does not match the current issue request")
 	}

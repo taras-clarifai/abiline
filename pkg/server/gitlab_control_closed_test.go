@@ -73,8 +73,12 @@ func TestIntegrationGitLabControlOnClosedTarget(t *testing.T) {
 				t.Error(err)
 			}
 			replies.Add(1)
-			if strings.Contains(note.Body, common.StatusMarker) {
+			if !strings.Contains(note.Body, "abiline:feedback:") && strings.Contains(note.Body, common.StatusMarker) {
 				statusReply.Store(note.Body)
+			} else if !strings.Contains(note.Body, "#note_") ||
+				!strings.Contains(note.Body, "no active OpenCode run") && !strings.Contains(note.Body, "no task to finish") &&
+					!strings.Contains(note.Body, "issue must be open") && !strings.Contains(note.Body, "request is not open") {
+				t.Errorf("missing explanation for closed target: %q", note.Body)
 			}
 			fmt.Fprint(w, `{"id":777}`)
 		case path == "7/issues/9" && r.Method == "GET":
@@ -123,8 +127,8 @@ func TestIntegrationGitLabControlOnClosedTarget(t *testing.T) {
 	if eyes.Load() != 12 || sleeping.Load() != 10 {
 		t.Fatalf("reactions: eyes=%d zzz=%d, want 12 and 10", eyes.Load(), sleeping.Load())
 	}
-	if replies.Load() != 2 {
-		t.Fatalf("control comments posted %d status replies, want 2", replies.Load())
+	if replies.Load() != 12 {
+		t.Fatalf("got %d replies, want 2 status replies and 10 explanations", replies.Load())
 	}
 	text, _ := statusReply.Load().(string)
 	if !strings.Contains(text, "No task is tracked") {

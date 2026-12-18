@@ -25,9 +25,16 @@ func getPull(ctx context.Context, gh *github.Client, t common.Target) (*github.P
 	return pull, nil
 }
 
-func (t trigger) eligiblePull(pull *github.PullRequest) bool {
-	return pull.GetState() == "open" && strings.EqualFold(pull.GetHead().GetRepo().GetFullName(), t.target.Repository) &&
-		(t.event.Type != pullReviewEvent || t.event.HeadSHA == pull.GetHead().GetSHA())
+func (t trigger) pullSkipReason(pull *github.PullRequest) string {
+	switch {
+	case pull.GetState() != "open":
+		return common.SkipClosedPull
+	case !strings.EqualFold(pull.GetHead().GetRepo().GetFullName(), t.target.Repository):
+		return common.SkipFork
+	case t.event.Type == pullReviewEvent && t.event.HeadSHA != pull.GetHead().GetSHA():
+		return common.SkipStaleReview
+	}
+	return ""
 }
 
 func (e githubEvent) forwardedReview(ctx context.Context, gh *github.Client, number int, id int64, bot string) (trigger, *github.PullRequest, error) {

@@ -112,6 +112,7 @@ func TestIntegrationIssueOpened(t *testing.T) {
 	const issue = `{"id":9007199254740993,"number":42,"state":"open","user":{"login":"Maintainer"},
 		"title":"Fix API","body":"abi-repo: owner/backend\nFix pagination\n@abi task-start\nAdd tests\nabi-tag: db\nabi-effort: hard"}`
 	var reactions atomic.Int32
+	var rejected, corrected atomic.Bool
 	service, store, _ := newIssueFixture(t, []string{"maintainer"}, func(w http.ResponseWriter, r *http.Request) bool {
 		switch r.URL.Path {
 		case "/repos/owner/tracker/issues/42":
@@ -119,6 +120,17 @@ func TestIntegrationIssueOpened(t *testing.T) {
 		case "/repos/owner/tracker/issues/42/reactions":
 			reactions.Add(1)
 			fmt.Fprint(w, `{}`)
+		case "/repos/owner/tracker/issues/42/comments", "/repos/owner/tracker/issues/comments/123":
+			var note struct{ Body string }
+			if err := json.NewDecoder(r.Body).Decode(&note); err != nil || strings.Contains(note.Body, "#issuecomment-") {
+				t.Errorf("invalid issue feedback: %+v %v", note, err)
+			}
+			if r.Method == "POST" {
+				rejected.Store(strings.Contains(note.Body, "does not match the current issue request"))
+			} else if r.Method == "PATCH" {
+				corrected.Store(strings.Contains(note.Body, "Accepted on retry"))
+			}
+			fmt.Fprint(w, `{"id":123}`)
 		default:
 			return false
 		}
@@ -185,6 +197,9 @@ func TestIntegrationIssueOpened(t *testing.T) {
 	if reactions.Load() != 1 {
 		t.Fatalf("got %d reactions for one issue", reactions.Load())
 	}
+	if !rejected.Load() || !corrected.Load() {
+		t.Fatalf("issue feedback: rejected=%t corrected=%t", rejected.Load(), corrected.Load())
+	}
 	claim, err := service.claim(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -205,6 +220,41 @@ func TestIntegrationIssueOpened(t *testing.T) {
 	}
 }
 
+func TestIntegrationRunnerSkipReason(t *testing.T) {
+	var reply atomic.Value
+	issue := fmt.Sprintf(`{"id":500,"number":42,"state":"open","user":{"login":"maintainer"},"body":%q}`,
+		"@abi task-start\n"+strings.Repeat("x", common.MaxMessageBytes+1))
+	service, _, _ := newIssueFixture(t, []string{"maintainer"}, captureControlReply(t, &reply),
+		func(w http.ResponseWriter, r *http.Request) bool {
+			switch r.URL.Path {
+			case "/repos/owner/tracker/issues/42":
+				fmt.Fprint(w, issue)
+			case "/repos/owner/tracker/issues/42/reactions":
+				w.WriteHeader(http.StatusForbidden)
+			default:
+				return false
+			}
+			return true
+		})
+	server := httptest.NewServer(service.Handler())
+	defer server.Close()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "event.json")
+	payload := `{"action":"opened","repository":{"full_name":"owner/tracker"},"issue":` + issue + `}`
+	if err := os.WriteFile(path, []byte(payload), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GITHUB_EVENT_NAME", "issues")
+	t.Setenv("GITHUB_EVENT_PATH", path)
+	t.Setenv("ABI_SERVER_URL", server.URL)
+	t.Setenv("ABI_AGENT_API_KEY", "key")
+	err := abicli.Run(t.Context(), []string{"init", "--state", filepath.Join(dir, "state")}, io.Discard)
+	text, _ := reply.Load().(string)
+	if err == nil || !strings.Contains(text, "8 KiB") || strings.Contains(text, "xxxxxxxx") {
+		t.Fatalf("oversized issue: err=%v reply=%q", err, text)
+	}
+}
+
 func TestIntegrationIssueOpenedVerification(t *testing.T) {
 	const init = `{"target":{"repository":"owner/tracker","type":"issue","number":42},
 		"source":{"repository":"owner/backend","base_branch":"main"},"event":{"type":"issue_opened","id":"500"}}`
@@ -219,6 +269,9 @@ func TestIntegrationIssueOpenedVerification(t *testing.T) {
 		{"maintainer", "@abi task-start", 501, 400},
 	} {
 		service, _, _ := newIssueFixture(t, []string{"maintainer"}, func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != "GET" {
+				t.Errorf("unverified issue received feedback: %s %s", r.Method, r.URL)
+			}
 			if r.URL.Path != "/repos/owner/tracker/issues/42" {
 				return false
 			}

@@ -102,7 +102,7 @@ func (s *Service) feedbackReactions(ctx context.Context, t common.Target, e comm
 		f.Eyes = err == nil
 		if err != nil {
 			s.logError(ctx, "could not react to triggering event", err, "event_id", e.ID, "emoji", "eyes")
-			if e.Type == common.EventIssueOpened {
+			if e.Type == common.EventIssueOpened && f.Outcome != feedbackSkipped && f.ReplyOutcome == "" {
 				return err
 			}
 		}
@@ -184,13 +184,22 @@ func (s *Service) feedbackReply(e common.TriggerEvent, f *db.CommandFeedback) st
 		fallback = append(fallback, ":zzz:")
 	}
 	reply := f.Detail
-	if correctSleep {
+	if correctSleep || f.ReplyID > 0 && f.Outcome == feedbackAccepted {
 		reply = "Accepted on retry."
 	} else if f.Outcome == feedbackWorking {
 		reply = workingReply
+	} else if f.Outcome == feedbackSkipped && reply == "" {
+		reply = "The runner skipped this request. Check the CI job log for details."
 	}
-	if len(fallback) > 0 {
-		reply = strings.TrimSpace("[" + strings.Join(fallback, " ") + "](" + s.feedbackAnchor(e) + ") " + reply)
+	label := strings.Join(fallback, " ")
+	if e.Type == common.EventIssueOpened {
+		return strings.TrimSpace(label + " " + reply)
+	}
+	if label == "" && f.Outcome == feedbackSkipped {
+		return "[In reply to this request](" + s.feedbackAnchor(e) + "): " + reply
+	}
+	if label != "" {
+		reply = strings.TrimSpace("[" + label + "](" + s.feedbackAnchor(e) + ") " + reply)
 	}
 	return reply
 }

@@ -8,6 +8,20 @@ import (
 )
 
 func TestControlPayloadValidation(t *testing.T) {
+	for _, request := range []common.ControlRequest{
+		{
+			Command:    common.ControlSkipped,
+			SkipReason: "private CI output",
+		},
+		{
+			Command:    common.ControlStop,
+			SkipReason: common.SkipDispatch,
+		},
+	} {
+		if validateControl(request) == nil {
+			t.Errorf("accepted invalid failure report: %+v", request)
+		}
+	}
 	for _, command := range []string{"status", "stop", "finish"} {
 		t.Run(command, func(t *testing.T) {
 			request := common.ControlRequest{

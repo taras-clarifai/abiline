@@ -60,30 +60,64 @@ func (s *Service) acknowledgeControl(ctx context.Context, request common.Control
 	s.acknowledge(ctx, request.Target, request.Event, reviewID, outcome, status)
 }
 
-func (s *Service) acknowledgeRejection(ctx context.Context, t common.Target, e common.TriggerEvent, verified verifiedControl) {
-	if e.Type == common.EventIssueOpened || s.validateTrigger(ctx, &t, e) != nil {
+func rejectionDetail(ctx context.Context, err error) string {
+	_, reason := requestError(ctx, err)
+	return "I couldn't process this request: " + reason + "."
+}
+
+func (s *Service) missingCommand() string {
+	return "I couldn't find a request. Start a comment with `@" + s.cfg.ControlBot + "` followed by a task or command."
+}
+
+var runnerSkipDetails = map[string]string{
+	common.SkipCommandSize: "The request exceeds the 8 KiB limit. Please shorten it and try again.",
+	common.SkipRequestSize: "The request and its context exceed the server's 256 KiB limit.",
+	common.SkipContext:     "abi-cli couldn't collect the discussion from GitHub. Check the workflow log for details.",
+	common.SkipGitHub:      "abi-cli couldn't access GitHub. Check the workflow token and repository permissions.",
+	common.SkipClosedPull:  "The pull request is closed.",
+	common.SkipFork:        "Pull requests from forks aren't supported.",
+	common.SkipStaleReview: "The review is for an older commit. Submit a review on the current pull request head.",
+	common.SkipReviewState: "Only comments and requests for changes can start work from a review.",
+	common.SkipState:       "abi-cli couldn't save the task state or workflow outputs. Check the workflow log for details.",
+	common.SkipDispatch:    "abi-cli couldn't confirm delivery to the server. Check the CI job log before retrying.",
+}
+
+func (s *Service) acknowledgeRejection(ctx context.Context, t common.Target, e common.TriggerEvent, verified verifiedControl, cause error) {
+	if s.validateTrigger(ctx, &t, e) != nil {
 		return
 	}
-	if err := s.skippedMention(ctx, t, e, verified); err != nil {
+	if err := s.skippedMention(ctx, t, e, verified, rejectionDetail(ctx, cause)); err != nil {
 		s.logger.DebugContext(ctx, "cannot verify skipped mention", "event_id", e.ID, "error", err)
 	}
 }
 
-func (s *Service) skippedMention(ctx context.Context, t common.Target, e common.TriggerEvent, verified verifiedControl) error {
+func (s *Service) skippedMention(ctx context.Context, t common.Target, e common.TriggerEvent, verified verifiedControl, detail string) error {
 	// A rejected retry of an accepted request is not a skipped command.
 	if _, err := s.store.GetExecutionByEvent(ctx, eventKey(t, e)); !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if verified == (verifiedControl{}) {
 		var err error
-		if e.Type == eventPullReview {
+		switch e.Type {
+		case common.EventIssueOpened:
+			issue, err := s.issue(ctx, t.Repository, t.Number)
+			if err != nil {
+				return err
+			}
+			if _, _, err := s.issueStart(issue, e); err != nil {
+				return err
+			}
+			verified.body = issue.body
+		case eventPullReview:
 			host, ok := s.provider.(reviewProvider)
 			if !ok {
 				return errInvalidRequest
 			}
 			verified, err = host.review(ctx, t.Repository, t.Number, e, false)
-		} else {
-			verified, err = s.verifyTrigger(ctx, t, e, "")
+		default:
+			var comment commentInfo
+			comment, err = s.verifiedComment(ctx, t, e)
+			verified.body = comment.body
 		}
 		if err != nil {
 			return err
@@ -92,12 +126,8 @@ func (s *Service) skippedMention(ctx context.Context, t common.Target, e common.
 	if !mention.Contains(verified.body, s.cfg.ControlBot) {
 		return reject(errInvalidRequest, "triggering comment does not mention the bot")
 	}
-	s.acknowledgeSkipped(ctx, t, e, verified.reviewID)
+	s.acknowledge(ctx, t, e, verified.reviewID, feedbackSkipped, detail)
 	return nil
-}
-
-func (s *Service) acknowledgeSkipped(ctx context.Context, t common.Target, e common.TriggerEvent, reviewID string) {
-	s.acknowledge(ctx, t, e, reviewID, feedbackSkipped, "")
 }
 
 func (s *Service) deliverComments(ctx context.Context, now int64) error {

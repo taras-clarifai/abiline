@@ -38,7 +38,8 @@ func TestIntegrationGitLabNoteFeedback(t *testing.T) {
 				return
 			}
 			fmt.Fprint(w, `{"id":123,"project_id":7,"iid":5,"state":"opened"}`)
-		case path == "projects/7/issues/5/notes" && r.Method == "POST":
+		case path == "projects/7/issues/5/notes" && r.Method == "POST",
+			path == "projects/7/issues/5/notes/111" && r.Method == "PUT":
 			var note struct{ Body string }
 			if err := json.NewDecoder(r.Body).Decode(&note); err != nil {
 				t.Error(err)
@@ -62,7 +63,7 @@ func TestIntegrationGitLabNoteFeedback(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		case strings.HasPrefix(path, "projects/7/issues/5/notes/"):
 			id := strings.TrimPrefix(path, "projects/7/issues/5/notes/")
-			body := map[string]string{"91": "@abi task-status", "92": "hey @ABI!", "93": "@abi task-stop", "94": "@abi", "95": "thanks", "96": "@abi fix it\nabi-repo: team/code"}[id]
+			body := map[string]string{"91": "@abi task-status", "92": "hey @ABI!", "93": "@abi task-stop", "94": "@abi", "95": "thanks", "96": "@abi fix it\nabi-repo: team/code", "97": "@abi fix it"}[id]
 			fmt.Fprintf(w, `{"id":%s,"noteable_iid":5,"project_id":7,"noteable_type":"Issue","body":%q,"author":{"id":1,"username":"alice"},"created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`, id, body)
 		default:
 			t.Errorf("unexpected GitLab request: %s", path)
@@ -91,21 +92,33 @@ func TestIntegrationGitLabNoteFeedback(t *testing.T) {
 		if id == 94 && (!strings.Contains(reply, ":eyes:") || !strings.Contains(reply, ":zzz:") || !strings.Contains(reply, "note_94")) {
 			t.Errorf("missing reaction fallback: %q", reply)
 		}
+		if (id == 92 || id == 94) && !strings.Contains(reply, "Start a comment") || id == 95 && reply != "" {
+			t.Errorf("unexpected feedback for note %d: %q", id, reply)
+		}
 	}
 	const work = `{"project_id":7,"target":"issue","number":5,"event":"issue_comment","id":96}`
+	const failed = `{"project_id":7,"target":"issue","number":5,"event":"issue_comment","id":97,"skip_reason":"dispatch_failed"}`
+	if got := post(s.routes(), "/events", "key", failed); got.Code != 204 || !strings.Contains(reply, "abi-cli") {
+		t.Fatalf("failed dispatch: %d %q", got.Code, reply)
+	}
 	closed.Store(true)
-	if got := post(s.routes(), "/events", "key", work); got.Code != 409 {
-		t.Fatal(got.Code)
+	if got := post(s.routes(), "/events", "key", work); got.Code != 409 || !strings.Contains(reply, "issue must be open") {
+		t.Fatalf("closed issue: %d %q", got.Code, reply)
 	}
 	closed.Store(false)
 	if got := post(s.routes(), "/events", "key", work); got.Code != 202 ||
 		!strings.Contains(reply, "#note_96") || !strings.Contains(reply, "Accepted on retry") {
 		t.Fatalf("missing correction without delete permission: %d %q", got.Code, reply)
 	}
+	reply = ""
+	if got := post(s.routes(), "/events", "key", strings.Replace(failed, "97", "96", 1)); got.Code != 204 || reply != "" {
+		t.Fatalf("failure report after acceptance: %d %q", got.Code, reply)
+	}
 }
 
 func TestIntegrationGitLabGroupBoundary(t *testing.T) {
 	fixture := workerFixture(t)
+	var reactions, replies atomic.Int32
 	fixture.cfg.GitLab = gitLabTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
 		switch path := strings.TrimPrefix(r.URL.EscapedPath(), "/api/v4/projects/"); path {
 		case "1":
@@ -122,9 +135,28 @@ func TestIntegrationGitLabGroupBoundary(t *testing.T) {
 			if issue == "2" {
 				source = "team/code"
 			}
-			fmt.Fprintf(w, `{"id":41,"project_id":5,"iid":%s,"state":"opened","author":{"id":1,"username":"alice"},"description":"@abi task-start\nFix it\nabi-repo: %s","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`, issue, source)
+			fmt.Fprintf(w, `{"id":4%s,"project_id":5,"iid":%s,"state":"opened","author":{"id":1,"username":"alice"},"description":"@abi task-start\nFix it\nabi-repo: %s","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`, issue, issue, source)
 		case "team%2Fcode":
 			fmt.Fprint(w, `{"id":6,"path_with_namespace":"team/different","namespace":{"kind":"group"}}`)
+		case "5/issues/1/award_emoji", "5/issues/2/award_emoji":
+			reactions.Add(1)
+			if path == "5/issues/1/award_emoji" {
+				w.WriteHeader(http.StatusForbidden)
+			} else {
+				w.WriteHeader(http.StatusNoContent)
+			}
+		case "5/issues/1/notes", "5/issues/2/notes":
+			var note struct{ Body string }
+			want := "abi-repo:"
+			if path == "5/issues/2/notes" {
+				want = "not found"
+			}
+			if err := json.NewDecoder(r.Body).Decode(&note); err != nil || !strings.Contains(note.Body, want) ||
+				strings.Contains(note.Body, "#note_") {
+				t.Errorf("invalid issue feedback: %+v %v", note, err)
+			}
+			replies.Add(1)
+			fmt.Fprint(w, `{"id":71}`)
 		default:
 			t.Errorf("unexpected GitLab request: %s", r.URL)
 			http.NotFound(w, r)
@@ -138,10 +170,13 @@ func TestIntegrationGitLabGroupBoundary(t *testing.T) {
 	for _, tt := range []struct{ project, issue, want int }{
 		{0, 1, 400}, {1, 1, 403}, {2, 1, 403}, {3, 1, 404}, {5, 1, 400}, {5, 2, 404},
 	} {
-		body := fmt.Sprintf(`{"project_id":%d,"target":"issue","number":%d,"event":"issue_opened","id":41}`, tt.project, tt.issue)
+		body := fmt.Sprintf(`{"project_id":%d,"target":"issue","number":%d,"event":"issue_opened","id":4%d}`, tt.project, tt.issue, tt.issue)
 		if got := post(handler, "/events", "key", body); got.Code != tt.want {
 			t.Errorf("%s: got %d %s", body, got.Code, got.Body)
 		}
+	}
+	if reactions.Load() != 4 || replies.Load() != 2 {
+		t.Fatalf("issue feedback: reactions=%d replies=%d", reactions.Load(), replies.Load())
 	}
 	for _, id := range []int64{1, 2, 3, 4, 6} {
 		if _, err := s.store.GetGitLabProjectPath(t.Context(), id); !errors.Is(err, sql.ErrNoRows) {
@@ -310,6 +345,12 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 			fmt.Fprint(w, body)
 		case strings.HasPrefix(path, "8/repository/branches/"):
 			fmt.Fprintf(w, `{"name":%q,"can_push":true,"commit":{"id":%q}}`, branch.Load(), sha.Load())
+		case path == "7/issues/5/notes/777" && r.Method == "PUT":
+			var note struct{ Body string }
+			if err := json.NewDecoder(r.Body).Decode(&note); err != nil || !strings.Contains(note.Body, "Accepted on retry") {
+				t.Errorf("invalid retry correction: %+v %v", note, err)
+			}
+			fmt.Fprint(w, `{"id":777}`)
 		case path == "7/issues/5/notes/50/award_emoji/1234" && r.Method == "DELETE":
 			clearedSleep.Store(true)
 			w.WriteHeader(http.StatusNoContent)

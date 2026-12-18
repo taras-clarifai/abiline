@@ -37,7 +37,11 @@ func (s *Service) applyControl(ctx context.Context, request common.ControlReques
 		return err
 	}
 	if request.Command == common.ControlSkipped {
-		return s.skippedMention(ctx, request.Target, request.Event, verifiedControl{})
+		detail := runnerSkipDetails[request.SkipReason]
+		if request.SkipReason == "" {
+			detail = s.missingCommand()
+		}
+		return s.skippedMention(ctx, request.Target, request.Event, verifiedControl{}, detail)
 	}
 	task, pinned, err := s.controlTarget(ctx, request)
 	if err != nil {
@@ -45,8 +49,8 @@ func (s *Service) applyControl(ctx context.Context, request common.ControlReques
 	}
 	verified, err := s.verifyControl(ctx, request)
 	if err != nil {
-		if errors.Is(err, errStaleReview) || errors.Is(err, errControlMismatch) {
-			s.acknowledgeRejection(ctx, request.Target, request.Event, verified)
+		if s.cfg.GitLab == nil && (errors.Is(err, errStaleReview) || verified != (verifiedControl{})) {
+			s.acknowledgeRejection(ctx, request.Target, request.Event, verified, err)
 		}
 		return err
 	}
@@ -63,7 +67,7 @@ func (s *Service) applyControl(ctx context.Context, request common.ControlReques
 	}
 	if err != nil {
 		if s.cfg.GitLab == nil {
-			s.acknowledgeSkipped(ctx, request.Target, request.Event, verified.reviewID)
+			s.acknowledgeRejection(ctx, request.Target, request.Event, verified, err)
 		}
 		return err
 	}
@@ -71,18 +75,34 @@ func (s *Service) applyControl(ctx context.Context, request common.ControlReques
 		s.replayFeedback(ctx, request.Target, request.Event)
 		return nil
 	}
-	if request.Command == common.ControlRestart && !interruption.applied {
-		switch {
-		case task.ID != "" && task.Lifecycle != lifecycleOpen:
-			status = "No restart was queued. This task is finishing or already finished and cannot be restarted."
-		case interruption.superseded:
-			status = "No restart was queued because a newer OpenCode run is active. Post a new `task-restart` to restart it."
-		default:
-			status = "No restart was queued. There is no previous request for this task. Post a new work comment to start work."
-		}
+	if !interruption.applied && request.Command != common.ControlStatus {
+		status = ignoredControl(request.Command, task, interruption.superseded)
 	}
 	s.acknowledgeControl(ctx, request, verified.reviewID, status, interruption.applied)
 	return nil
+}
+
+func ignoredControl(command string, task db.Task, superseded bool) string {
+	switch command {
+	case common.ControlStop:
+		if superseded {
+			return "I didn't stop OpenCode because a newer run is active. Post a new `task-stop` to stop it."
+		}
+		return "There is no active OpenCode run to stop."
+	case common.ControlFinish:
+		if task.ID == "" {
+			return "There is no task to finish."
+		}
+		return "This task is finishing or already finished."
+	default:
+		if task.ID != "" && task.Lifecycle != lifecycleOpen {
+			return "No restart was queued. This task is finishing or already finished and cannot be restarted."
+		}
+		if superseded {
+			return "No restart was queued because a newer OpenCode run is active. Post a new `task-restart` to restart it."
+		}
+		return "No restart was queued. There is no previous request for this task. Post a new work comment to start work."
+	}
 }
 
 func (s *Service) controlTarget(ctx context.Context, request common.ControlRequest) (db.Task, *activeRun, error) {
@@ -106,7 +126,10 @@ func (s *Service) controlTarget(ctx context.Context, request common.ControlReque
 }
 
 func validateControl(request common.ControlRequest) error {
-	if request.Event.Type == common.EventIssueOpened {
+	if request.SkipReason != "" && (request.Command != common.ControlSkipped || runnerSkipDetails[request.SkipReason] == "") {
+		return reject(errInvalidRequest, "invalid skip reason")
+	}
+	if request.Event.Type == common.EventIssueOpened && request.Command != common.ControlSkipped {
 		return reject(errInvalidRequest, "issue opening events cannot control a task")
 	}
 	switch request.Command {

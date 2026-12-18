@@ -45,7 +45,7 @@ Select [Fine-grained token](https://docs.gitlab.com/auth/tokens/fine_grained_acc
 | Group and project | Merge Request | Read, Create, Update |
 | User | User | Read |
 
-GitLab requires **Work Item > Create** to add emoji reactions to both issue and merge request notes. If GitLab rejects a reaction, Abiline logs the note ID as `event_id` and the emoji name, then tries to post the missing emoji in a reply linked to the note.
+GitLab requires **Work Item > Create** to add emoji reactions to both issue and merge request notes. If GitLab rejects a reaction, Abiline logs the note ID as `event_id` and the emoji name, then tries to post the missing emoji in a reply linked to the note. If a verified request is skipped or rejected, Abiline replies with the reason even when both reactions succeed.
 
 Removing the bot's `:zzz:` after a successful retry requires **Work Item > Delete**. This permission is optional. If GitLab denies removal, Abiline posts a linked correction instead.
 

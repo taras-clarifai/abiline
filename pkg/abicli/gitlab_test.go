@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gitlab.com/intmaker/abiline/pkg/common"
 )
 
 func TestGitLabIssueLabelUpdate(t *testing.T) {
@@ -110,5 +112,41 @@ func TestGitLabAutomationLogin(t *testing.T) {
 	if !strings.Contains(log.String(), "automation account") || !strings.Contains(log.String(), "note_id=92") ||
 		!strings.Contains(log.String(), "username matches") {
 		t.Fatalf("expected automation login skip with note ID, got %q", log.String())
+	}
+}
+
+func TestGitLabReportsFailedDispatchOnlyForMentions(t *testing.T) {
+	var reports int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ref common.EventReference
+		if err := json.NewDecoder(r.Body).Decode(&ref); err != nil {
+			t.Error(err)
+		}
+		if ref.SkipReason == "" {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if ref.Event != "issue_opened" || ref.ID != 101 || ref.SkipReason != "dispatch_failed" {
+			t.Errorf("unexpected failure report: %+v", ref)
+		}
+		reports++
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	t.Setenv("ABI_SERVER_URL", server.URL)
+	t.Setenv("ABI_AGENT_API_KEY", "key")
+	path := filepath.Join(t.TempDir(), "payload")
+	for _, action := range []string{"open", "close"} {
+		payload := `{"object_kind":"issue","project":{"id":7},"object_attributes":{"id":101,"iid":4,"action":"` +
+			action + `","description":"Fix it\n@abi task-start"}}`
+		if err := os.WriteFile(path, []byte(payload), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := Run(t.Context(), []string{"gitlab", "--event", path}, io.Discard); err == nil {
+			t.Fatal("expected dispatch error")
+		}
+	}
+	if reports != 1 {
+		t.Fatalf("got %d failure reports, want 1", reports)
 	}
 }

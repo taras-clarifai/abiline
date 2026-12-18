@@ -151,5 +151,10 @@ func dispatchGitLab(ctx context.Context, args []string, log io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(log, "GitLab project=%d target=%s number=%d event=%s id=%d\n", ref.ProjectID, ref.Target, ref.Number, ref.Event, ref.ID)
-	return client.postJSON(ctx, common.EndpointEvents, ref, http.StatusAccepted, http.StatusNoContent)
+	err = client.postJSON(ctx, common.EndpointEvents, ref, http.StatusAccepted, http.StatusNoContent)
+	if ref.Event != "closed" && dispatchFailed(err) {
+		ref.SkipReason = common.SkipDispatch
+		client.reportFailure(ctx, common.EndpointEvents, ref)
+	}
+	return err
 }

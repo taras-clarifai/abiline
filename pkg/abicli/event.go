@@ -52,6 +52,7 @@ type trigger struct {
 	event      common.TriggerEvent
 	author     *github.User
 	mentioned  bool
+	skipReason string
 	control    string
 	message    string
 	directives mention.Directives
@@ -91,6 +92,7 @@ func (e githubEvent) issueOpened(bot string) (trigger, error) {
 			ID:   strconv.FormatInt(e.Issue.GetID(), 10),
 		},
 		author:     e.Issue.GetUser(),
+		mentioned:  message != "",
 		message:    message,
 		directives: directives,
 	}, nil
@@ -140,10 +142,12 @@ func reviewTrigger(repo string, number int, review *github.PullRequestReview, bo
 	if !shaPattern.MatchString(review.GetCommitID()) || review.GetSubmittedAt().IsZero() {
 		return trigger{}, errInvalidEvent
 	}
-	var control, message string
+	var control, message, skipReason string
 	switch strings.ToUpper(review.GetState()) {
 	case "COMMENTED", "CHANGES_REQUESTED":
 		control, message, _ = mention.Parse(review.GetBody(), bot, false)
+	default:
+		skipReason = common.SkipReviewState
 	}
 	return trigger{
 		bot:    bot,
@@ -153,11 +157,12 @@ func reviewTrigger(repo string, number int, review *github.PullRequestReview, bo
 			ID:      strconv.FormatInt(review.GetID(), 10),
 			HeadSHA: review.GetCommitID(),
 		},
-		author:    review.GetUser(),
-		mentioned: mention.Contains(review.GetBody(), bot),
-		control:   control,
-		message:   message,
-		at:        review.GetSubmittedAt().Time,
+		author:     review.GetUser(),
+		mentioned:  mention.Contains(review.GetBody(), bot),
+		skipReason: skipReason,
+		control:    control,
+		message:    message,
+		at:         review.GetSubmittedAt().Time,
 	}, nil
 }
 

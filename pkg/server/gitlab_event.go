@@ -35,7 +35,7 @@ func (s *Service) gitLabEvent(g *gitLabHost) http.HandlerFunc {
 			Type:       ref.Target,
 			Number:     ref.Number,
 		}
-		if ref.Event == "closed" && ref.ID == 0 {
+		if ref.Event == "closed" && ref.ID == 0 && ref.SkipReason == "" {
 			reason := issueClosed
 			if t.Type == targetPull {
 				reason = pullClosed
@@ -50,7 +50,7 @@ func (s *Service) gitLabEvent(g *gitLabHost) http.HandlerFunc {
 			Type: ref.Event,
 			ID:   strconv.FormatInt(ref.ID, 10),
 		}
-		receipt, err := s.dispatchGitLab(ctx, g, t, e)
+		receipt, err := s.dispatchGitLab(ctx, g, t, e, ref.SkipReason)
 		switch {
 		case err != nil:
 			s.respondError(w, r, err)
@@ -62,10 +62,21 @@ func (s *Service) gitLabEvent(g *gitLabHost) http.HandlerFunc {
 	}
 }
 
-func (s *Service) dispatchGitLab(ctx context.Context, g *gitLabHost, t common.Target, e common.TriggerEvent) (common.ExecutionReceipt, error) {
+func (s *Service) dispatchGitLab(ctx context.Context, g *gitLabHost, t common.Target, e common.TriggerEvent, skipReason string) (common.ExecutionReceipt, error) {
 	var empty common.ExecutionReceipt
 	if err := s.validateTrigger(ctx, &t, e); err != nil {
 		return empty, err
+	}
+	if skipReason != "" {
+		if skipReason != common.SkipDispatch {
+			return empty, reject(errInvalidRequest, "invalid GitLab dispatch failure")
+		}
+		if t.Type == targetIssue && e.Type == eventIssueComment {
+			if _, err := s.issue(ctx, t.Repository, t.Number); err != nil {
+				return empty, err
+			}
+		}
+		return empty, s.skippedMention(ctx, t, e, verifiedControl{}, runnerSkipDetails[skipReason])
 	}
 	// A delivery retry can arrive after the discussion or the task has changed.
 	prior, err := s.store.GetExecutionByEvent(ctx, eventKey(t, e))
@@ -94,7 +105,13 @@ func (s *Service) dispatchGitLab(ctx context.Context, g *gitLabHost, t common.Ta
 		}
 	}
 	if cmd.mentioned {
-		s.acknowledgeSkipped(ctx, t, e, "")
+		detail := cmd.skipDetail
+		if err != nil {
+			detail = rejectionDetail(ctx, err)
+		} else if detail == "" {
+			detail = s.missingCommand()
+		}
+		s.acknowledge(ctx, t, e, "", feedbackSkipped, detail)
 	}
 	return receipt, err
 }
@@ -148,6 +165,7 @@ func (s *Service) runGitLabCommand(ctx context.Context, g *gitLabHost, t common.
 type gitLabCommand struct {
 	control, message, context string
 	mentioned                 bool
+	skipDetail                string
 	directives                mention.Directives
 	pull                      *pullRequest
 }
@@ -169,6 +187,7 @@ func (s *Service) resolveGitLabCommand(ctx context.Context, g *gitLabHost, t com
 		}
 		cmd.mentioned = mention.Contains(comment.body, s.cfg.ControlBot)
 		if comment.inline {
+			cmd.skipDetail = "Inline comments don't start work. Post the request in a top-level merge request comment."
 			return cmd, nil
 		}
 		cmd.control, cmd.message, cmd.directives = mention.Parse(comment.body, s.cfg.ControlBot, t.Type == targetIssue)
@@ -179,15 +198,16 @@ func (s *Service) resolveGitLabCommand(ctx context.Context, g *gitLabHost, t com
 	}
 	title, body := issue.title, issue.body
 	if t.Type == targetIssue {
-		if issue.state != "open" {
-			return cmd, reject(errConflict, "issue must be open")
-		}
 		if e.Type == common.EventIssueOpened {
 			cmd.message, cmd.directives, err = s.issueStart(issue, e)
 			if err != nil {
 				return cmd, err
 			}
+			cmd.mentioned = true
 			body = ""
+		}
+		if issue.state != "open" {
+			return cmd, reject(errConflict, "issue must be open")
 		}
 	} else {
 		pull, err := g.getPull(ctx, t.Repository, t.Number)
@@ -204,7 +224,7 @@ func (s *Service) resolveGitLabCommand(ctx context.Context, g *gitLabHost, t com
 		return cmd, nil
 	}
 	if len(cmd.message) > common.MaxMessageBytes {
-		return cmd, reject(errInvalidRequest, "request exceeds message limit")
+		return cmd, reject(errInvalidRequest, "request exceeds the 8 KiB message limit")
 	}
 	cmd.context, err = g.taskContext(ctx, t, e, title, body)
 	return cmd, err

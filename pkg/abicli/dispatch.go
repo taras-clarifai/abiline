@@ -66,17 +66,21 @@ func initialize(ctx context.Context, args []string, log io.Writer, gh *github.Cl
 		dispatch.target.Type, dispatch.target.Repository, dispatch.target.Number, dispatch.author.GetLogin())
 	discussion, err := dispatch.prepareContext(ctx, event.Issue, log)
 	if err != nil {
-		dispatch.reportSkipped(ctx, log)
+		dispatch.reportSkipped(ctx, log, common.SkipContext)
 		return err
 	}
 	if dispatch.control != "" {
-		return client.postJSON(ctx, common.EndpointTasksControl, common.ControlRequest{
+		err = client.postJSON(ctx, common.EndpointTasksControl, common.ControlRequest{
 			Target:  dispatch.target,
 			Event:   dispatch.event,
 			Command: dispatch.control,
 			Message: dispatch.message,
 			Context: discussion,
 		}, http.StatusNoContent)
+		if dispatchFailed(err) {
+			dispatch.reportSkipped(ctx, log, common.SkipDispatch)
+		}
+		return err
 	}
 	request := common.SubmitRequest{
 		Target:  dispatch.target,
@@ -86,9 +90,14 @@ func initialize(ctx context.Context, args []string, log io.Writer, gh *github.Cl
 	}
 	reservation, issueErr := dispatch.reservation(options)
 	err = client.reserve(ctx, options.statePath, request, reservation)
+	status, rejected := errors.AsType[responseError](err)
+	switch {
+	case dispatchFailed(err):
+		dispatch.reportSkipped(ctx, log, common.SkipDispatch)
+	case err != nil && !rejected:
+		dispatch.reportSkipped(ctx, log, common.SkipState)
 	// With no source, the server can still resolve an existing issue task.
-	var status responseError
-	if issueErr != nil && errors.As(err, &status) && status.status == http.StatusBadRequest {
+	case issueErr != nil && status.status == http.StatusBadRequest:
 		return fmt.Errorf("%w: %w", issueErr, err)
 	}
 	return err
@@ -138,20 +147,47 @@ type resolvedDispatch struct {
 	pull   *github.PullRequest
 }
 
-func (t trigger) reportSkipped(ctx context.Context, log io.Writer) {
+// Normal rejections already have a more specific explanation from the server.
+func dispatchFailed(err error) bool {
+	if err == nil {
+		return false
+	}
+	if status, ok := errors.AsType[responseError](err); ok {
+		return status.status == http.StatusRequestTimeout || status.status == http.StatusTooManyRequests || status.status >= 500
+	}
+	return errors.Is(err, errTransport) || errors.Is(err, errInvalidInit) || errors.Is(err, errInvalidSubmit) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+func (t trigger) reportSkipped(ctx context.Context, log io.Writer, reason string) {
 	if !t.mentioned {
 		return
 	}
 	client, err := newAPI(log)
-	if err == nil {
-		err = client.postJSON(ctx, common.EndpointTasksControl, common.ControlRequest{
-			Target:  t.target,
-			Event:   t.event,
-			Command: common.ControlSkipped,
-		}, http.StatusNoContent)
-	}
 	if err != nil {
 		fmt.Fprintln(log, "Could not report skipped mention:", err)
+		return
+	}
+	client.reportSkipped(ctx, t.target, t.event, reason)
+}
+
+func (a *api) reportSkipped(ctx context.Context, target common.Target, event common.TriggerEvent, reason string) {
+	a.reportFailure(ctx, common.EndpointTasksControl, common.ControlRequest{
+		Target:     target,
+		Event:      event,
+		Command:    common.ControlSkipped,
+		SkipReason: reason,
+	})
+}
+
+func (a *api) reportFailure(ctx context.Context, path string, report any) {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		ctx = context.WithoutCancel(ctx)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := a.postJSON(ctx, path, report, http.StatusNoContent); err != nil {
+		fmt.Fprintln(a.log, "Could not report skipped mention:", err)
 	}
 }
 
@@ -195,12 +231,12 @@ func resolveDispatch(ctx context.Context, event githubEvent, options initOptions
 	if automated || resolved.message == "" && resolved.control == "" {
 		fmt.Fprintln(log, "Skipped: no actionable bot command")
 		if !automated {
-			resolved.reportSkipped(ctx, log)
+			resolved.reportSkipped(ctx, log, resolved.skipReason)
 		}
 		return resolvedDispatch{}, nil
 	}
 	if len(resolved.message) > common.MaxMessageBytes {
-		resolved.reportSkipped(ctx, log)
+		resolved.reportSkipped(ctx, log, common.SkipCommandSize)
 		return resolved, errCommandSize
 	}
 	if resolved.event.Type == common.EventIssueOpened || resolved.message == "" && resolved.event.Type == issueCommentEvent {
@@ -208,7 +244,7 @@ func resolveDispatch(ctx context.Context, event githubEvent, options initOptions
 	}
 	resolved.github, err = githubClient(gh)
 	if err != nil {
-		resolved.reportSkipped(ctx, log)
+		resolved.reportSkipped(ctx, log, common.SkipGitHub)
 		return resolved, err
 	}
 	if resolved.target.Type == targetIssue {
@@ -217,13 +253,13 @@ func resolveDispatch(ctx context.Context, event githubEvent, options initOptions
 	if resolved.pull == nil {
 		resolved.pull, err = getPull(ctx, resolved.github, resolved.target)
 		if err != nil {
-			resolved.reportSkipped(ctx, log)
+			resolved.reportSkipped(ctx, log, common.SkipGitHub)
 			return resolved, err
 		}
 	}
-	if !resolved.eligiblePull(resolved.pull) {
+	if reason := resolved.pullSkipReason(resolved.pull); reason != "" {
 		fmt.Fprintln(log, "Skipped: PR is closed, from a fork, or the review is stale")
-		resolved.reportSkipped(ctx, log)
+		resolved.reportSkipped(ctx, log, reason)
 		return resolvedDispatch{}, nil
 	}
 	return resolved, nil
@@ -314,9 +350,14 @@ func submit(ctx context.Context, args []string, log io.Writer) error {
 		return err
 	}
 	if len(body) > requestLimit {
+		client.reportSkipped(ctx, state.Request.Target, state.Request.Event, common.SkipRequestSize)
 		return errRequestSize
 	}
-	return client.queue(ctx, body, state.Request.TaskID)
+	err = client.queue(ctx, body, state.Request.TaskID)
+	if dispatchFailed(err) {
+		client.reportSkipped(ctx, state.Request.Target, state.Request.Event, common.SkipDispatch)
+	}
+	return err
 }
 
 func (a *api) queue(ctx context.Context, body []byte, taskID string) error {

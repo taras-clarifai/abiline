@@ -8,9 +8,9 @@ Start a new comment on an open issue with `@abi`, a space and your request:
 
 > @abi Add pagination to the users endpoint and test the last page.
 
-Abiline reacts with `:eyes:` on the original comment or review when it verifies your mention. If it takes no action, for example when you post only `@abi` or ask to stop an idle task, it also adds `:zzz:`. GitLab supports both reactions. GitHub shows `:zzz:` in a reply linked to your comment. A status reply counts as an action.
+Abiline tries to react with `:eyes:` when it verifies your request. If it takes no action, it replies in the original thread explaining why, even if the reaction succeeded. For example, if you ask to stop an idle task, the reply says there is no active OpenCode run to stop. GitLab also supports a `:zzz:` reaction. GitHub shows `:zzz:` in the reply. A status reply counts as an action.
 
-Abiline retries failed acknowledgments after temporary provider errors without rerunning the command. If a previously rejected request succeeds on retry, Abiline removes the sleeping reaction or corrects the reply.
+Abiline retries failed acknowledgments after temporary provider errors without rerunning the command. If a previously rejected request succeeds on retry, Abiline corrects the reply and tries to remove the sleeping reaction. If `abi-cli` cannot reach the server to report a failure, check the CI job log.
 
 To start work when you open an issue, put `@abi task-start` on a line by itself in the description:
 

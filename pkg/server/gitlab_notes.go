@@ -182,15 +182,22 @@ func (g *gitLabHost) setSleeping(ctx context.Context, t common.Target, e common.
 		list, remove = api.ListMergeRequestAwardEmojiOnNote, api.DeleteMergeRequestAwardEmojiOnNote
 	}
 	fetch := func(page gitlab.ListOptions, opt gitlab.RequestOptionFunc) ([]*gitlab.AwardEmoji, *gitlab.Response, error) {
-		return list(project.ID, int64(t.Number), note, &gitlab.ListAwardEmojiOptions{
+		options := &gitlab.ListAwardEmojiOptions{
 			ListOptions: page,
-		}, opt)
+		}
+		if e.Type == common.EventIssueOpened {
+			return api.ListIssueAwardEmoji(project.ID, int64(t.Number), options, opt)
+		}
+		return list(project.ID, int64(t.Number), note, options, opt)
 	}
 	for award, err := range gitLabList(ctx, gitLabLookup, fetch) {
 		if err != nil {
 			return err
 		}
 		if award.Name == "zzz" && award.User.ID == owner && award.ID > 0 {
+			if e.Type == common.EventIssueOpened {
+				return gitLabError(api.DeleteIssueAwardEmoji(project.ID, int64(t.Number), award.ID, gitlab.WithContext(ctx)))
+			}
 			return gitLabError(remove(project.ID, int64(t.Number), note, award.ID, gitlab.WithContext(ctx)))
 		}
 	}

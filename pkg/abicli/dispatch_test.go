@@ -608,6 +608,37 @@ func TestIssueDirectivesRequireStandalonePlainText(t *testing.T) {
 	}
 }
 
+func TestFailedSubmissionReportsAfterReplay(t *testing.T) {
+	var attempts, reports atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/tasks" {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+			fmt.Fprint(w, `{"error":"private error"}`)
+			return
+		}
+		var report map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&report); err != nil || r.URL.Path != "/tasks/control" ||
+			report["command"] != "skipped" || report["skip_reason"] != "dispatch_failed" || attempts.Load() != 2 {
+			t.Errorf("unexpected report: %v %v", report, err)
+		}
+		reports.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	t.Setenv("ABI_SERVER_URL", server.URL)
+	t.Setenv("ABI_AGENT_API_KEY", "test-key")
+	state := filepath.Join(t.TempDir(), "state")
+	const data = `{"request":{"task_id":"task_42","target":{"repository":"a/b","type":"issue","number":42},
+		"event":{"type":"issue_comment","id":"123"},"message":"private prompt"}}`
+	if err := os.WriteFile(state, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(t.Context(), []string{"submit", "--state", state}, io.Discard); err == nil || reports.Load() != 1 {
+		t.Fatalf("submission err=%v reports=%d", err, reports.Load())
+	}
+}
+
 func TestSkippedMentionFeedback(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

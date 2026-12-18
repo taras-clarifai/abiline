@@ -1,11 +1,12 @@
 package common
 
 type EventReference struct {
-	ProjectID int64  `json:"project_id"`
-	Target    string `json:"target"`
-	Number    int    `json:"number"`
-	Event     string `json:"event"`
-	ID        int64  `json:"id,omitempty"`
+	ProjectID  int64  `json:"project_id"`
+	Target     string `json:"target"`
+	Number     int    `json:"number"`
+	Event      string `json:"event"`
+	ID         int64  `json:"id,omitempty"`
+	SkipReason string `json:"skip_reason,omitempty"`
 }
 
 type Target struct {
@@ -85,17 +86,32 @@ const (
 	ControlSkipped = "skipped"
 )
 
+// Report only fixed reason codes, never runner errors or command text.
+const (
+	SkipCommandSize = "command_size"
+	SkipRequestSize = "request_size"
+	SkipContext     = "context_failed"
+	SkipGitHub      = "github_unavailable"
+	SkipClosedPull  = "closed_pull"
+	SkipFork        = "fork"
+	SkipStaleReview = "stale_review"
+	SkipReviewState = "review_state"
+	SkipState       = "state_failed"
+	SkipDispatch    = "dispatch_failed"
+)
+
 const (
 	StatusMarker          = "<!-- abiline:status -->"
 	ExecutionMarkerPrefix = "<!-- abiline:execution:"
 )
 
 type ControlRequest struct {
-	Target  Target       `json:"target"`
-	Event   TriggerEvent `json:"event"`
-	Command string       `json:"command"`
-	Message string       `json:"message,omitempty"`
-	Context string       `json:"context,omitempty"`
+	Target     Target       `json:"target"`
+	Event      TriggerEvent `json:"event"`
+	Command    string       `json:"command"`
+	Message    string       `json:"message,omitempty"`
+	Context    string       `json:"context,omitempty"`
+	SkipReason string       `json:"skip_reason,omitempty"`
 }
 
 type FinalizeRequest struct {

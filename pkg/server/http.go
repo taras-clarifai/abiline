@@ -237,12 +237,20 @@ func decodeRequest(w http.ResponseWriter, r *http.Request, request any) error {
 }
 
 func (s *Service) respondError(w http.ResponseWriter, r *http.Request, err error) {
+	status, message := requestError(r.Context(), err)
+	if status == http.StatusInternalServerError && !errors.Is(err, errTagUnavailable) {
+		s.logError(r.Context(), "request failed", err, common.LogStatus, status)
+	}
+	common.RejectRequest(s.logger, w, r, status, message)
+}
+
+func requestError(ctx context.Context, err error) (int, string) {
 	status := http.StatusInternalServerError
 	message := "internal server error"
 	switch {
-	case errors.Is(r.Context().Err(), context.Canceled):
+	case errors.Is(ctx.Err(), context.Canceled):
 		status, message = http.StatusServiceUnavailable, "request cancelled"
-	case errors.Is(r.Context().Err(), context.DeadlineExceeded):
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
 		status, message = http.StatusGatewayTimeout, "server request timed out"
 	case errors.Is(err, errInvalidRequest):
 		status, message = http.StatusBadRequest, errInvalidRequest.Error()
@@ -264,11 +272,9 @@ func (s *Service) respondError(w http.ResponseWriter, r *http.Request, err error
 		status, message = http.StatusBadGateway, errGitHub.Error()
 	case errors.Is(err, errGitLab):
 		status, message = http.StatusBadGateway, errGitLab.Error()
-	default:
-		s.logError(r.Context(), "request failed", err, common.LogStatus, status)
 	}
-	if reason, ok := errors.AsType[rejection](err); ok && r.Context().Err() == nil {
+	if reason, ok := errors.AsType[rejection](err); ok && ctx.Err() == nil {
 		message = reason.Error()
 	}
-	common.RejectRequest(s.logger, w, r, status, message)
+	return status, message
 }

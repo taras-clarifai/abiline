@@ -46,7 +46,21 @@ func TestIntegrationBothProviders(t *testing.T) {
 		case "/api/v4/projects/7/repository/branches/main":
 			fmt.Fprint(w, `{"name":"main","commit":{"id":"2222222222222222222222222222222222222222"}}`)
 		case "/api/v4/projects/7/issues/42/notes/100/award_emoji":
-			fmt.Fprint(w, `{}`)
+			if r.Method == "GET" {
+				fmt.Fprint(w, `[]`)
+			} else {
+				fmt.Fprint(w, `{}`)
+			}
+		case "/api/v4/projects/7/issues/42/notes", "/api/v4/projects/7/issues/42/notes/101":
+			var note struct{ Body string }
+			want := "task queue is full"
+			if r.Method == "PUT" {
+				want = "Accepted on retry"
+			}
+			if err := json.NewDecoder(r.Body).Decode(&note); err != nil || !strings.Contains(note.Body, want) {
+				t.Errorf("unexpected GitLab feedback: %+v %v", note, err)
+			}
+			fmt.Fprint(w, `{"id":101}`)
 		default:
 			t.Errorf("unexpected GitLab request: %s", r.URL)
 			http.NotFound(w, r)

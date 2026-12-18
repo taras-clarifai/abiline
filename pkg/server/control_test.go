@@ -167,7 +167,8 @@ func TestIntegrationGitHubIgnoredStop(t *testing.T) {
 		}
 	}
 	text, _ := reply.Load().(string)
-	if eyes.Load() != 1 || !strings.Contains(text, ":zzz:") || !strings.Contains(text, "#issuecomment-103") {
+	if eyes.Load() != 1 || !strings.Contains(text, ":zzz:") || !strings.Contains(text, "#issuecomment-103") ||
+		!strings.Contains(text, "no active OpenCode run") {
 		t.Fatalf("ignored stop: %d reactions, reply %q", eyes.Load(), text)
 	}
 }
@@ -184,6 +185,11 @@ func TestIntegrationGitHubSkippedMentions(t *testing.T) {
 				var note struct{ Body string }
 				if err := json.NewDecoder(r.Body).Decode(&note); err != nil || !strings.Contains(note.Body, ":zzz:") {
 					t.Errorf("missing skipped feedback: %+v %v", note, err)
+				}
+				missing := strings.Contains(note.Body, "#issuecomment-103") && strings.Contains(note.Body, "Start a comment")
+				unknown := strings.Contains(note.Body, "#issuecomment-104") && strings.Contains(note.Body, "unknown task tag")
+				if !missing && !unknown {
+					t.Errorf("missing skip reason: %q", note.Body)
 				}
 				replies.Add(1)
 				fmt.Fprint(w, `{"id":200}`)

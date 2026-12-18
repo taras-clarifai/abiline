@@ -23,7 +23,7 @@ func (s *Service) submitTask(w http.ResponseWriter, r *http.Request) {
 	var verified verifiedControl
 	receipt, err := s.submit(r.Context(), request, &verified)
 	if err != nil {
-		s.acknowledgeRejection(r.Context(), request.Target, request.Event, verified)
+		s.acknowledgeRejection(r.Context(), request.Target, request.Event, verified, err)
 		s.respondError(w, r, err)
 		return
 	}
