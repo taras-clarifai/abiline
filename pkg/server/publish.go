@@ -42,7 +42,11 @@ func (s *Service) stagePublication(ctx context.Context, execution db.GetExecutio
 		return false, nil
 	}
 	if !treeChanged {
-		return false, s.recordWorkspaceHead(ctx, execution.TaskID, candidate)
+		if err := workspace.DiscardHead(ctx); err != nil {
+			s.logError(ctx, "cannot discard tree-unchanged candidate", err)
+			return false, safePhaseError(err, errWorkspace)
+		}
+		return false, nil
 	}
 	params := db.RecordPublicationIntentParams{
 		ID:           execution.ID,

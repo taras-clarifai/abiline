@@ -54,7 +54,13 @@ func (w Workspace) SaveConflict(ctx context.Context, execution, candidate string
 		return "", err
 	}
 	if w.Published != "" && w.Expected != w.Published {
-		return "", ErrUnpublishedWorkspace
+		same, err := w.sameTree(ctx, w.Expected, w.Published)
+		if err != nil {
+			return "", err
+		}
+		if !same {
+			return "", ErrUnpublishedWorkspace
+		}
 	}
 	ref := "refs/abiline/unpublished/" + execution
 	saved, err := w.localGit(ctx, "for-each-ref", "--format=%(symref)%(objectname)", ref)

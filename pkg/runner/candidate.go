@@ -60,6 +60,16 @@ func (w Workspace) Candidate(ctx context.Context, execution string, secrets []st
 	return head, baseTree != tree, nil
 }
 
+// DiscardHead abandons a tree-unchanged candidate commit (e.g. an agent's empty
+// commit) by moving the workspace branch back to the expected head. Because the
+// candidate tree is identical to the expected tree, no working-tree content is lost
+// and untracked files are preserved. Leaving both expected_sha and published_sha
+// unchanged keeps them aligned so that future branch synchronization is not rejected.
+func (w Workspace) DiscardHead(ctx context.Context) error {
+	_, err := w.localGit(ctx, "reset", "--keep", w.Expected)
+	return err
+}
+
 func (w Workspace) commitChanges(ctx context.Context, secrets []string) error {
 	files, err := w.status(ctx, "--untracked-files=all")
 	if err != nil || len(files) == 0 {

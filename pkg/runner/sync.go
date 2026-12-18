@@ -90,6 +90,23 @@ func (w Workspace) ClearSync(ctx context.Context, target string) error {
 	return err
 }
 
+// sameTree reports whether two commits produce identical file trees, which means the
+// only difference between them is metadata such as an empty commit. A tree-unchanged
+// expected_sha that diverges from published_sha carries no unpublished content, so
+// synchronization can safely proceed past such a benign divergence and let the next
+// recorded head re-anchor both columns.
+func (w Workspace) sameTree(ctx context.Context, a, b string) (bool, error) {
+	treeA, err := w.bareGit(ctx, "rev-parse", a+"^{tree}")
+	if err != nil {
+		return false, err
+	}
+	treeB, err := w.bareGit(ctx, "rev-parse", b+"^{tree}")
+	if err != nil {
+		return false, err
+	}
+	return treeA == treeB, nil
+}
+
 type SyncTarget struct {
 	Branch          string
 	SHA             string
@@ -102,7 +119,13 @@ func (w Workspace) SyncHead(ctx context.Context, pat string, target SyncTarget) 
 		return ErrWorkspaceIdentity
 	}
 	if w.Published != "" && w.Published != w.Expected {
-		return ErrUnpublishedWorkspace
+		same, err := w.sameTree(ctx, w.Expected, w.Published)
+		if err != nil {
+			return err
+		}
+		if !same {
+			return ErrUnpublishedWorkspace
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
