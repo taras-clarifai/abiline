@@ -487,7 +487,7 @@ func safePhaseError(cause, summary error) error {
 		return cause
 	}
 	for _, safe := range []error{errUnpublishedWorkspace, runner.ErrSubmoduleRemoval, runner.ErrSubmodules,
-		runner.ErrBranchTaken, runner.ErrBranchReplaced} {
+		runner.ErrBranchTaken, runner.ErrBranchReplaced, runner.ErrCheckoutLimit} {
 		if errors.Is(cause, safe) {
 			return safe
 		}

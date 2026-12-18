@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -11,15 +12,23 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
 
+const (
+	maxCheckoutEntries = 100_000
+	maxCheckoutBytes   = 512 << 20
+)
+
 var (
 	ErrWorkspaceIdentity    = errors.New("workspace identity changed")
+	ErrCheckoutLimit        = errors.New("The source commit exceeds the initial checkout size limit.")
 	ErrUnpublishedWorkspace = errors.New("The workspace has unpublished changes that require reconciliation.")
 	errDirtyWorkspace       = errors.New("interrupted workspace is still dirty")
 	errGitCommand           = errors.New("Git command failed")
+	errCheckoutTree         = errors.New("invalid Git tree listing")
 	shaPattern              = regexp.MustCompile(`^[0-9a-f]{40}$`)
 )
 
@@ -109,11 +118,14 @@ func (w Workspace) create(ctx context.Context, pat string) (string, error) {
 	if err != nil || !shaPattern.MatchString(sha) || w.Expected != "" && sha != w.Expected {
 		return "", errors.Join(ErrWorkspaceIdentity, err)
 	}
+	if err := w.checkCheckoutTree(ctx, sha, maxCheckoutEntries, maxCheckoutBytes); err != nil {
+		return "", err
+	}
 	w.debug(ctx, "checking out workspace", "branch", w.Branch, "base_sha", sha)
 	if err := setupCheckout(ctx, w.Path, [][]string{
 		{"init", "--template="},
 		{"fetch", "--no-tags", "--no-recurse-submodules", w.Repository, "refs/abiline/base:refs/abiline/base"},
-		{"checkout", "-b", w.Branch, sha},
+		{"checkout", "--no-recurse-submodules", "-b", w.Branch, sha},
 		{"remote", "add", "origin", w.Remote},
 	}); err != nil {
 		return "", err
@@ -125,6 +137,56 @@ func (w Workspace) create(ctx context.Context, pat string) (string, error) {
 		}
 	}
 	return sha, nil
+}
+
+func (w Workspace) checkCheckoutTree(ctx context.Context, sha string, entries int, bytes uint64) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	// Count every expanded entry, including directories and gitlinks. Omit paths from the listing.
+	cmd := controllerCommand(ctx, w.Repository, nil, "ls-tree", "-r", "-t", "--format=%(objecttype) %(objectsize)", sha)
+	superviseProcess(cmd)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	scanErr := checkTreeListing(bufio.NewScanner(stdout), entries, bytes)
+	if scanErr != nil {
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	inactiveErr := verifyInactive(ctx, cmd)
+	if scanErr != nil {
+		return errors.Join(scanErr, inactiveErr)
+	}
+	return errors.Join(waitErr, ctx.Err(), inactiveErr)
+}
+
+func checkTreeListing(listing *bufio.Scanner, entries int, bytes uint64) error {
+	for listing.Scan() {
+		if entries == 0 {
+			return ErrCheckoutLimit
+		}
+		entries--
+		kind, size, _ := strings.Cut(listing.Text(), " ")
+		switch {
+		case kind == "blob":
+			n, err := strconv.ParseUint(size, 10, 64)
+			if err != nil {
+				return errCheckoutTree
+			}
+			if n > bytes {
+				return ErrCheckoutLimit
+			}
+			bytes -= n
+		case (kind == "tree" || kind == "commit") && size == "-":
+		default:
+			return errCheckoutTree
+		}
+	}
+	return listing.Err()
 }
 
 func setupCheckout(ctx context.Context, path string, commands [][]string) error {

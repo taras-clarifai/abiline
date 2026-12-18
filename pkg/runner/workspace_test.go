@@ -9,6 +9,37 @@ import (
 	"testing"
 )
 
+func TestCheckoutTreeBudget(t *testing.T) {
+	dir := t.TempDir()
+	wsGit(t, dir, "init", "--template=")
+	for _, name := range []string{"one", "two"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+		wsWrite(t, filepath.Join(dir, name), "file", "data")
+	}
+	wsGit(t, dir, "add", ".")
+	wsGit(t, dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Base")
+	sha := strings.TrimSpace(wsGitOut(t, dir, "rev-parse", "HEAD"))
+	w := Workspace{Repository: dir}
+	for _, tc := range []struct {
+		name    string
+		entries int
+		bytes   uint64
+		want    error
+	}{
+		{name: "exact limit", entries: 4, bytes: 8},
+		{name: "too many entries", entries: 3, bytes: 8, want: ErrCheckoutLimit},
+		{name: "too many bytes", entries: 4, bytes: 7, want: ErrCheckoutLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := w.checkCheckoutTree(t.Context(), sha, tc.entries, tc.bytes); !errors.Is(err, tc.want) {
+				t.Errorf("checkCheckoutTree returned %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
 // git rm --cached on an unmodified file leaves the file on disk as untracked; the
 // index reports a staged deletion while the worktree reports an untracked file with
 // identical content. git stash push --include-untracked creates the stash and cleans
