@@ -4,7 +4,15 @@ Install one [systemd service](abiline.service) for [GitHub](github.md), [GitLab]
 
 ## 1. Build and create the account
 
-Use Linux with systemd 248+, cgroup v2, local storage with id-mapped mounts, Make, Go 1.26, Git, curl, tar and OpenSSL. Install [jai](https://jai.scs.stanford.edu/install.html) system-wide with its setuid launcher and dedicated `jai` user.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:178eb00873623450c965aa24279fbd980f96746b2117d7492f6c5164a5d18096 -->
+
+Use Linux with systemd 248+, cgroup v2, local storage with id-mapped mounts, Make, Go 1.26, Git, `prlimit` from util-linux, curl, tar and OpenSSL. Install [jai](https://jai.scs.stanford.edu/install.html) system-wide with its setuid launcher and dedicated `jai` user.
+
+The controller uses `prlimit` to cap the address space of candidate bundle processing at 256 MiB per Git process. Candidate preparation fails if the limit cannot be applied.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```sh
 stat -fc %T /sys/fs/cgroup   # expect cgroup2fs

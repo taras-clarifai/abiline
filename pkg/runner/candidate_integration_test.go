@@ -96,3 +96,55 @@ func TestIntegrationCandidateCommitsRegularFileDeletion(t *testing.T) {
 		t.Fatalf("workspace not clean after regular file deletion: %q", status)
 	}
 }
+
+func TestIntegrationCandidateQuarantine(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		size    int
+		blocked bool
+	}{
+		{name: "PromotesValidatedCommit", size: 128},
+		{name: "DiscardsOversizedCommit", size: (1 << 20) + 1, blocked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := shelveFixture(t)
+			w.Repository = filepath.Join(t.TempDir(), "controller:repo")
+			if err := os.Mkdir(w.Repository, 0700); err != nil {
+				t.Fatal(err)
+			}
+			fixtureGit(t, w.Repository, "init", "--bare", "--template=")
+			fixtureGit(t, w.Repository, "fetch", w.Path, "main:refs/abiline/base")
+			content := strings.Repeat("x", tc.size)
+			wsWrite(t, w.Path, "README", content)
+			fixtureGit(t, w.Path, "add", "README")
+			fixtureGit(t, w.Path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Update README")
+			want := fixtureGitOutput(t, w.Path, "rev-parse", "HEAD")
+
+			const ref = "refs/abiline/candidates/exec-quarantine"
+			head, changed, err := w.Candidate(t.Context(), "exec-quarantine", nil)
+			if tc.blocked {
+				if !errors.Is(err, ErrUnsafeChanges) {
+					t.Fatalf("oversized committed file: want %v, got %v", ErrUnsafeChanges, err)
+				}
+				for _, object := range []string{ref, want, fixtureGitOutput(t, w.Path, "rev-parse", "HEAD:README")} {
+					if _, err := w.bareGit(t.Context(), "cat-file", "-e", object); !errors.Is(err, errGitCommand) {
+						t.Fatalf("rejected candidate left %s in the controller repository: %v", object, err)
+					}
+				}
+			} else {
+				if err != nil || head != want || !changed {
+					t.Fatalf("candidate: got (%q, %v, %v), want (%q, true, nil)", head, changed, err, want)
+				}
+				if pinned := fixtureGitOutput(t, w.Repository, "rev-parse", ref); pinned != want {
+					t.Fatalf("pinned candidate: got %s, want %s", pinned, want)
+				}
+				if got := fixtureGitOutput(t, w.Repository, "show", ref+":README"); got != content {
+					t.Fatalf("promoted file: got %q, want %q", got, content)
+				}
+			}
+			if paths, err := filepath.Glob(filepath.Join(w.Repository, "candidate-*")); err != nil || len(paths) != 0 {
+				t.Fatalf("candidate left temporary files: %v (%v)", paths, err)
+			}
+		})
+	}
+}

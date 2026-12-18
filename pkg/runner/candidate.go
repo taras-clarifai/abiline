@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -39,19 +40,38 @@ func (w Workspace) Candidate(ctx context.Context, execution string, secrets []st
 	if head == w.Expected {
 		return head, false, nil
 	}
+	objects, err := filepath.Abs(filepath.Join(w.Repository, "objects"))
+	if err != nil {
+		return "", false, errors.Join(errBundle, err)
+	}
+	directory, err := os.MkdirTemp(filepath.Dir(objects), "candidate-objects-")
+	if err != nil {
+		return "", false, errors.Join(errBundle, err)
+	}
+	defer os.RemoveAll(directory)
+	quarantine := candidateQuarantine{
+		repository: w.Repository,
+		directory:  directory,
+		objects:    objects,
+	}
+
 	w.debug(ctx, "importing workspace bundle", "candidate_sha", head)
-	if err := w.importBundle(ctx, head); err != nil {
+	if err := w.importBundle(ctx, quarantine, head); err != nil {
 		return "", false, err
 	}
-	if err := w.checkOutgoing(ctx, head, secrets); err != nil {
-		return "", false, err
-	}
-	baseTree, err := w.bareGit(ctx, "rev-parse", w.Expected+"^{tree}")
+	outgoing, err := w.checkOutgoing(ctx, quarantine, head, secrets)
 	if err != nil {
 		return "", false, err
 	}
-	tree, err := w.bareGit(ctx, "rev-parse", head+"^{tree}")
+	baseTree, err := quarantine.git(ctx, "rev-parse", w.Expected+"^{tree}")
 	if err != nil {
+		return "", false, err
+	}
+	tree, err := quarantine.git(ctx, "rev-parse", head+"^{tree}")
+	if err != nil {
+		return "", false, err
+	}
+	if err := quarantine.promote(ctx, outgoing); err != nil {
 		return "", false, err
 	}
 	if _, err := w.bareGit(ctx, "update-ref", "refs/abiline/candidates/"+execution, head); err != nil {
@@ -162,8 +182,43 @@ func checkLocalFile(ctx context.Context, w Workspace, root *os.Root, name string
 	return nil
 }
 
-func (w Workspace) importBundle(ctx context.Context, head string) error {
-	bundle, err := os.CreateTemp(w.Repository, "candidate-*.bundle")
+type candidateQuarantine struct {
+	repository string
+	directory  string
+	objects    string
+}
+
+func (q candidateQuarantine) command(ctx context.Context, args ...string) *exec.Cmd {
+	const maxAddressSpace = 256 << 20
+	// Keep pack mappings small so Git can read large, existing packs within the limit.
+	options := []string{"-c", "pack.threads=1", "-c", "core.packedGitWindowSize=4m", "-c", "core.packedGitLimit=32m"}
+	git := controllerCommand(ctx, q.repository, nil, append(options, args...)...)
+	// The hard address space limit is inherited by Git's index-pack child.
+	cmd := exec.CommandContext(ctx, "prlimit", append([]string{"--as=" + strconv.Itoa(maxAddressSpace), "--"}, git.Args...)...)
+	cmd.Dir = git.Dir
+	alternate := "\"" + strings.NewReplacer("\\", "\\\\", "\"", "\\\"").Replace(q.objects) + "\""
+	cmd.Env = append(git.Env, "GIT_OBJECT_DIRECTORY="+q.directory, "GIT_ALTERNATE_OBJECT_DIRECTORIES="+alternate)
+	return cmd
+}
+
+func (q candidateQuarantine) git(ctx context.Context, args ...string) (string, error) {
+	return gitOutput(ctx, q.command(ctx, args...), args[0])
+}
+
+func (q candidateQuarantine) promote(ctx context.Context, objects string) error {
+	if objects == "" {
+		return nil
+	}
+	// Repack only scanned objects, with no deltas referencing unscanned objects from the bundle.
+	cmd := q.command(ctx, "pack-objects", "--non-empty", "--no-reuse-object", "--window=0",
+		filepath.Join(q.objects, "pack", "pack"))
+	cmd.Stdin = strings.NewReader(objects + "\n")
+	_, err := gitOutput(ctx, cmd, "pack-objects")
+	return err
+}
+
+func (w Workspace) importBundle(ctx context.Context, q candidateQuarantine, head string) error {
+	bundle, err := os.CreateTemp(q.directory, "candidate-*.bundle")
 	if err != nil {
 		return errBundle
 	}
@@ -182,45 +237,45 @@ func (w Workspace) importBundle(ctx context.Context, head string) error {
 	if err := verifyInactive(ctx, cmd); err != nil {
 		return err
 	}
-	imported, err := w.bareGit(ctx, "bundle", "unbundle", bundle.Name())
+	imported, err := q.git(ctx, "bundle", "unbundle", bundle.Name())
 	if err != nil || strings.Join(strings.Fields(imported), " ") != head+" refs/heads/"+w.Branch {
 		return errors.Join(errBundle, err)
 	}
 	return nil
 }
 
-func (w Workspace) checkOutgoing(ctx context.Context, head string, secrets []string) error {
-	if _, err := w.bareGit(ctx, "merge-base", "--is-ancestor", w.Expected, head); err != nil {
-		return err
+func (w Workspace) checkOutgoing(ctx context.Context, q candidateQuarantine, head string, secrets []string) (string, error) {
+	if _, err := q.git(ctx, "merge-base", "--is-ancestor", w.Expected, head); err != nil {
+		return "", err
 	}
 	base := w.Published
 	if base == "" {
 		base = "refs/abiline/base"
 	}
 	revision := base + ".." + head
-	names, err := w.bareGit(ctx, "log", "-m", "--format=", "--name-only", "-z", revision)
+	names, err := q.git(ctx, "log", "-m", "--format=", "--name-only", "-z", revision)
 	if err != nil {
-		return err
+		return "", err
 	}
 	workflowChanges := false
 	for name := range strings.SplitSeq(names, "\x00") {
 		if name != "" && (unsafePath(name) || containsSecret(name, secrets)) {
-			return ErrUnsafeChanges
+			return "", ErrUnsafeChanges
 		}
 		workflowChanges = workflowChanges || strings.HasPrefix(name, ".github/workflows/")
 	}
 	w.debug(ctx, "scanning outgoing Git objects", "workflow_changes", workflowChanges, "candidate_sha", head)
-	objects, err := w.bareGit(ctx, "rev-list", "--objects", "--no-object-names", revision)
+	objects, err := q.git(ctx, "rev-list", "--objects", "--no-object-names", revision)
 	if err != nil {
-		return err
+		return "", err
 	}
-	return w.scanOutgoingObjects(ctx, objects, secrets)
+	return objects, q.scanOutgoingObjects(ctx, objects, secrets)
 }
 
-func (w Workspace) scanOutgoingObjects(ctx context.Context, objects string, secrets []string) error {
+func (q candidateQuarantine) scanOutgoingObjects(ctx context.Context, objects string, secrets []string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := controllerCommand(ctx, w.Repository, nil, "cat-file", "--batch")
+	cmd := q.command(ctx, "cat-file", "--batch")
 	cmd.Stdin = strings.NewReader(objects + "\n")
 	superviseProcess(cmd)
 	stdout, err := cmd.StdoutPipe()
