@@ -23,6 +23,7 @@ const (
 	maxPublicationAttempts = 5
 	publicationPush        = "push"
 	publicationDraft       = "draft"
+	linkedPullClosedReason = "linked_pull_closed"
 )
 
 type publicationResult struct {
@@ -102,8 +103,11 @@ func (s *Service) handlePublicationFailure(ctx context.Context, execution db.Lis
 	if errors.Is(err, runner.ErrProcessActive) {
 		return nil
 	}
+	if errors.Is(err, errLinkedPullClosed) {
+		return s.startConflictRecovery(ctx, execution, now, linkedPullClosedReason)
+	}
 	branchConflict := errors.Is(err, runner.ErrRemoteChanged) || errors.Is(err, errBranchMoved) ||
-		errors.Is(err, errBranchOwner) || errors.Is(err, errBranchGone)
+		errors.Is(err, errBranchOwner) || errors.Is(err, errBranchGone) || errors.Is(err, errLinkedPullMissing)
 	if ctx.Err() != nil && !branchConflict {
 		return s.retryPublication(ctx, execution, now)
 	}
@@ -111,6 +115,7 @@ func (s *Service) handlePublicationFailure(ctx context.Context, execution db.Lis
 	record, cancel := recordContext(ctx)
 	task, stateErr := s.loadOpenTask(record, execution.TaskID)
 	cancel()
+	pushed := task.PublishedSha == execution.CandidateSha
 	var detail string
 	switch {
 	case errors.Is(err, errConflict), errors.Is(stateErr, errConflict):
@@ -127,11 +132,12 @@ func (s *Service) handlePublicationFailure(ctx context.Context, execution db.Lis
 	case execution.PublicationWrite == publicationDraft &&
 		(errors.Is(err, errDraftRejected) || errors.Is(err, runner.ErrRemoteChanged)):
 		return s.startPublicationReconciliation(ctx, execution, now)
-	case branchConflict && task.PublishedSha == execution.CandidateSha:
+	case pushed && errors.Is(err, errLinkedPullMissing):
+		detail = "The branch was pushed but " + errLinkedPullMissing.Error() + "."
+	case pushed && branchConflict:
 		detail = "The branch changed after the push succeeded. The draft could not be confirmed."
 	case branchConflict:
-		execution.Error = s.cipher.Seal("executions", execution.ID, "error", branchConflictMessage(task, err))
-		return s.startPublicationReconciliation(ctx, execution, now)
+		return s.startConflictRecovery(ctx, execution, now, unpublishedConflictMessage(task, err))
 	case errors.Is(err, errPublicationInvalid), errors.Is(err, errStaleReview), errors.Is(err, errNotAllowed),
 		errors.Is(err, runner.ErrWorkspaceIdentity), errors.Is(err, errNotFound):
 		detail = "Publication rejected. Changes were preserved."
@@ -146,8 +152,10 @@ func (s *Service) handlePublicationFailure(ctx context.Context, execution db.Lis
 	return s.finish(ctx, execution.ID, execution.TaskID, "failed", "", detail)
 }
 
-func branchConflictMessage(task db.Task, cause error) string {
+func unpublishedConflictMessage(task db.Task, cause error) string {
 	switch {
+	case errors.Is(cause, errLinkedPullMissing):
+		return "Publication stopped because " + errLinkedPullMissing.Error() + "."
 	case errors.Is(cause, errBranchOwner):
 		return errBranchOwner.Error()
 	case errors.Is(cause, errBranchGone):
@@ -157,6 +165,12 @@ func branchConflictMessage(task db.Task, cause error) string {
 	default:
 		return "The remote branch changed during publication."
 	}
+}
+
+func (s *Service) startConflictRecovery(ctx context.Context, execution db.ListPendingPublicationsRow, now int64, reason string) error {
+	// Persist the conflict before restoring the checkout so a restart cannot retry the push.
+	execution.Error = s.cipher.Seal("executions", execution.ID, "error", reason)
+	return s.startPublicationReconciliation(ctx, execution, now)
 }
 
 func (s *Service) finishBranchConflict(ctx context.Context, execution db.ListPendingPublicationsRow, now int64) error {
@@ -170,6 +184,11 @@ func (s *Service) finishBranchConflict(ctx context.Context, execution db.ListPen
 	detail, err := s.cipher.Open("executions", execution.ID, "error", execution.Error)
 	if err != nil {
 		return s.finish(ctx, execution.ID, task.ID, "failed", "", errTaskData.Error())
+	}
+	status := "failed"
+	if detail == linkedPullClosedReason {
+		status = "cancelled"
+		detail = "Publication stopped because " + errLinkedPullClosed.Error() + "."
 	}
 	restore, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	ref, err := s.workspace(task).SaveConflict(restore, execution.ID, execution.CandidateSha)
@@ -189,7 +208,7 @@ func (s *Service) finishBranchConflict(ctx context.Context, execution db.ListPen
 			detail += " When the branch is ready, post a new work comment to retry. Mention the saved ref to reapply those changes."
 		}
 	}
-	return s.finish(ctx, execution.ID, task.ID, "failed", "", detail)
+	return s.finish(ctx, execution.ID, task.ID, status, "", detail)
 }
 
 func (s *Service) startPublicationReconciliation(ctx context.Context, execution db.ListPendingPublicationsRow, now int64) error {
@@ -213,7 +232,6 @@ func (s *Service) startPublicationReconciliation(ctx context.Context, execution 
 }
 
 func (s *Service) reconcilePublicationAttempt(ctx context.Context, execution db.ListPendingPublicationsRow, now int64) error {
-	// A persisted conflict is terminal for remote writes, even if the remote moves back during recovery.
 	if execution.Error != nil {
 		return s.finishBranchConflict(ctx, execution, now)
 	}
@@ -331,7 +349,7 @@ func (s *Service) verifiedPublicationTarget(ctx context.Context, task db.Task, c
 			return nil, errBranchGone
 		}
 	}
-	if errors.Is(err, errConflict) && task.PullNumber.Valid {
+	if errors.Is(err, errConflict) && task.OriginType == targetPull {
 		if err := s.requestFinalization(ctx, task.ID, pullClosed, sql.NullInt64{}); err != nil {
 			s.logError(ctx, "cannot finalize closed pull request", err)
 			return nil, errExecutionState
@@ -448,6 +466,9 @@ func (s *Service) verifyPublicationHead(ctx context.Context, task db.Task, pull 
 		return errPublicationInvalid
 	}
 	if pull.state == "closed" {
+		if task.OriginType == targetIssue && task.PullNumber.Valid && task.PublishedSha != candidate {
+			return errLinkedPullClosed
+		}
 		return errConflict
 	}
 	if pull.state != "open" {
@@ -509,7 +530,7 @@ func (s *Service) createDraftPR(ctx context.Context, task db.Task) (*pullRequest
 func (s *Service) findPublicationPR(ctx context.Context, task db.Task) (*pullRequest, error) {
 	s.logger.DebugContext(ctx, "looking up publication pull request", "branch", task.Branch, "linked", task.PullNumber.Valid)
 	if task.PullNumber.Valid {
-		return s.getPull(ctx, task.SourceRepository, int(task.PullNumber.Int64))
+		return s.getTaskPull(ctx, task)
 	}
 	pull, err := s.findPull(ctx, task)
 	if err == nil && pull != nil && (!matchesPullIdentity(task, pull) || !strings.Contains(pull.body, publicationMarker(task.ID))) {
@@ -546,7 +567,7 @@ func (s *Service) recordPublicationResult(ctx context.Context, execution db.List
 				return err
 			}
 		}
-		if result.pullClosed {
+		if result.pullClosed && execution.OriginType == targetPull {
 			if _, err := markFinalizing(ctx, q, execution.TaskID, pullClosed, sql.NullInt64{}); err != nil {
 				return err
 			}

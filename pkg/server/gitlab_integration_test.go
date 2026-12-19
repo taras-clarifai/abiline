@@ -629,12 +629,11 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 	if err := s.execute(ctx, restart.ID); err != nil {
 		t.Fatal(err)
 	}
-	send(`{"project_id":8,"target":"pull_request","number":5,"event":"closed"}`, 409)
 	merged.Store(true)
-	send(`{"project_id":8,"target":"pull_request","number":5,"event":"closed"}`, 202)
+	send(`{"project_id":8,"target":"pull_request","number":5,"event":"closed"}`, 204)
 	task, err = s.store.GetTaskByID(ctx, task.ID)
-	if err != nil || task.Lifecycle != "finalized" {
-		t.Fatalf("merge did not finalize: %s %v", task.Lifecycle, err)
+	if err != nil || task.Lifecycle != lifecycleOpen {
+		t.Fatalf("linked MR merge should keep issue task open: %s %v", task.Lifecycle, err)
 	}
 	if profiles.Load() != 1 {
 		t.Fatalf("expected one profile lookup for alice, got %d", profiles.Load())
@@ -642,12 +641,20 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 }
 
 func TestIntegrationGitLabExistingMR(t *testing.T) {
+	for _, ending := range []string{"task-finish", "closed", "merged"} {
+		t.Run(ending, func(t *testing.T) { testGitLabExistingMR(t, ending) })
+	}
+}
+
+func testGitLabExistingMR(t *testing.T, ending string) {
 	fixture := workerFixture(t)
 	sha := gitLabFixtureHead(t, fixture.remoteURL(""))
 	fixtureGit(t, fixture.remoteURL(""), "branch", "topic", sha)
 	var calls atomic.Int32
 	var awards []string
 	var fork atomic.Bool
+	var state atomic.Value
+	state.Store("opened")
 	fixture.cfg.GitLab = gitLabTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		switch path := strings.TrimPrefix(r.URL.Path, "/api/v4/"); path {
@@ -662,7 +669,7 @@ func TestIntegrationGitLabExistingMR(t *testing.T) {
 				fmt.Fprint(w, `{"iid":6,"source_project_id":8,"target_project_id":7,"state":"opened"}`)
 				return
 			}
-			fmt.Fprintf(w, `{"iid":6,"source_project_id":7,"target_project_id":7,"source_branch":"topic","target_branch":"main","state":"opened","sha":%q}`, sha)
+			fmt.Fprintf(w, `{"iid":6,"source_project_id":7,"target_project_id":7,"source_branch":"topic","target_branch":"main","state":%q,"sha":%q}`, state.Load(), sha)
 		case "projects/7/merge_requests/6/diffs", "projects/7/merge_requests/6/discussions":
 			fmt.Fprint(w, `[]`)
 		case "projects/7/merge_requests/6/notes":
@@ -710,17 +717,22 @@ func TestIntegrationGitLabExistingMR(t *testing.T) {
 		t.Errorf("new MR task used %d GitLab requests", n)
 	}
 	send(1, 202)
-	ctx := t.Context()
-	claim, err := fixture.claim(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
 	setAgentScript(t, fixture, `test "$(git branch --show-current)" = topic`)
-	if err := fixture.execute(ctx, claim.ID); err != nil {
-		t.Fatal(err)
-	}
-	if row, err := fixture.store.GetExecutionByID(ctx, claim.ID); err != nil || row.Status != "succeeded" {
-		t.Fatalf("existing MR: %s %v", row.Status, err)
+	execution := executeNext(t, fixture, "succeeded")
+	if ending != "task-finish" {
+		const closure = `{"project_id":7,"target":"pull_request","number":6,"event":"closed"}`
+		if got := post(handler, "/events", "key", closure); got.Code != http.StatusConflict {
+			t.Fatalf("open MR closure: %d %s", got.Code, got.Body)
+		}
+		state.Store(ending)
+		if got := post(handler, "/events", "key", closure); got.Code != http.StatusAccepted {
+			t.Fatalf("MR closure: %d %s", got.Code, got.Body)
+		}
+		task, err := fixture.store.GetTaskByID(t.Context(), execution.TaskID)
+		if err != nil || task.Lifecycle != "finalized" || task.FinalizationReason.String != pullClosed {
+			t.Fatalf("MR task after closure: %q, %v, %v", task.Lifecycle, task.FinalizationReason, err)
+		}
+		return
 	}
 	send(2, 204)
 	send(2, 204)
@@ -728,7 +740,7 @@ func TestIntegrationGitLabExistingMR(t *testing.T) {
 	send(5, 204)
 	fork.Store(true)
 	send(6, 409)
-	task, err := fixture.store.GetTaskByID(ctx, claim.TaskID)
+	task, err := fixture.store.GetTaskByID(t.Context(), execution.TaskID)
 	if err != nil || task.Lifecycle != "finalized" || strings.Join(awards, ",") != "1:eyes,2:eyes,4:eyes,4:zzz,5:eyes,5:zzz,6:eyes,6:zzz" {
 		t.Fatalf("finish: %v %s reactions=%v", err, task.Lifecycle, awards)
 	}

@@ -1147,8 +1147,8 @@ func testDraftPublication(t *testing.T, mode string) {
 	}
 	if mode == "closed draft" {
 		task, err := service.store.GetTaskByID(ctx, id)
-		if err != nil || task.Lifecycle != "finalized" || task.PullNumber.Int64 != 12 {
-			t.Fatalf("missed PR closure was not recovered: %q, %v, %v", task.Lifecycle, task.PullNumber, err)
+		if err != nil || task.Lifecycle != lifecycleOpen || task.PullNumber.Int64 != 12 {
+			t.Fatalf("recovering closed draft should keep issue task open: %q, %v, %v", task.Lifecycle, task.PullNumber, err)
 		}
 	} else if _, _, err := service.prepare(ctx, id); err != nil {
 		t.Fatalf("confirmed push left workspace unusable: %v", err)
@@ -1165,7 +1165,7 @@ func testDraftPublication(t *testing.T, mode string) {
 
 func TestIntegrationReservePullRequest(t *testing.T) {
 	var sha, review string
-	var superseded, protected atomic.Bool
+	var superseded, protected, closed atomic.Bool
 	var reactions, comments, branchChecks atomic.Int32
 	service := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
 		switch r.URL.Path {
@@ -1196,6 +1196,10 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 			comments.Add(1)
 			fmt.Fprint(w, `{"id":400}`)
 		case "/repos/owner/backend/pulls/12", "/repos/owner/backend/pulls/13":
+			if closed.Load() {
+				fmt.Fprint(w, `{"number":12,"state":"closed","base":{"repo":{"full_name":"owner/backend"}}}`)
+				return true
+			}
 			fork := r.URL.Path[len(r.URL.Path)-2:] == "13"
 			source, number := "owner/backend", 12
 			if fork {
@@ -1365,6 +1369,18 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 	fork := strings.NewReplacer(`"number":12`, `"number":13`, `"200"`, `"201"`).Replace(request)
 	if found := post(handler, "/tasks/init", "key", fork); found.Code != 409 {
 		t.Fatalf("fork was not rejected: %d %s", found.Code, found.Body)
+	}
+	const closure = `{"target":{"repository":"owner/backend","type":"pull_request","number":12},"reason":"pr_closed"}`
+	if got := post(handler, "/tasks/finalize", "key", closure); got.Code != http.StatusConflict {
+		t.Fatalf("open PR closure: %d %s", got.Code, got.Body)
+	}
+	closed.Store(true)
+	if got := post(handler, "/tasks/finalize", "key", closure); got.Code != http.StatusAccepted {
+		t.Fatalf("PR closure: %d %s", got.Code, got.Body)
+	}
+	task, err = service.store.GetTaskByID(ctx, task.ID)
+	if err != nil || task.Lifecycle != "finalized" || task.FinalizationReason.String != pullClosed {
+		t.Fatalf("PR task after closure: %q, %v, %v", task.Lifecycle, task.FinalizationReason, err)
 	}
 }
 

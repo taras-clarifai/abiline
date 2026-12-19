@@ -277,16 +277,10 @@ func TestIntegrationGitLabTargetLogs(t *testing.T) {
 }
 
 func TestIntegrationTaskRouteLogs(t *testing.T) {
-	service, store, _ := newIssueFixture(t, []string{"maintainer"}, func(w http.ResponseWriter, r *http.Request) bool {
-		if r.URL.Path != "/repos/owner/backend/pulls/12" {
-			return false
-		}
-		fmt.Fprint(w, `{"number":12,"state":"closed","base":{"repo":{"full_name":"owner/backend"}}}`)
-		return true
-	})
+	service, store, closed := newIssueFixture(t, []string{"maintainer"})
 	var logs bytes.Buffer
 	service.logger = common.NewLogger(&logs)
-	handler := service.Handler()
+	handler := service.routes()
 	decoder := json.NewDecoder(&logs)
 
 	init := post(handler, "/tasks/init", "key", initIssue)
@@ -351,8 +345,19 @@ func TestIntegrationTaskRouteLogs(t *testing.T) {
 	}
 	finalize := post(handler, "/tasks/finalize", "key",
 		`{"target":{"repository":"Owner/Backend","type":"pull_request","number":12},"reason":"pr_closed"}`)
+	if finalize.Code != http.StatusNoContent {
+		t.Fatalf("linked PR closure: %d %s", finalize.Code, finalize.Body)
+	}
+	checkLog(finalize.Header().Get("X-Request-ID"), "/tasks/finalize", taskID, "owner/backend#12")
+	queued, err := store.GetExecutionByID(t.Context(), receipt.ExecutionID)
+	if err != nil || queued.Status != "queued" {
+		t.Fatalf("queued work after linked PR closure: %q, %v", queued.Status, err)
+	}
+	closed.Store(true)
+	finalize = post(handler, "/tasks/finalize", "key",
+		`{"target":{"repository":"Owner/Tracker","type":"issue","number":42},"reason":"issue_closed"}`)
 	if finalize.Code != http.StatusAccepted {
-		t.Fatalf("finalize: %d %s", finalize.Code, finalize.Body)
+		t.Fatalf("issue closure: %d %s", finalize.Code, finalize.Body)
 	}
 	checkLog(finalize.Header().Get("X-Request-ID"), "/tasks/finalize", taskID, "owner/backend#12")
 }

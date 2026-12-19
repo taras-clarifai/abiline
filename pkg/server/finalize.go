@@ -51,6 +51,11 @@ func (s *Service) finalize(w http.ResponseWriter, r *http.Request, request commo
 		return
 	}
 	s.setStoredTaskLogAttrs(ctx, task)
+	if task.OriginType != t.Type {
+		s.logger.InfoContext(ctx, "ignoring linked pull request closure", common.LogStatus, http.StatusNoContent)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	s.logger.DebugContext(ctx, "checking task for finalization", "reason", request.Reason, "lifecycle", task.Lifecycle)
 	if task.Lifecycle == lifecycleOpen {
 		if err := s.verifyClosed(ctx, t); err != nil {

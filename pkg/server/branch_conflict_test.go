@@ -528,20 +528,27 @@ echo retried >> README`, ref))
 			if parent := gitCommit(t, space.Remote, retry.CandidateSha+"^"); parent != updated.PublishedSha {
 				t.Fatalf("retry parent: %q", parent)
 			}
-			// GitHub catches up after the push. Reconciliation must confirm the same PR.
-			stored, err := s.store.GetTaskByID(ctx, task.ID)
-			if err != nil || stored.SessionID != task.SessionID || stored.PullNumber.Int64 != 12 {
-				t.Fatalf("retry lost the session or linked PR: %v", err)
-			}
-			draft.Store(&stored)
-			if err := s.publishPending(ctx, now+600); err != nil {
-				t.Fatal(err)
-			}
-			result, err := s.store.GetExecutionByID(ctx, retry.ID)
-			if err != nil || result.Status != "succeeded" {
-				t.Fatalf("retry outcome: %q %v", result.Status, err)
-			}
+			checkDraftRetry(t, s, draft, retry.ID, now)
 		})
+	}
+}
+
+func checkDraftRetry(t *testing.T, s *Service, draft *atomic.Pointer[db.Task], executionID string, now int64) {
+	t.Helper()
+	ctx := t.Context()
+	original := draft.Load()
+	stored, err := s.store.GetTaskByID(ctx, original.ID)
+	if err != nil || stored.SessionID != original.SessionID || stored.PullNumber.Int64 != 12 {
+		t.Fatalf("retry lost the session or linked PR: %v", err)
+	}
+	// GitHub catches up after the push. Reconciliation must confirm the same PR.
+	draft.Store(&stored)
+	if err := s.publishPending(ctx, now+600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.store.GetExecutionByID(ctx, executionID)
+	if err != nil || result.Status != "succeeded" {
+		t.Fatalf("retry outcome: %q %v", result.Status, err)
 	}
 }
 

@@ -44,6 +44,12 @@ Post a new comment on the issue or its linked PR or MR to continue with the same
 
 You can also start on an existing PR or MR. Use a writable, unprotected branch in the same repository, other than the default branch. For inline feedback, see [GitHub reviews](github.md#request-changes-in-a-review) or [GitLab discussions](gitlab.md#try-it).
 
+### If the linked PR or MR is closed
+
+For a task started on an issue, reopen the linked PR or MR before requesting more work. If Abiline can't find it, check the server token's access. If it was merged or deleted and you can't reopen it, post `@abi task-finish` on the original issue and start a new issue.
+
+If the PR or MR closes after Abiline prepares a commit but before it pushes, Abiline saves the commit in the task workspace. After reopening, post a new work comment and include the `refs/abiline/unpublished/...` reference from the result to ask Abiline to reapply those changes.
+
 ## Control a task
 
 Post a command as a new comment, outside quotes and code blocks. A tab or four leading spaces mark a code example. Blank lines and standalone `abi-repo:`, `abi-tag:` and `abi-effort:` lines are ignored for task controls. They do not change the task settings. Other text turns `task-status`, `task-stop` or `task-finish` into a work request.
@@ -58,4 +64,9 @@ Post a command as a new comment, outside quotes and code blocks. A tab or four l
 
 Both `task-stop` and `task-restart` stop OpenCode if it is running. They cannot interrupt setup, hooks or publication. Restarts join the end of the queue on the same open task. If a newer run starts before the restart is processed, post a fresh command.
 
-Tasks also end when you close the issue, close or merge the PR or MR, or reach the idle timeout (48 hours by default). Check `task-status` for `finalized`. Start a new issue for more work.
+Automatic cleanup follows the thread where the task started:
+
+- **Started on an issue:** Closing the issue ends the task. Closing, merging or deleting a linked PR or MR leaves the task open. Follow-up work still requires the linked PR or MR to be open.
+- **Started on a PR or MR:** Closing or merging that PR or MR ends the task.
+
+All tasks also end after the idle timeout (48 hours by default). Check `task-status` for `finalized`. Start a new issue for more work.

@@ -11,6 +11,9 @@ import (
 )
 
 var (
+	errLinkedPullClosed  = reject(errConflict, "the linked PR or MR is closed. Reopen it to continue")
+	errLinkedPullMissing = reject(errNotFound, "the linked PR or MR was not found. Check server access")
+
 	errPullNotOpen     = reject(errConflict, "pull request is not open")
 	errPullIdentity    = reject(errConflict, "linked pull request repository or branch changed")
 	errPullHeadInvalid = reject(errConflict, "pull request has an invalid head SHA")
@@ -99,6 +102,8 @@ func (s *Service) reserveNewPull(ctx context.Context, request common.InitRequest
 func (s *Service) verifyCurrentPull(ctx context.Context, task db.Task, pull *pullRequest) error {
 	var err error
 	switch {
+	case task.OriginType == targetIssue && pull.state == "closed":
+		err = errLinkedPullClosed
 	case pull.state != "open":
 		err = errPullNotOpen
 	case !matchesPullIdentity(task, pull):
@@ -126,11 +131,19 @@ func (s *Service) verifyTaskTarget(ctx context.Context, task db.Task) (string, e
 	return s.verifyTaskPull(ctx, task)
 }
 
+func (s *Service) getTaskPull(ctx context.Context, task db.Task) (*pullRequest, error) {
+	pull, err := s.getPull(ctx, task.SourceRepository, int(task.PullNumber.Int64))
+	if task.OriginType == targetIssue && errors.Is(err, errNotFound) {
+		return nil, errLinkedPullMissing
+	}
+	return pull, err
+}
+
 func (s *Service) currentTaskHead(ctx context.Context, task db.Task) (string, error) {
 	if !task.PullNumber.Valid {
 		return "", nil
 	}
-	pull, err := s.getPull(ctx, task.SourceRepository, int(task.PullNumber.Int64))
+	pull, err := s.getTaskPull(ctx, task)
 	if err != nil {
 		return "", err
 	}
@@ -142,6 +155,9 @@ func (s *Service) currentTaskHead(ctx context.Context, task db.Task) (string, er
 
 func (s *Service) verifyTaskPull(ctx context.Context, task db.Task) (string, error) {
 	head, err := s.currentTaskHead(ctx, task)
+	if errors.Is(err, errLinkedPullClosed) || errors.Is(err, errLinkedPullMissing) {
+		return "", reject(err, err.Error()+". If you can't restore it, post `@"+s.cfg.ControlBot+" task-finish` on the issue and start a new issue")
+	}
 	if err != nil || head == "" {
 		return "", err
 	}

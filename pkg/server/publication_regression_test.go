@@ -123,6 +123,82 @@ echo follow-up >> README`)
 	}
 }
 
+func TestIntegrationLinkedPullClosesBeforePush(t *testing.T) {
+	testUnavailablePullBeforePush(t, http.StatusConflict, "cancelled", "Reopen")
+}
+
+func TestIntegrationLinkedPullMissingBeforePush(t *testing.T) {
+	testUnavailablePullBeforePush(t, http.StatusNotFound, "failed", "access")
+}
+
+func testUnavailablePullBeforePush(t *testing.T, status int, outcome, hint string) {
+	var unavailable atomic.Pointer[db.Task]
+	service, draft := publishedDraftFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+		task := unavailable.Load()
+		if task == nil || r.URL.Path != "/repos/owner/backend/pulls/12" {
+			return false
+		}
+		if status == http.StatusNotFound {
+			http.NotFound(w, r)
+			return true
+		}
+		fmt.Fprintf(w, `{"number":12,"state":"closed",
+			"base":{"ref":%q,"repo":{"full_name":"owner/backend"}},
+			"head":{"ref":%q,"sha":%q,"repo":{"full_name":"owner/backend"}}}`, task.BaseBranch, task.Branch, task.PublishedSha)
+		return true
+	})
+	task := draft.Load()
+	setAgentScript(t, service, "echo follow-up > README")
+	queueFollowup(t, service, task.ID, "103")
+	execution := executeNext(t, service, "publishing")
+	unavailable.Store(task)
+	ctx := t.Context()
+	if err := service.publishPending(ctx, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := service.store.GetTaskByID(ctx, task.ID)
+	if err != nil || stored.Lifecycle != lifecycleOpen || stored.PublishedSha != task.PublishedSha {
+		t.Fatalf("issue task after PR closure: %q, %q, %v", stored.Lifecycle, stored.PublishedSha, err)
+	}
+	comments, err := service.store.ListPendingComments(ctx, time.Now().Unix())
+	if err != nil || len(comments) != 2 || comments[1].ID != execution.ID || comments[1].Status != outcome {
+		t.Fatalf("missing %s outcome: %d comments, %v", outcome, len(comments), err)
+	}
+	ref := "refs/abiline/unpublished/" + execution.ID
+	detail, err := service.resultText(comments[1])
+	if err != nil || !strings.Contains(detail, ref) || !strings.Contains(detail, hint) {
+		t.Errorf("missing saved commit or recovery instructions: %q, %v", detail, err)
+	}
+	space := service.workspace(stored)
+	if head, err := space.RemoteHead(ctx, ""); err != nil || head != task.PublishedSha {
+		t.Fatalf("remote changed after closure: %q, %v", head, err)
+	}
+	got := post(service.routes(), "/tasks", "key", `{"task_id":"`+task.ID+`",
+		"target":{"repository":"owner/tracker","type":"issue","number":42},
+		"event":{"type":"issue_comment","id":"104"},"message":"Follow up"}`)
+	body := got.Body.String()
+	if got.Code != status || !strings.Contains(body, hint) ||
+		!strings.Contains(body, "@abi task-finish") || !strings.Contains(body, "new issue") {
+		t.Errorf("issue follow-up without an open PR: %d %s", got.Code, body)
+	}
+
+	unavailable.Store(nil)
+	reopenFixture(t, service)
+	setAgentScript(t, service, `test "$(cat README)" = changed
+test "$(git rev-parse `+ref+`)" = `+execution.CandidateSha+`
+git show `+ref+`:README > README`)
+	queueFollowup(t, service, task.ID, "104")
+	retry := executeNext(t, service, "publishing")
+	now := time.Now().Unix()
+	if err := service.publishPending(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if head, err := space.RemoteHead(ctx, ""); err != nil || head != retry.CandidateSha {
+		t.Fatalf("retry after reopening: %q, %v", head, err)
+	}
+	checkDraftRetry(t, service, draft, retry.ID, now)
+}
+
 func TestIntegrationReconcileExistingPull(t *testing.T) {
 	for _, mode := range []string{"stale head", "confirmed head", "changed base", "missing pull"} {
 		t.Run(mode, func(t *testing.T) { testReconcileExistingPull(t, mode) })
