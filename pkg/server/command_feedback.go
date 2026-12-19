@@ -130,10 +130,10 @@ func (s *Service) sendFeedback(ctx context.Context, t common.Target, e common.Tr
 	}
 	ctx, cancel := context.WithTimeout(ctx, feedbackTimeout)
 	defer cancel()
-	marker := "<!-- abiline:feedback:" + e.Type + ":" + e.ID + " -->\n" + common.StatusMarker
-	// A timeout can hide a successful POST. Only recover replies authored by this bot.
+	marker := common.FeedbackMarkerPrefix + e.Type + ":" + e.ID + " -->\n" + common.StatusMarker
+	// A timeout can hide a successful POST. Recover only the token owner's marked reply.
 	if f.ReplyID == 0 && f.ReplyOutcome != "" {
-		id, err := s.findResultComment(ctx, t, marker, sql.NullInt64{
+		id, err := s.recoverComment(ctx, t, marker, sql.NullInt64{
 			Int64: f.CreatedAt,
 			Valid: true,
 		})
@@ -151,7 +151,7 @@ func (s *Service) sendFeedback(ctx context.Context, t common.Target, e common.Tr
 	}
 	reply += "\n\n" + marker
 	if f.ReplyID > 0 {
-		if err := s.editFeedback(ctx, t, f.ReplyID, reply); err != nil {
+		if err := s.updateComment(ctx, t, f.ReplyID, reply); err != nil {
 			return err
 		}
 		f.ReplyOutcome = f.Outcome
@@ -161,12 +161,9 @@ func (s *Service) sendFeedback(ctx context.Context, t common.Target, e common.Tr
 		return err
 	}
 	f.ReplyOutcome = f.Outcome
-	id, err := s.postComment(ctx, t, reply)
+	id, err := s.publishComment(ctx, t, reply)
 	if err != nil {
 		return err
-	}
-	if id <= 0 {
-		return errInvalidCommentResponse
 	}
 	f.ReplyID = id
 	return nil

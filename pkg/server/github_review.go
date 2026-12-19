@@ -22,6 +22,9 @@ func (s *githubHost) review(ctx context.Context, repository string, number int, 
 	if review.GetCommitID() != event.HeadSHA {
 		return verifiedControl{}, errReviewHead
 	}
+	if strings.EqualFold(review.GetUser().GetType(), "Bot") {
+		return verifiedControl{}, errAutomatedEvent
+	}
 	if err := s.cfg.authorize(review.GetUser().GetLogin()); err != nil {
 		return verifiedControl{}, err
 	}

@@ -63,7 +63,7 @@ func initialize(ctx context.Context, args []string, log io.Writer, gh *github.Cl
 		return err
 	}
 	fmt.Fprintf(log, "Preparing %s %s for %s %s#%d (author=%q)\n", dispatch.event.Type, dispatch.event.ID,
-		dispatch.target.Type, dispatch.target.Repository, dispatch.target.Number, dispatch.author.GetLogin())
+		dispatch.target.Type, dispatch.target.Repository, dispatch.target.Number, dispatch.author)
 	discussion, err := dispatch.prepareContext(ctx, event.Issue, log)
 	if err != nil {
 		dispatch.reportSkipped(ctx, log, common.SkipContext)
@@ -227,12 +227,9 @@ func resolveDispatch(ctx context.Context, event githubEvent, options initOptions
 	if err != nil {
 		return resolved, err
 	}
-	automated := resolved.fromAutomation()
-	if automated || resolved.message == "" && resolved.control == "" {
+	if resolved.message == "" && resolved.control == "" {
 		fmt.Fprintln(log, "Skipped: no actionable bot command")
-		if !automated {
-			resolved.reportSkipped(ctx, log, resolved.skipReason)
-		}
+		resolved.reportSkipped(ctx, log, resolved.skipReason)
 		return resolvedDispatch{}, nil
 	}
 	if len(resolved.message) > common.MaxMessageBytes {
@@ -304,9 +301,12 @@ func (a *api) reserve(ctx context.Context, statePath string, request common.Subm
 	if err := state.save(statePath); err != nil {
 		return fmt.Errorf("create private state: %w", err)
 	}
-	response, err := a.post(ctx, common.EndpointTasksInit, body, http.StatusOK)
+	response, err := a.post(ctx, common.EndpointTasksInit, body, http.StatusOK, http.StatusNoContent)
 	if err != nil {
 		return err
+	}
+	if response == nil {
+		return os.Remove(statePath)
 	}
 	var receipt common.InitResponse
 	if json.Unmarshal(response, &receipt) != nil || !taskIDPattern.MatchString(receipt.TaskID) || receipt.Created == nil {
@@ -375,8 +375,8 @@ func (a *api) queue(ctx context.Context, body []byte, taskID string) error {
 }
 
 func (a *api) sendSubmission(ctx context.Context, body []byte, taskID string) error {
-	response, err := a.post(ctx, common.EndpointTasks, body, http.StatusAccepted)
-	if err != nil {
+	response, err := a.post(ctx, common.EndpointTasks, body, http.StatusAccepted, http.StatusNoContent)
+	if err != nil || response == nil {
 		return err
 	}
 	var receipt common.ExecutionReceipt

@@ -3,6 +3,8 @@
 package server
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -11,8 +13,152 @@ import (
 	"testing"
 	"time"
 
+	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
 )
+
+func checkGeneratedComment(t *testing.T, s *Service, target common.Target, id int64, body string, created time.Time) {
+	t.Helper()
+	got, err := s.store.GetGeneratedComment(t.Context(), db.GetGeneratedCommentParams{
+		Host:             s.cfg.gitBase(),
+		TargetRepository: target.Repository,
+		TargetType:       target.Type,
+		TargetNumber:     int64(target.Number),
+		CommentID:        id,
+	})
+	want := sha256.Sum256([]byte(body))
+	if err != nil || !bytes.Equal(got.BodySha256, want[:]) || got.CreatedAt <= 0 ||
+		!created.IsZero() && got.CreatedAt != created.Unix() {
+		t.Fatalf("generated comment %d: %+v, %v", id, got, err)
+	}
+}
+
+func TestIntegrationStatusCommentMetadata(t *testing.T) {
+	var body string
+	var posts atomic.Int32
+	service := workerFixture(t, controlComment("103", "@abi task-status"),
+		controlComment("4523371866", "@abi task-status"),
+		controlComment("104", "@abi task-status\n\n"+common.StatusMarker),
+		func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != "/repos/owner/tracker/issues/42/comments" || r.Method != http.MethodPost {
+				return false
+			}
+			posts.Add(1)
+			var comment struct{ Body string }
+			if err := json.NewDecoder(r.Body).Decode(&comment); err != nil {
+				t.Error(err)
+			}
+			body = comment.Body
+			fmt.Fprint(w, `{"id":4523371866,"created_at":"2026-01-03T00:00:00Z"}`)
+			return true
+		})
+	if got := post(service.routes(), "/tasks/control", "key", issueStatus); got.Code != 204 || !strings.HasSuffix(body, common.StatusMarker) {
+		t.Fatalf("status: %d %q", got.Code, body)
+	}
+	checkGeneratedComment(t, service, common.Target{
+		Repository: "owner/tracker",
+		Type:       targetIssue,
+		Number:     42,
+	}, 4523371866, body, time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC))
+	reopenFixture(t, service)
+	for _, id := range []string{"4523371866", "104"} {
+		if got := post(service.routes(), "/tasks/init", "key", strings.Replace(initIssue, "100", id, 1)); got.Code != 204 {
+			t.Fatalf("generated comment %s: init returned %d %s", id, got.Code, got.Body)
+		}
+		for _, command := range []string{"status", "skipped"} {
+			request := strings.Replace(strings.Replace(issueStatus, "103", id, 1), "status", command, 1)
+			if got := post(service.routes(), "/tasks/control", "key", request); got.Code != 204 || posts.Load() != 1 {
+				t.Fatalf("generated comment %s: %d, posts=%d", id, got.Code, posts.Load())
+			}
+		}
+	}
+}
+
+func TestIntegrationGitHubAutomatedTriggers(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	service, store, _ := newIssueFixture(t, nil, func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/repos/owner/tracker/issues/42":
+			fmt.Fprint(w, `{"id":100,"number":42,"state":"open","user":{"login":"robot","type":"Bot"},"body":"@abi task-start"}`)
+		case "/repos/owner/tracker/issues/comments/100":
+			fmt.Fprint(w, `{"id":100,"issue_url":"https://api.github.com/repos/owner/tracker/issues/42","user":{"login":"robot","type":"Bot"},"body":"@abi fix it"}`)
+		case "/repos/owner/backend/pulls/12":
+			fmt.Fprintf(w, `{"number":12,"state":"open","head":{"ref":"topic","sha":%q,"repo":{"full_name":"owner/backend"}},
+				"base":{"ref":"main","repo":{"full_name":"owner/backend"}}}`, head)
+		case "/repos/owner/backend/pulls/12/reviews/300":
+			fmt.Fprintf(w, `{"id":300,"user":{"login":"robot","type":"Bot"},"body":"@abi fix it",
+				"state":"COMMENTED","commit_id":%q,"submitted_at":"2026-01-01T00:00:00Z"}`, head)
+		default:
+			if r.Method != http.MethodGet {
+				t.Errorf("automated trigger received feedback: %s %s", r.Method, r.URL)
+			}
+			return false
+		}
+		return true
+	}, controlComment("101", "@abi fix it\n\n<!-- abiline:feedback:issue_comment:123 -->"))
+	review := fmt.Sprintf(`{"target":{"repository":"owner/backend","type":"pull_request","number":12},
+		"event":{"type":"pull_request_review","id":"300","head_sha":%q}}`, head)
+	for _, request := range []string{
+		initIssue,
+		strings.Replace(initIssue, "issue_comment", "issue_opened", 1),
+		strings.Replace(initIssue, "100", "101", 1),
+		review,
+	} {
+		if got := post(service.routes(), "/tasks/init", "key", request); got.Code != 204 {
+			t.Errorf("%s: got %d %s", request, got.Code, got.Body)
+		}
+	}
+	if pending, err := store.ListUnresolvedReservations(t.Context()); err != nil || len(pending) != 0 {
+		t.Fatalf("unexpected reservations: %v, %v", pending, err)
+	}
+}
+
+func TestIntegrationLateCommentMarker(t *testing.T) {
+	for _, step := range []string{"submit", "retry init", "already queued"} {
+		t.Run(step, func(t *testing.T) {
+			var edited atomic.Bool
+			service, store, _ := newIssueFixture(t, nil, func(w http.ResponseWriter, r *http.Request) bool {
+				body := "@abi fix it"
+				if edited.Load() {
+					body += "\n\n" + common.StatusMarker
+				}
+				return controlComment("100", body)(w, r)
+			}, controlComment("103", "@abi next request"))
+			handler := service.routes()
+			id := reserveFixture(t, handler)
+			submit := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"Owner/Tracker","type":"issue","number":42},
+				"event":{"type":"issue_comment","id":"100"},"message":"fix it"}`, id)
+			if step == "already queued" {
+				if got := post(handler, "/tasks", "key", submit); got.Code != 202 {
+					t.Fatal(got.Code, got.Body)
+				}
+			}
+			edited.Store(true)
+			path, body := "/tasks/init", initIssue
+			if step == "submit" {
+				path, body = "/tasks", submit
+			}
+			if got := post(handler, path, "key", body); got.Code != 204 {
+				t.Fatal(got.Code, got.Body)
+			}
+			if pending, err := store.ListUnresolvedReservations(t.Context()); err != nil || len(pending) != 0 {
+				t.Fatalf("ignored event left a reservation: %v, %v", pending, err)
+			}
+			next := post(handler, "/tasks/init", "key", strings.Replace(initIssue, `"100"`, `"103"`, 1))
+			var receipt common.InitResponse
+			if next.Code != 200 || json.Unmarshal(next.Body.Bytes(), &receipt) != nil ||
+				(receipt.TaskID == id) != (step == "already queued") {
+				t.Fatalf("next request: %d %s", next.Code, next.Body)
+			}
+			if got := post(handler, "/tasks/init", "key", initIssue); got.Code != 204 {
+				t.Fatal(got.Code, got.Body)
+			}
+			if _, err := store.GetTaskByID(t.Context(), receipt.TaskID); err != nil {
+				t.Fatalf("ignored event removed the next task: %v", err)
+			}
+		})
+	}
+}
 
 func TestIntegrationReactionFailureDoesNotBlockWork(t *testing.T) {
 	var ready <-chan struct{}
@@ -107,7 +253,9 @@ func TestIntegrationResultCommentRetryUsesOriginalAttemptTime(t *testing.T) {
 			}
 			retrySince.Store(r.URL.Query().Get("since"))
 			updatedAt := firstAttempt.Add(time.Second).Format(time.RFC3339)
-			fmt.Fprintf(w, `[{"id":456,"body":%q,"user":{"id":123},"created_at":%q,"updated_at":%q}]`, body, updatedAt, updatedAt)
+			marker := body[strings.LastIndexByte(body, '\n')+1:]
+			fmt.Fprintf(w, `[{"id":455,"body":%q,"user":{"id":123}},
+				{"id":456,"body":%q,"user":{"id":123},"created_at":%q,"updated_at":%q}]`, "> "+marker, body, updatedAt, updatedAt)
 		default:
 			return false
 		}
@@ -157,4 +305,9 @@ func TestIntegrationResultCommentRetryUsesOriginalAttemptTime(t *testing.T) {
 		t.Errorf("expected delivered result with one create, got state %q, %d POSTs: %v",
 			execution.CommentState, creates.Load(), err)
 	}
+	checkGeneratedComment(t, restarted, common.Target{
+		Repository: "owner/tracker",
+		Type:       targetIssue,
+		Number:     42,
+	}, 456, savedBody.Load().(string), firstAttempt.Add(time.Second))
 }

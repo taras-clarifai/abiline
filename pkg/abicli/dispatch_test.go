@@ -49,6 +49,7 @@ func TestNewReservationRejectsMismatchedTag(t *testing.T) {
 }
 
 func TestStatusDispatch(t *testing.T) {
+	t.Setenv("ABI_BOT_LOGIN", "alice")
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -80,6 +81,51 @@ func TestStatusDispatch(t *testing.T) {
 		if _, err := os.Stat(file); !os.IsNotExist(err) {
 			t.Fatalf("unexpected workflow state %s: %v", file, err)
 		}
+	}
+}
+
+func TestServerIgnoresGeneratedComment(t *testing.T) {
+	var inits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/owner/repo/issues/42/comments":
+			fmt.Fprint(w, "[]")
+			return
+		case "/tasks/init":
+			inits.Add(1)
+		case "/tasks":
+		default:
+			t.Errorf("unexpected request to %s", r.URL)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	t.Setenv("ABI_SERVER_URL", server.URL)
+	t.Setenv("ABI_AGENT_API_KEY", "key")
+	t.Setenv("GITHUB_OUTPUT", filepath.Join(t.TempDir(), "output"))
+	client, err := newAPI(io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(t.TempDir(), "state")
+	for _, user := range []string{`{"login":"alice"}`, `{"login":"robot","type":"Bot"}`} {
+		setEvent(t, issueCommentEvent, fmt.Sprintf(`{"action":"created","repository":{"full_name":"owner/repo"},
+			"issue":{"number":42},"comment":{"id":123,"body":"@abi do work\n\n<!-- abiline:execution:exec_one -->","user":%s}}`, user))
+		if err := run(t.Context(), []string{"init", "--state", state}, io.Discard, githubTestClient(t, server.URL)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if inits.Load() != 2 {
+		t.Fatalf("expected the server to decide both events, got %d reservations", inits.Load())
+	}
+	if _, err := os.Stat(state); !os.IsNotExist(err) {
+		t.Fatal("ignored comment left a state file")
+	}
+	if _, err := os.Stat(os.Getenv("GITHUB_OUTPUT")); !os.IsNotExist(err) {
+		t.Fatal("ignored comment produced a task ID")
+	}
+	if err := client.queue(t.Context(), []byte("{}"), "task_42"); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -270,9 +316,13 @@ func TestIssueOpenedEligibility(t *testing.T) {
 	} {
 		setEvent(t, "issues", fmt.Sprintf(`{"action":%q,"repository":{"full_name":"a/b"},
 			"issue":{%s,"number":42,"title":"Fix API","body":"@abi task-start","user":{"login":"robot","type":"Bot"}}}`, tt.action, tt.fields))
-		err := Run(t.Context(), []string{"init", "--state", filepath.Join(t.TempDir(), "state")}, io.Discard)
-		if !errors.Is(err, tt.wantErr) {
-			t.Errorf("%s %s: got %v, want %v", tt.action, tt.fields, err, tt.wantErr)
+		event, err := readEvent()
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := resolveDispatch(t.Context(), event, initOptions{bot: "abi"}, nil, io.Discard)
+		if !errors.Is(err, tt.wantErr) || err == nil && d.event.ID != "123" {
+			t.Errorf("%s %s: event=%+v, got %v, want %v", tt.action, tt.fields, d.event, err, tt.wantErr)
 		}
 	}
 }
@@ -401,6 +451,7 @@ func TestIssueDispatch(t *testing.T) {
 						{"id":124,"body":"@abi task-stop"},{"id":125,"body":"@ABI task-cancel "},{"id":126,"body":"  @abi\ntask-abort"},
 						{"id":127,"body":" @abi\ttask-finish "},{"id":128,"body":"@abi task-finish the docs"},
 						{"id":129,"body":"@abi TASK-START"},{"id":130,"body":"@abi task-status\nKeep this discussion"},
+						{"id":131,"body":"hidden result\n\n<!-- abiline:execution:exec_one -->"},
 						{"id":9007199254740993,"body":"trigger duplicate","user":{"login":"alice"}}]`)
 				case "/tasks/init":
 					inits.Add(1)
@@ -442,7 +493,7 @@ func TestIssueDispatch(t *testing.T) {
 			setEvent(t, "issue_comment", fmt.Sprintf(eventFormat, tt.body))
 			t.Setenv("ABI_SERVER_URL", server.URL)
 			t.Setenv("ABI_AGENT_API_KEY", "test-key")
-			t.Setenv("ABI_BOT_LOGIN", "abiline-bot")
+			t.Setenv("ABI_BOT_LOGIN", "alice")
 			t.Setenv("ABI_SUBMODULES", "")
 			t.Setenv("ABI_TASK_TAG", "")
 			dir := t.TempDir()
@@ -566,7 +617,6 @@ func TestNewIssueRejectsInvalidDirective(t *testing.T) {
 				"issue":{"number":42},"comment":{"id":123,"user":{"login":"alice"},"body":%q}}`, "@abi add tests\n"+directive))
 			t.Setenv("ABI_SERVER_URL", server.URL)
 			t.Setenv("ABI_AGENT_API_KEY", "test-key")
-			t.Setenv("ABI_BOT_LOGIN", "abiline-bot")
 			statePath := filepath.Join(t.TempDir(), "state.json")
 			err := run(t.Context(), []string{"init", "--state", statePath}, io.Discard, githubTestClient(t, server.URL))
 			want := "abi-repo: owner/repo"
@@ -694,23 +744,20 @@ func TestSkippedMentionFeedback(t *testing.T) {
 }
 
 func TestIssueDispatchSkipsWithoutCredentials(t *testing.T) {
-	tests := []struct{ author, body string }{
-		{"alice", "thanks @abi"},
-		{"alice", "abi-repo: org/code\n@abi do work\nabi-tag: postgres"},
-		{"alice", "@abigail do work"},
-		{"alice", "<details>@abi hidden</details>"},
-		{"alice", "@abi <!-- empty -->"},
-		{"alice", "@abi\nabi-tag: postgres\nabi-repo: org/code"},
-		{"Abiline-Bot", "@abi do work"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.body+tt.author, func(t *testing.T) {
+	for _, body := range []string{
+		"thanks @abi",
+		"abi-repo: org/code\n@abi do work\nabi-tag: postgres",
+		"@abigail do work",
+		"<details>@abi hidden</details>",
+		"@abi <!-- empty -->",
+		"@abi\nabi-tag: postgres\nabi-repo: org/code",
+	} {
+		t.Run(body, func(t *testing.T) {
 			event := fmt.Sprintf(`{"action":"created","repository":{"full_name":"owner/repo"},"issue":{"number":42},
-				"comment":{"id":123,"user":{"login":%q},"body":%q}}`, tt.author, tt.body)
+				"comment":{"id":123,"user":{"login":"alice"},"body":%q}}`, body)
 			setEvent(t, "issue_comment", event)
 			t.Setenv("ABI_AGENT_API_KEY", "")
 			t.Setenv("ABI_GH_TOKEN", "")
-			t.Setenv("ABI_BOT_LOGIN", "abiline-bot")
 			state := filepath.Join(t.TempDir(), "state.json")
 			if err := Run(t.Context(), []string{"init", "--state", state}, io.Discard); err != nil {
 				t.Fatal(err)

@@ -41,6 +41,8 @@ func TestIntegrationBothProviders(t *testing.T) {
 			fmt.Fprint(w, `{"id":100,"project_id":7,"noteable_iid":42,"noteable_type":"Issue","author":{"id":1,"username":"alice"},"body":"@abi fix this","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`)
 		case "/api/v4/user":
 			fmt.Fprint(w, `{"id":99}`)
+		case "/api/v4/users/1":
+			fmt.Fprint(w, `{"id":1,"username":"alice","bot":false}`)
 		case "/api/v4/projects/7/issues/42/discussions":
 			fmt.Fprint(w, `[]`)
 		case "/api/v4/projects/7/repository/branches/main":

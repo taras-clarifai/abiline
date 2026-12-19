@@ -49,8 +49,8 @@ func TestIntegrationGitLabControlOnClosedTarget(t *testing.T) {
 	cfg.GitLab = gitLabTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/api/v4/projects/")
 		switch {
-		case r.URL.Path == "/api/v4/user":
-			fmt.Fprint(w, `{"id":99,"username":"bot"}`)
+		case r.URL.Path == "/api/v4/users/1":
+			fmt.Fprint(w, `{"id":1,"username":"alice","bot":false}`)
 		case path == "7":
 			fmt.Fprint(w, `{"id":7,"path_with_namespace":"team/sub/code","namespace":{"kind":"group"}}`)
 		case strings.HasSuffix(path, "/award_emoji"):

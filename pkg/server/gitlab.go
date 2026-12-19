@@ -7,6 +7,8 @@ import (
 	"iter"
 	"net/http"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,10 +23,11 @@ var errGitLabBinding = reject(errConflict, "GitLab project identity conflicts wi
 var errGitLabUnbound = errors.New("existing GitLab tasks lack project IDs; use a new state directory")
 
 type gitLabHost struct {
-	cfg    *Config
-	store  *db.Store
-	client *gitlab.Client
-	botID  atomic.Int64
+	cfg          *Config
+	store        *db.Store
+	client       *gitlab.Client
+	tokenOwnerID atomic.Int64
+	authors      sync.Map // Lowercase allowlisted username -> gitLabAuthor.
 }
 
 func newGitLabHost(cfg *Config, store *db.Store) (*gitLabHost, error) {
@@ -107,13 +110,58 @@ func gitLabResult[T any](value *T, res *gitlab.Response, err error) (*T, error) 
 	return value, nil
 }
 
-// Use client-go's request API when the endpoint's author type omits the bot flag.
+// Use client-go's request API for fields the SDK omits or cannot distinguish from zero values.
 func (g *gitLabHost) get(path string, query, out any, opt gitlab.RequestOptionFunc) (*gitlab.Response, error) {
 	req, err := g.client.NewRequest(http.MethodGet, path, query, []gitlab.RequestOptionFunc{opt})
 	if err != nil {
 		return nil, err
 	}
 	return g.client.Do(req, out)
+}
+
+type gitLabAuthor struct {
+	id      int64
+	bot     bool
+	expires time.Time
+}
+
+func (g *gitLabHost) verifyAuthor(ctx context.Context, id int64, login string) error {
+	key := strings.ToLower(login)
+	cached, _ := g.authors.Load(key)
+	author, ok := cached.(gitLabAuthor)
+	if !ok || author.id != id || time.Now().After(author.expires) {
+		bot, err := g.fetchBotStatus(ctx, id, login)
+		if err != nil {
+			return err
+		}
+		author = gitLabAuthor{
+			id:      id,
+			bot:     bot,
+			expires: time.Now().Add(5 * time.Minute),
+		}
+		g.authors.Store(key, author)
+	}
+	if author.bot {
+		return errAutomatedEvent
+	}
+	return nil
+}
+
+// Issue and note authors are UserBasic objects. Only the full profile reliably includes bot.
+func (g *gitLabHost) fetchBotStatus(ctx context.Context, id int64, login string) (bool, error) {
+	var profile struct {
+		ID       int64
+		Username string
+		Bot      *bool
+	}
+	path := "users/" + strconv.FormatInt(id, 10)
+	if err := gitLabError(g.get(path, nil, &profile, gitlab.WithContext(ctx))); err != nil {
+		return false, err
+	}
+	if profile.ID != id || !strings.EqualFold(profile.Username, login) || profile.Bot == nil {
+		return false, errGitLab
+	}
+	return *profile.Bot, nil
 }
 
 type gitLabListMode int
@@ -278,16 +326,18 @@ func (g *gitLabHost) issue(ctx context.Context, repo string, number int) (issueI
 		return issueInfo{}, errNotFound
 	}
 	// Owners can restore updated_at. GitLab 19.7+ also reports title and description edits via lock_version.
-	if issue.Author.ID <= 0 || issue.Author.Bot || !gitLabOriginal(issue.CreatedAt, issue.UpdatedAt) ||
+	if issue.Author.ID <= 0 || !gitLabOriginal(issue.CreatedAt, issue.UpdatedAt) ||
 		issue.LockVersion != nil && *issue.LockVersion != 0 {
 		issue.Author.Username = ""
 	}
 	return issueInfo{
-		id:     issue.ID,
-		author: issue.Author.Username,
-		title:  issue.Title,
-		body:   issue.Description,
-		state:  gitLabState(issue.State),
+		id:       issue.ID,
+		authorID: issue.Author.ID,
+		author:   issue.Author.Username,
+		bot:      issue.Author.Bot,
+		title:    issue.Title,
+		body:     issue.Description,
+		state:    gitLabState(issue.State),
 	}, nil
 }
 

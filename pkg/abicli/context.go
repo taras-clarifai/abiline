@@ -78,7 +78,7 @@ func (t trigger) contextBody(eventType string, id int64, at time.Time, body stri
 }
 
 func (t trigger) commentBody(body string) string {
-	if strings.HasSuffix(strings.TrimSpace(body), common.StatusMarker) || mention.Control(body, t.bot) != "" {
+	if common.IsGeneratedComment(body) || mention.Control(body, t.bot) != "" {
 		return ""
 	}
 	return clipText(mention.ContextText(body, t.bot, false), fieldLimit)

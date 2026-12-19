@@ -2,9 +2,9 @@
 
 ## 1. Configure the server
 
-During [server installation](server-installation.md#3-configure-the-server), give a dedicated GitHub automation account access to the issue and code repositories. Use a separate account to request work and review its PRs.
+During [server installation](server-installation.md#3-configure-the-server), give a dedicated GitHub account or your own account access to the issue and code repositories. A dedicated account lets you review its PRs separately. An allowed user can issue commands even if they own the server token.
 
-1. Sign in as the automation account and [create a fine-grained personal access token](https://github.com/settings/personal-access-tokens/new). Choose the repository owner and select the repositories Abiline will use.
+1. Sign in as the chosen account and [create a fine-grained personal access token](https://github.com/settings/personal-access-tokens/new). Choose the repository owner and select the repositories Abiline will use.
 2. Grant **Contents**, **Issues** and **Pull requests** read and write access, and **Metadata** read access. Grant **Workflows** read and write only if Abiline should edit `.github/workflows/`. It does not need **Actions** write access.
 3. Set `GITHUB_PAT` in `/etc/abiline/credentials.env`. Keep it and `TASK_ENCRYPTION_KEY` on the server.
 4. In `/etc/abiline/abiline.yaml`, list the GitHub logins allowed to request work across all selected repositories:
@@ -14,7 +14,7 @@ github:
   allowed_usernames: [alice, bob]
 ```
 
-An empty or omitted list allows **any verified GitHub author**. Move older top-level `allowed_usernames` under `github`. For [both providers](server-installation.md#github-and-gitlab-on-one-server), keep the `gitlab` block too.
+An empty or omitted list allows **any verified non-bot GitHub author**. For [both providers](server-installation.md#github-and-gitlab-on-one-server), keep the `gitlab` block too.
 
 Return to [server configuration](server-installation.md#3-configure-the-server) to finish setup before installing the runner.
 
@@ -39,14 +39,13 @@ Under **Settings > Secrets and variables > Actions > Variables**, set these **re
 | Variable | Value |
 |---|---|
 | `ABI_ALLOWED_USERS` | **Required.** Space-separated logins, e.g. `alice bob`. Match `github.allowed_usernames`. An empty Actions list blocks all work requests. |
-| `ABI_BOT_LOGIN` | Automation account login without `@` if different from `abi`. |
 | `ABI_SERVER_URL` | Defaults to `http://127.0.0.1:8765`. For a [local socket](server-installation.md#unix-socket), use `unix:///run/abiline/abiline.sock`. For a remote server, use an HTTPS proxy or a tunnel to loopback. |
 | `ABI_SOURCE_REPOSITORY` | Default `owner/repo` for new issue tasks. Omit to use the issue repository. |
 | `ABI_BASE_BRANCH` | Base branch for new issue tasks. Omit to use the code repository's default branch. |
 | `ABI_SUBMODULES` | Set to `true` to check out nested submodules on new tasks. |
 | `ABI_TASK_TAG` | Default [task tag](server-installation.md#task-tags) for new tasks, e.g. `postgres`. |
 
-Both username lists ignore case. Closures require neither a mention nor an allowed author.
+Both username lists ignore case. Leave `ABI_BOT_LOGIN` unset. The server recognizes Abiline's own replies by stored comment IDs and invisible HTML markers. Closures require neither a mention nor an allowed author.
 
 ## 4. Install the workflows
 

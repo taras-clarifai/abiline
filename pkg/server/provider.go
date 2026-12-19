@@ -20,16 +20,31 @@ type provider interface {
 	findPull(context.Context, db.Task) (*pullRequest, error)
 	createDraft(context.Context, db.Task, string, string) (*pullRequest, error)
 	pullLink(string, int64) string
-	postComment(context.Context, common.Target, string) (int64, error)
+	postComment(context.Context, common.Target, string) (postedComment, error)
 	editFeedback(context.Context, common.Target, int64, string) error
 	feedbackAnchor(common.TriggerEvent) string
-	findResultComment(context.Context, common.Target, string, sql.NullInt64) (int64, error)
+	findResultComment(context.Context, common.Target, string, sql.NullInt64) (postedComment, error)
 	react(context.Context, common.Target, common.TriggerEvent, string) error
 	applyLabel(context.Context, common.Target, string) error
 }
 
 type sleepingProvider interface {
 	setSleeping(context.Context, common.Target, common.TriggerEvent, bool) error
+}
+
+// Some providers omit bot status from the author embedded in a trigger.
+type authorVerifier interface {
+	verifyAuthor(context.Context, int64, string) error
+}
+
+func (s *Service) authorizeTrigger(ctx context.Context, id int64, login string) error {
+	if err := s.cfg.authorize(login); err != nil {
+		return err
+	}
+	if host, ok := s.provider.(authorVerifier); ok {
+		return host.verifyAuthor(ctx, id, login)
+	}
+	return nil
 }
 
 // ID-based providers must bind path-based Git fetches to the same project and commit.
@@ -50,14 +65,22 @@ func (s *Service) verifiedWorkspaceHead(ctx context.Context, repo, ref, expected
 }
 
 type issueInfo struct {
-	id                         int64
+	id, authorID               int64
 	title, body, author, state string
+	bot                        bool
 }
 
 type commentInfo struct {
+	authorID     int64
 	author, body string
 	at           time.Time
 	inline       bool
+}
+
+type postedComment struct {
+	id        int64
+	body      string
+	createdAt time.Time
 }
 
 type pullRequest struct {

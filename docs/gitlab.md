@@ -6,9 +6,9 @@ Create one private dispatch project and add one webhook to each participating pr
 
 During [server installation](server-installation.md#3-configure-the-server):
 
-1. Give a dedicated automation account access to all participating projects. Grant at least Developer access on code projects and permission to read and update issues, labels and comments in trackers.
+1. Choose a [service account](#service-account-recommended) or your own GitLab account. Abiline uses this identity to post comments, push branches and open merge requests. Give it at least **Developer** access to each code project and permission to read and update issues, labels and comments in each tracker.
 2. Create a [personal access token](#gitlab-personal-access-token) for that account. Set `GITLAB_TOKEN` in `/etc/abiline/credentials.env`. Keep it and `TASK_ENCRYPTION_KEY` on the server.
-3. Add this block to `/etc/abiline/abiline.yaml`. Remove `github` unless you [use both providers](server-installation.md#github-and-gitlab-on-one-server). When upgrading, move top-level `allowed_usernames` under the provider and replace `gitlab.projects` with `gitlab.allowed_groups`.
+3. Add this block to `/etc/abiline/abiline.yaml`. Remove `github` unless you [use both providers](server-installation.md#github-and-gitlab-on-one-server).
 
 ```yaml
 gitlab:
@@ -20,21 +20,43 @@ gitlab:
 ```
 
 - Omit `url` for GitLab.com. For Self-Managed, use the HTTPS installation URL including any path prefix, without `/api/v4`.
-- Set both allowlists. They ignore case. List only users trusted to run code in every allowed project.
+- Set both allowlists. They ignore case. Put the usernames of people trusted to run code in every allowed project in `allowed_usernames`. Include your own username if you issue commands, even if you own `GITLAB_TOKEN`. A service account needs project access but does not need to be on this list.
 - Include tracker and code groups, including `abi-repo` destinations. Keep the dispatch project outside those groups. Use full group paths without wildcards or trailing slashes. `example/team` includes all subgroups but excludes `example/team-tools` and personal projects.
 - Set `gitlab.submodules: true` for recursive submodule checkout on new tasks. Use full project paths in [task tag restrictions](server-installation.md#task-tags).
 
-Return to [server configuration](server-installation.md#3-configure-the-server) to finish setup. Restart the service after changing the allowlists. To add a project in an allowed group, grant the automation account and token access and [add a webhook](#one-webhook-per-project).
+Return to [server configuration](server-installation.md#3-configure-the-server) to finish setup. Restart the service after changing the allowlists. To add a project in an allowed group, grant the account and token access and [add a webhook](#one-webhook-per-project).
 
-Abiline rejects moved projects and replacements at previously used paths. Before renaming a project, finish outstanding tasks and prepare a new state directory.
+Abiline rejects moved projects and replacements at previously used paths.
+
+## Service account (recommended)
+
+A [GitLab service account](https://docs.gitlab.com/user/profile/service_accounts/) gives Abiline its own identity without using a seat. It cannot sign in through the GitLab UI. Manage it from your own account.
+
+1. As a group **Owner**, open the top-level group and select **Settings > Service accounts > Add service account**. On Self-Managed or Dedicated, an administrator may need to enable creation for group owners or create the account. Service accounts are generally available on the Free tier from GitLab 18.11.
+2. Enter a name such as `Abiline`, check the generated username and select **Create service account**. A group service account can work across tracker and code projects. A project service account is limited to that one project.
+3. In each participating project or group, open **Manage > Members > Invite members**, find the service account by username and grant the [required role](#server). Include `abi-repo` destinations and give it read access to any private submodules. Creating the account alone does not grant these memberships.
+4. Back under **Settings > Service accounts**, open the account's **... > Manage access tokens > Generate token**. Enter a name and expiration date, select the `api` scope and click **Generate token**. For a [classic token](#legacy-classic-token), copy the value into `GITLAB_TOKEN` before leaving the page.
+
+The service account uses a personal access token. The dispatch project's [pipeline trigger token](#dispatch-project) is a separate credential.
 
 ## GitLab personal access token
 
-Sign in as the automation account. Select your avatar, then **Edit profile > Access > Personal access tokens > Generate token**. Choose a token type below, set a name and expiration date, and select permissions. Click **Generate token** and copy the value into `GITLAB_TOKEN` before leaving the page. Restart the service after rotating the token.
+For a service account, use **Manage access tokens** as described above. For your own account, select your avatar, then **Edit profile > Access > Personal access tokens > Generate token**. Choose a token type below, set a name and expiration date, and select permissions. Click **Generate token** and copy the value into `GITLAB_TOKEN` before leaving the page.
+
+### Legacy (classic) token
+
+Select **Legacy token** and grant [`api`](https://docs.gitlab.com/security/tokens/access_token_scopes/). For a personal access token, including one issued to a service account, this covers read/write API calls and Git over HTTPS. `write_repository` alone cannot call the API. A classic token covers all projects the account can access, so limit the service account's memberships.
+
+GitLab's fine-grained token enforcement exempts service accounts. If a group enforces fine-grained tokens, use a fine-grained token for your own account. A group or project **access token** is a different credential: its `api` scope does not include Git over HTTPS, so it also needs `write_repository`.
 
 ### Fine-grained token
 
-Select [Fine-grained token](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens/). Under **Group and project access**, include the trackers and code repositories, including any `abi-repo` targets. Under **Add resource permissions**, select:
+[Fine-grained tokens](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens/) are generally available from GitLab 19.2. They let you restrict access to specific projects and operations.
+
+- **Personal account:** Select **Generate token > Fine-grained token**. Under **Group and project access**, include the trackers, code repositories, `abi-repo` targets and any private submodules.
+- **Service account:** If **Manage access tokens** only offers classic scopes, use the service account's `api` token to authenticate [POST /user/personal_access_tokens](https://docs.gitlab.com/api/user_tokens/#create-a-personal-access-token). Set `granular_scopes` with `selected_memberships` for the projects and `user` for the account. Save the returned token as `GITLAB_TOKEN` and revoke the temporary `api` token.
+
+Grant these permissions under **Add resource permissions** or their API equivalents:
 
 | Tab | Resource | Permissions |
 | --- | --- | --- |
@@ -45,15 +67,11 @@ Select [Fine-grained token](https://docs.gitlab.com/auth/tokens/fine_grained_acc
 | Group and project | Merge Request | Read, Create, Update |
 | User | User | Read |
 
-GitLab requires **Work Item > Create** to add emoji reactions to both issue and merge request notes. If GitLab rejects a reaction, Abiline logs the note ID as `event_id` and the emoji name, then tries to post the missing emoji in a reply linked to the note. If a verified request is skipped or rejected, Abiline replies with the reason even when both reactions succeed.
+**Work Item** covers notes and reactions on both issues and merge requests. **Create** lets Abiline post notes and reactions; **Update** lets it correct a reply after a retry. **User > Read** lets Abiline check whether an allowlisted command author is a bot (`GET /users/:id`) and identify its own replies and reactions (`GET /user`). If GitLab rejects a reaction, Abiline logs the note ID as `event_id` and the emoji name, then tries to post the missing emoji in a linked reply.
 
 Removing the bot's `:zzz:` after a successful retry requires **Work Item > Delete**. This permission is optional. If GitLab denies removal, Abiline posts a linked correction instead.
 
 GitLab checks both the account's access and the token's permissions. If a request fails with `insufficient_granular_scope`, check the [REST API permissions](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_rest/) for your GitLab version. For clone or push failures, check the [Git permissions](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_other/). Use [Try it](#try-it) to verify both the API and Git access.
-
-### Legacy (classic) token
-
-Select [Legacy token](https://docs.gitlab.com/user/profile/personal_access_tokens/#create-a-personal-access-token) and grant `api`. This includes Git over HTTPS. `write_repository` alone is insufficient. Limit the account's memberships because the token covers all its projects.
 
 ## Dispatch project
 
@@ -73,9 +91,8 @@ Select [Legacy token](https://docs.gitlab.com/user/profile/personal_access_token
 |---|---|
 | `ABI_AGENT_API_KEY` | Copy from `/etc/abiline/credentials.env`. Set **Visibility** to **Masked** or **Masked and hidden**. |
 | `ABI_SERVER_URL` | For Docker, `unix:///run/abiline/abiline.sock`. For a remote server, use HTTPS. For a shell runner on the server host, omit to use `http://127.0.0.1:8765`. |
-| `ABI_BOT_LOGIN` | Username of the account that owns `GITLAB_TOKEN`, without `@`. Use `user.username` from a note webhook, not the display name or pipeline trigger owner. Defaults to the mention name (`abi`). |
 
-Use a different account to issue commands. If you changed `control_bot`, pass the same name to `abi-cli gitlab --bot NAME`. Keep job logs private. Do not print or archive the payload.
+**Leave `ABI_BOT_LOGIN` unset** for both service and personal accounts. Abiline ignores this variable. The mention name (`@abi` by default) is independent of the token owner's username. If you changed `control_bot`, pass the same name to `abi-cli gitlab --bot NAME`. Keep job logs private. Do not print or archive the payload.
 
 ### Docker executor on the Abiline host
 
@@ -166,7 +183,7 @@ Enable **Comments**, **Issues** (or **Work item** events for issues) and **Merge
 
 ## Troubleshooting
 
-GitLab still creates a pipeline for the automation account's comments. If you see `Skipped: note from an automation account`, match `note_id` to the comment in GitLab. The runner skips notes when the webhook sets `user.bot` to `true` or `user.username` matches `ABI_BOT_LOGIN` (default `abi`). Set `ABI_BOT_LOGIN` to the token owner's username. The server rejects commands from its own token owner even if the username is allowlisted.
+GitLab can start a pipeline for Abiline's own replies. The CLI forwards potential commands by project, target and event ID. The server ignores its own comments using stored note IDs and invisible HTML markers, including when a webhook arrives before the create response. An ignored event returns `204 No Content` without a reaction or reply. If your own command gets no response, check `gitlab.allowed_usernames` and the mention name.
 
 Opening commands and comment commands require matching GitLab creation and update timestamps. When the [Issues REST API](https://docs.gitlab.com/api/issues/#retrieve-a-project-issue) returns `lock_version` (GitLab 19.7+), Abiline also requires it to be zero for opening commands. This catches title and description edits even if a project owner restores `updated_at`. Without `lock_version`, the timestamp check alone cannot detect those edits. You can still post a new `@abi ...` comment on an edited issue.
 

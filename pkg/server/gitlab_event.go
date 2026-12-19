@@ -104,7 +104,7 @@ func (s *Service) dispatchGitLab(ctx context.Context, g *gitLabHost, t common.Ta
 			return receipt, nil
 		}
 	}
-	if cmd.mentioned {
+	if cmd.mentioned && !errors.Is(err, errAutomatedEvent) {
 		detail := cmd.skipDetail
 		if err != nil {
 			detail = rejectionDetail(ctx, err)
@@ -180,7 +180,16 @@ func (s *Service) resolveGitLabCommand(ctx context.Context, g *gitLabHost, t com
 			return cmd, err
 		}
 	}
-	if e.Type == eventIssueComment {
+	title, body := issue.title, issue.body
+	switch {
+	case e.Type == common.EventIssueOpened && t.Type == targetIssue:
+		cmd.message, cmd.directives, err = s.issueStart(ctx, issue, e)
+		if err != nil {
+			return cmd, err
+		}
+		cmd.mentioned = true
+		body = ""
+	case e.Type == eventIssueComment:
 		comment, err := s.verifiedComment(ctx, t, e)
 		if err != nil {
 			return cmd, err
@@ -196,16 +205,8 @@ func (s *Service) resolveGitLabCommand(ctx context.Context, g *gitLabHost, t com
 			return cmd, nil
 		}
 	}
-	title, body := issue.title, issue.body
+
 	if t.Type == targetIssue {
-		if e.Type == common.EventIssueOpened {
-			cmd.message, cmd.directives, err = s.issueStart(issue, e)
-			if err != nil {
-				return cmd, err
-			}
-			cmd.mentioned = true
-			body = ""
-		}
 		if issue.state != "open" {
 			return cmd, reject(errConflict, "issue must be open")
 		}
@@ -247,10 +248,8 @@ func (g *gitLabHost) taskContext(ctx context.Context, t common.Target, e common.
 		}
 	}
 	text.WriteString("\nDiscussion:\n")
-	// Count raw bytes even when normalization produces nothing.
 	remaining := 4 * common.MaxContextBytes
 	trigger, _ := strconv.ParseInt(e.ID, 10, 64)
-	bot := g.botID.Load()
 	type discussion struct{ Notes []gitLabNote }
 	path := fmt.Sprintf("projects/%d/%s/discussions", project.ID, gitLabTargetPath(t))
 	discussions := func(page gitlab.ListOptions, opt gitlab.RequestOptionFunc) ([]*discussion, *gitlab.Response, error) {
@@ -267,10 +266,10 @@ func (g *gitLabHost) taskContext(ctx context.Context, t common.Target, e common.
 		}
 		for i := range thread.Notes {
 			note := &thread.Notes[i]
-			if !note.visibleInDiscussion() || note.Author.Bot || note.Author.ID == bot ||
-				note.ID >= trigger || len(note.Body) > mention.MaxInputBytes || len(note.Body) > remaining {
+			if !note.eligibleForContext(trigger, remaining) {
 				continue
 			}
+			// Count raw bytes even when normalization produces nothing.
 			remaining -= len(note.Body)
 			if mention.Control(note.Body, g.cfg.ControlBot) != "" {
 				continue
@@ -309,6 +308,11 @@ func (g *gitLabHost) writeChangedFiles(ctx context.Context, text *strings.Builde
 
 func (n *gitLabNote) visibleInDiscussion() bool {
 	return !n.Resolved && !hiddenGitLabNote(&n.Note)
+}
+
+func (n *gitLabNote) eligibleForContext(trigger int64, remaining int) bool {
+	return n.visibleInDiscussion() && !n.Author.Bot && n.ID < trigger &&
+		len(n.Body) <= min(mention.MaxInputBytes, remaining) && !common.IsGeneratedComment(n.Body)
 }
 
 func (n *gitLabNote) writeContext(text *strings.Builder, body string) {

@@ -181,6 +181,9 @@ func (a *api) postOnce(ctx context.Context, path string, body []byte, accepted [
 		if !complete {
 			return nil, fmt.Errorf("POST %s: %w", path, errTransport)
 		}
+		if reply.StatusCode == http.StatusNoContent {
+			return nil, nil
+		}
 		return response, nil
 	}
 

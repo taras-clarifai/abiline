@@ -38,6 +38,14 @@ FROM tasks WHERE source_repository = ? AND pull_number = ?;
 UPDATE tasks SET initialized_at = unixepoch(), expires_at = ?
 WHERE id = ? AND initialized_at IS NULL;
 
+-- name: ReleaseIgnoredReservation :exec
+DELETE FROM tasks
+WHERE origin_repository = ? AND origin_type = ? AND origin_number = ?
+  AND initial_event_type = ? AND initial_event_id = ?
+  AND (tasks.id = sqlc.narg(task_id) OR sqlc.narg(task_id) IS NULL)
+  AND initialized_at IS NULL AND lifecycle = 'open'
+  AND NOT EXISTS (SELECT 1 FROM executions WHERE task_id = tasks.id);
+
 -- name: ListExpiredTasks :many
 SELECT id, origin_repository, origin_type, origin_number, source_repository, pull_number
 FROM tasks WHERE lifecycle = 'open' AND expires_at <= ?

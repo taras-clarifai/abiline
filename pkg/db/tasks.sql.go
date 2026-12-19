@@ -534,6 +534,36 @@ func (q *Queries) RecordWorkspaceHead(ctx context.Context, arg RecordWorkspaceHe
 	return err
 }
 
+const releaseIgnoredReservation = `-- name: ReleaseIgnoredReservation :exec
+DELETE FROM tasks
+WHERE origin_repository = ? AND origin_type = ? AND origin_number = ?
+  AND initial_event_type = ? AND initial_event_id = ?
+  AND (tasks.id = ?6 OR ?6 IS NULL)
+  AND initialized_at IS NULL AND lifecycle = 'open'
+  AND NOT EXISTS (SELECT 1 FROM executions WHERE task_id = tasks.id)
+`
+
+type ReleaseIgnoredReservationParams struct {
+	OriginRepository string
+	OriginType       string
+	OriginNumber     int64
+	InitialEventType string
+	InitialEventID   string
+	TaskID           sql.NullString
+}
+
+func (q *Queries) ReleaseIgnoredReservation(ctx context.Context, arg ReleaseIgnoredReservationParams) error {
+	_, err := q.db.ExecContext(ctx, releaseIgnoredReservation,
+		arg.OriginRepository,
+		arg.OriginType,
+		arg.OriginNumber,
+		arg.InitialEventType,
+		arg.InitialEventID,
+		arg.TaskID,
+	)
+	return err
+}
+
 const renewExpiry = `-- name: RenewExpiry :exec
 UPDATE tasks SET expires_at = ? WHERE id = ? AND lifecycle = 'open'
 `

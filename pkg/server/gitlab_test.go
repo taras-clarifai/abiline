@@ -89,8 +89,9 @@ func TestGitLabCommandIdentity(t *testing.T) {
 					fmt.Fprint(w, `{"id":7,"path_with_namespace":"team/sub/code","namespace":{"kind":"group"}}`)
 					return
 				}
-				if r.URL.Path == "/api/v4/user" {
-					fmt.Fprint(w, `{"id":99}`)
+				if r.URL.Path == "/api/v4/users/1" {
+					t.Error("invalid trigger should not require an author lookup")
+					fmt.Fprint(w, `{"id":1,"username":"alice","bot":false}`)
 					return
 				}
 				prefix := issue
@@ -99,8 +100,17 @@ func TestGitLabCommandIdentity(t *testing.T) {
 				}
 				fmt.Fprint(w, strings.Replace(prefix+identity, tt.from, tt.to, 1))
 			})
-			if i, err := host.issue(t.Context(), target.Repository, target.Number); err == nil && i.author != "" {
-				t.Error("accepted opening command")
+			host.cfg.ControlBot = "abi"
+			if i, err := host.issue(t.Context(), target.Repository, target.Number); err == nil {
+				s := Service{
+					cfg:      host.cfg,
+					provider: host,
+				}
+				if _, _, err := s.issueStart(t.Context(), i, common.TriggerEvent{
+					ID: "123",
+				}); err == nil {
+					t.Error("accepted opening command")
+				}
 			}
 			if _, err := host.comment(t.Context(), target, 123); err == nil {
 				t.Error("accepted comment command")
@@ -155,9 +165,16 @@ func TestGitLabDiscussionSkipsOverBudgetNotes(t *testing.T) {
 		case "/api/v4/projects/7":
 			fmt.Fprint(w, `{"id":7,"path_with_namespace":"team/sub/code","namespace":{"kind":"group"}}`)
 		case "/api/v4/projects/7/issues/5/discussions":
-			fmt.Fprintf(w, `[{"notes":[
-				{"id":2,"body":%q,"author":{"id":3,"username":"oversized"}},
-				{"id":3,"body":"<!-- private --> useful note","author":{"id":4,"username":"contributor"}}
+			fmt.Fprint(w, `[{"notes":[`)
+			// Generated reports alone would exhaust the raw Markdown budget.
+			marker := "\n\n<!-- abiline:execution:exec_one -->"
+			report := strings.Repeat("x", 8192-len(marker)) + marker
+			for id := 1; id <= 16; id++ {
+				fmt.Fprintf(w, `{"id":%d,"body":%q,"author":{"id":1,"username":"alice"}},`, id, report)
+			}
+			fmt.Fprintf(w, `
+				{"id":17,"body":%q,"author":{"id":3,"username":"oversized"}},
+				{"id":18,"body":"<!-- private --> useful note","author":{"id":4,"username":"contributor"}}
 			]}]`, strings.Repeat("x", mention.MaxInputBytes+1))
 		default:
 			t.Errorf("unexpected request %s", r.URL)
@@ -240,7 +257,8 @@ func TestGitLabResultRecovery(t *testing.T) {
 			}
 			if r.URL.Query().Get("page") == "1" {
 				w.Header().Set("X-Next-Page", "2")
-				fmt.Fprintf(w, `[{"id":8,"author":{"id":1},"body":%q}]`, marker)
+				fmt.Fprintf(w, `[{"id":9,"author":{"id":99},"body":%q},{"id":8,"author":{"id":1},"body":%q}]`,
+					"@abi explain this marker: "+marker, marker)
 			} else {
 				fmt.Fprintf(w, `[{"id":7,"author":{"id":99},"body":%q}]`, marker)
 			}
@@ -259,9 +277,9 @@ func TestGitLabResultRecovery(t *testing.T) {
 	if writes.Load() != 1 {
 		t.Fatal("retried a write before checking for an existing result")
 	}
-	id, err := host.findResultComment(t.Context(), target, marker, sql.NullInt64{})
-	if err != nil || id != 7 {
-		t.Fatalf("recovered %d, %v", id, err)
+	comment, err := host.findResultComment(t.Context(), target, marker, sql.NullInt64{})
+	if err != nil || comment.id != 7 || comment.body != marker {
+		t.Fatalf("recovered %+v, %v", comment, err)
 	}
 }
 

@@ -23,8 +23,10 @@ func (s *Service) submitTask(w http.ResponseWriter, r *http.Request) {
 	var verified verifiedControl
 	receipt, err := s.submit(r.Context(), request, &verified)
 	if err != nil {
-		s.acknowledgeRejection(r.Context(), request.Target, request.Event, verified, err)
-		s.respondError(w, r, err)
+		s.rejectTask(w, r, request.Target, request.Event, sql.NullString{
+			String: request.TaskID,
+			Valid:  true,
+		}, verified, err)
 		return
 	}
 	common.LogAttrs(r.Context()).ExecutionID = receipt.ExecutionID

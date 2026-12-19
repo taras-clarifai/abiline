@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"strings"
 
 	gitlab "gitlab.com/gitlab-org/api/client-go/v3"
 	"gitlab.com/intmaker/abiline/pkg/common"
@@ -21,43 +20,32 @@ var errGitLabPayload = errors.New("invalid GitLab webhook payload")
 const noGitLabCommand = "no actionable GitLab event"
 
 // TRIGGER_PAYLOAD lacks X-Gitlab-Event. Some client-go comment types also omit
-// project.id, user.bot and the internal/confidential flags.
+// project.id and the internal/confidential flags.
 type gitLabEnvelope struct {
-	Kind    gitlab.EventTargetTypeValue `json:"object_kind"`
-	Project struct{ ID int64 }
-	User    struct {
-		Username string
-		Bot      bool
-	}
+	Kind       gitlab.EventTargetTypeValue `json:"object_kind"`
+	Project    struct{ ID int64 }
 	Attributes struct {
-		ID                             int64
 		Target                         string `json:"noteable_type"`
 		Internal, System, Confidential bool
 	} `json:"object_attributes"`
 }
 
-func (hook *gitLabEnvelope) eventType(bot string) (gitlab.EventType, string) {
+func (hook *gitLabEnvelope) eventType() gitlab.EventType {
 	a := hook.Attributes
 	if a.Internal || a.System || a.Confidential {
-		return "", noGitLabCommand
+		return ""
 	}
 	switch hook.Kind {
 	case gitlab.IssueEventTargetType:
-		return gitlab.EventTypeIssue, ""
+		return gitlab.EventTypeIssue
 	case gitlab.MergeRequestEventTargetType:
-		return gitlab.EventTypeMergeRequest, ""
+		return gitlab.EventTypeMergeRequest
 	case gitlab.NoteEventTargetType:
-		if hook.User.Bot {
-			return "", fmt.Sprintf("note from an automation account (note_id=%d, user.bot=true)", a.ID)
-		}
-		if strings.EqualFold(botLogin(bot), hook.User.Username) {
-			return "", fmt.Sprintf("note from an automation account (note_id=%d, username matches bot login)", a.ID)
-		}
 		if a.Target == "Issue" || a.Target == "MergeRequest" {
-			return gitlab.EventTypeNote, ""
+			return gitlab.EventTypeNote
 		}
 	}
-	return "", noGitLabCommand
+	return ""
 }
 
 func gitLabReference(data []byte, bot string) (common.EventReference, string, error) {
@@ -66,9 +54,9 @@ func gitLabReference(data []byte, bot string) (common.EventReference, string, er
 	if json.Unmarshal(data, &hook) != nil || hook.Kind == "" {
 		return ref, "", errGitLabPayload
 	}
-	kind, skip := hook.eventType(bot)
-	if skip != "" {
-		return ref, skip, nil
+	kind := hook.eventType()
+	if kind == "" {
+		return ref, noGitLabCommand, nil
 	}
 	event, err := gitlab.ParseWebhook(kind, data)
 	if err != nil {
@@ -109,15 +97,7 @@ func gitLabReference(data []byte, bot string) (common.EventReference, string, er
 }
 
 func gitLabCommandNote(action gitlab.CommentEventAction, note, bot string) bool {
-	if action != gitlab.CommentEventActionCreate {
-		return false
-	}
-	text := strings.TrimSpace(note)
-	last := text[strings.LastIndexByte(text, '\n')+1:]
-	if last == common.StatusMarker || strings.HasPrefix(last, common.ExecutionMarkerPrefix) && strings.HasSuffix(last, " -->") {
-		return false
-	}
-	return mention.Contains(note, bot)
+	return action == gitlab.CommentEventActionCreate && mention.Contains(note, bot)
 }
 
 func dispatchGitLab(ctx context.Context, args []string, log io.Writer) error {

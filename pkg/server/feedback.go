@@ -46,7 +46,7 @@ func (s *Service) acknowledgeControl(ctx context.Context, request common.Control
 	case request.Command == common.ControlStatus:
 		// Send a fresh status before attempting a potentially rate-limited reaction.
 		attempt, cancel := context.WithTimeout(ctx, feedbackTimeout)
-		_, err := s.postComment(attempt, request.Target, status+"\n\n"+common.StatusMarker)
+		_, err := s.publishComment(attempt, request.Target, status+"\n\n"+common.StatusMarker)
 		cancel()
 		if err != nil {
 			s.logError(ctx, "could not post task status", err)
@@ -83,7 +83,7 @@ var runnerSkipDetails = map[string]string{
 }
 
 func (s *Service) acknowledgeRejection(ctx context.Context, t common.Target, e common.TriggerEvent, verified verifiedControl, cause error) {
-	if s.validateTrigger(ctx, &t, e) != nil {
+	if errors.Is(cause, errAutomatedEvent) || s.validateTrigger(ctx, &t, e) != nil {
 		return
 	}
 	if err := s.skippedMention(ctx, t, e, verified, rejectionDetail(ctx, cause)); err != nil {
@@ -98,27 +98,7 @@ func (s *Service) skippedMention(ctx context.Context, t common.Target, e common.
 	}
 	if verified == (verifiedControl{}) {
 		var err error
-		switch e.Type {
-		case common.EventIssueOpened:
-			issue, err := s.issue(ctx, t.Repository, t.Number)
-			if err != nil {
-				return err
-			}
-			if _, _, err := s.issueStart(issue, e); err != nil {
-				return err
-			}
-			verified.body = issue.body
-		case eventPullReview:
-			host, ok := s.provider.(reviewProvider)
-			if !ok {
-				return errInvalidRequest
-			}
-			verified, err = host.review(ctx, t.Repository, t.Number, e, false)
-		default:
-			var comment commentInfo
-			comment, err = s.verifiedComment(ctx, t, e)
-			verified.body = comment.body
-		}
+		verified, err = s.verifySkippedTrigger(ctx, t, e)
 		if err != nil {
 			return err
 		}
@@ -128,6 +108,35 @@ func (s *Service) skippedMention(ctx context.Context, t common.Target, e common.
 	}
 	s.acknowledge(ctx, t, e, verified.reviewID, feedbackSkipped, detail)
 	return nil
+}
+
+// Skipped mentions can include inline comments and reviews that are no longer current.
+func (s *Service) verifySkippedTrigger(ctx context.Context, t common.Target, e common.TriggerEvent) (verifiedControl, error) {
+	var verified verifiedControl
+	switch e.Type {
+	case common.EventIssueOpened:
+		issue, err := s.issue(ctx, t.Repository, t.Number)
+		if err != nil {
+			return verified, err
+		}
+		if _, _, err := s.issueStart(ctx, issue, e); err != nil {
+			return verified, err
+		}
+		verified.body = issue.body
+	case eventPullReview:
+		host, ok := s.provider.(reviewProvider)
+		if !ok {
+			return verified, errInvalidRequest
+		}
+		return host.review(ctx, t.Repository, t.Number, e, false)
+	default:
+		comment, err := s.verifiedComment(ctx, t, e)
+		if err != nil {
+			return verified, err
+		}
+		verified.body = comment.body
+	}
+	return verified, nil
 }
 
 func (s *Service) deliverComments(ctx context.Context, now int64) error {
@@ -199,20 +208,13 @@ func (s *Service) ensureResultComment(ctx context.Context, execution db.ListPend
 	marker := common.ExecutionMarkerPrefix + execution.ID + " -->"
 	if execution.CommentAttempts > 0 {
 		s.logger.DebugContext(ctx, "checking for existing result comment")
-		id, err := s.findResultComment(ctx, target, marker, execution.CommentStartedAt)
+		id, err := s.recoverComment(ctx, target, marker, execution.CommentStartedAt)
 		if err != nil || id != 0 {
 			return id, err
 		}
 	}
 	s.logger.DebugContext(ctx, "posting result comment")
-	id, err := s.postComment(ctx, target, text+"\n\n"+marker)
-	if err != nil {
-		return 0, err
-	}
-	if id <= 0 {
-		return 0, errInvalidCommentResponse
-	}
-	return id, nil
+	return s.publishComment(ctx, target, text+"\n\n"+marker)
 }
 
 func (s *Service) resultText(execution db.ListPendingCommentsRow) (string, error) {

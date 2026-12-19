@@ -64,6 +64,16 @@ type Execution struct {
 	SystemdInvocation string
 }
 
+type GeneratedComment struct {
+	Host             string
+	TargetRepository string
+	TargetType       string
+	TargetNumber     int64
+	CommentID        int64
+	CreatedAt        int64
+	BodySha256       []byte
+}
+
 type GitlabProject struct {
 	Path      string
 	ProjectID int64

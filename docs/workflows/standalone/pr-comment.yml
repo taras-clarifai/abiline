@@ -21,7 +21,6 @@ jobs:
     timeout-minutes: 5
     env:
       ABI_SERVER_URL: ${{ vars.ABI_SERVER_URL }}
-      ABI_BOT_LOGIN: ${{ vars.ABI_BOT_LOGIN }}
       ABI_SUBMODULES: ${{ vars.ABI_SUBMODULES }}
       ABI_TASK_TAG: ${{ vars.ABI_TASK_TAG }}
     steps:

@@ -50,7 +50,7 @@ type trigger struct {
 	bot        string
 	target     common.Target
 	event      common.TriggerEvent
-	author     *github.User
+	author     string
 	mentioned  bool
 	skipReason string
 	control    string
@@ -79,8 +79,8 @@ func (e githubEvent) issueOpened(bot string) (trigger, error) {
 		Type:       targetIssue,
 		Number:     e.Issue.GetNumber(),
 	}
-	if e.Action != "opened" || !validTarget(t) || e.Issue.IsPullRequest() ||
-		e.Issue.GetID() <= 0 || e.Issue.GetUser().GetLogin() == "" {
+	author := e.Issue.GetUser().GetLogin()
+	if e.Action != "opened" || !validTarget(t) || e.Issue.IsPullRequest() || e.Issue.GetID() <= 0 || author == "" {
 		return trigger{}, errInvalidEvent
 	}
 	message, directives := mention.ParseIssueStart(e.Issue.GetBody(), e.Issue.GetTitle(), bot)
@@ -91,7 +91,7 @@ func (e githubEvent) issueOpened(bot string) (trigger, error) {
 			Type: common.EventIssueOpened,
 			ID:   strconv.FormatInt(e.Issue.GetID(), 10),
 		},
-		author:     e.Issue.GetUser(),
+		author:     author,
 		mentioned:  message != "",
 		message:    message,
 		directives: directives,
@@ -110,7 +110,8 @@ func (e githubEvent) issueComment(bot string) (trigger, error) {
 	if e.Issue.IsPullRequest() {
 		t.Type = targetPull
 	}
-	if !validTarget(t) || e.Comment.GetID() <= 0 || e.Comment.GetUser().GetLogin() == "" {
+	author := e.Comment.GetUser().GetLogin()
+	if !validTarget(t) || e.Comment.GetID() <= 0 || author == "" {
 		return trigger{}, errInvalidEvent
 	}
 	control, message, directives := mention.Parse(e.Comment.GetBody(), bot, t.Type == targetIssue)
@@ -121,7 +122,7 @@ func (e githubEvent) issueComment(bot string) (trigger, error) {
 			Type: issueCommentEvent,
 			ID:   strconv.FormatInt(e.Comment.GetID(), 10),
 		},
-		author:     e.Comment.GetUser(),
+		author:     author,
 		mentioned:  mention.Contains(e.Comment.GetBody(), bot),
 		control:    control,
 		message:    message,
@@ -136,7 +137,8 @@ func reviewTrigger(repo string, number int, review *github.PullRequestReview, bo
 		Type:       targetPull,
 		Number:     number,
 	}
-	if !validTarget(t) || review.GetID() <= 0 || review.GetUser().GetLogin() == "" {
+	author := review.GetUser().GetLogin()
+	if !validTarget(t) || review.GetID() <= 0 || author == "" {
 		return trigger{}, errInvalidEvent
 	}
 	if !shaPattern.MatchString(review.GetCommitID()) || review.GetSubmittedAt().IsZero() {
@@ -157,24 +159,13 @@ func reviewTrigger(repo string, number int, review *github.PullRequestReview, bo
 			ID:      strconv.FormatInt(review.GetID(), 10),
 			HeadSHA: review.GetCommitID(),
 		},
-		author:     review.GetUser(),
+		author:     author,
 		mentioned:  mention.Contains(review.GetBody(), bot),
 		skipReason: skipReason,
 		control:    control,
 		message:    message,
 		at:         review.GetSubmittedAt().Time,
 	}, nil
-}
-
-func botLogin(bot string) string {
-	if login := os.Getenv("ABI_BOT_LOGIN"); login != "" {
-		return login
-	}
-	return bot
-}
-
-func (t trigger) fromAutomation() bool {
-	return strings.EqualFold(t.author.GetType(), "Bot") || strings.EqualFold(t.author.GetLogin(), botLogin(t.bot))
 }
 
 func readEvent() (githubEvent, error) {

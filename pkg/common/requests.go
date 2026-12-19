@@ -105,11 +105,6 @@ const (
 	SkipDispatch    = "dispatch_failed"
 )
 
-const (
-	StatusMarker          = "<!-- abiline:status -->"
-	ExecutionMarkerPrefix = "<!-- abiline:execution:"
-)
-
 type ControlRequest struct {
 	Target     Target       `json:"target"`
 	Event      TriggerEvent `json:"event"`

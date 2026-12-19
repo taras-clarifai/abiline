@@ -23,6 +23,7 @@ const requestTimeout = 15 * time.Second
 
 var (
 	errInvalidRequest = errors.New("invalid request")
+	errAutomatedEvent = errors.New("automated event")
 	errNotAllowed     = errors.New("trigger author is not allowed")
 	errNotFound       = errors.New("target or event not found")
 	errConflict       = errors.New("task state conflicts with the request")
@@ -237,6 +238,11 @@ func decodeRequest(w http.ResponseWriter, r *http.Request, request any) error {
 }
 
 func (s *Service) respondError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, errAutomatedEvent) {
+		s.logger.DebugContext(r.Context(), "ignoring automated event")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	status, message := requestError(r.Context(), err)
 	if status == http.StatusInternalServerError && !errors.Is(err, errTagUnavailable) {
 		s.logError(r.Context(), "request failed", err, common.LogStatus, status)

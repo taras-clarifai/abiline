@@ -48,12 +48,16 @@ func (s *Service) validateTrigger(ctx context.Context, t *common.Target, e commo
 	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != e.ID {
 		return reject(errInvalidRequest, "trigger event ID must be a positive decimal integer")
 	}
-	if e.Type == eventIssueComment && e.HeadSHA == "" ||
-		e.Type == common.EventIssueOpened && t.Type == targetIssue && e.HeadSHA == "" ||
-		e.Type == eventPullReview && t.Type == targetPull && commitSHA.MatchString(e.HeadSHA) {
+	switch {
+	case e.Type == eventIssueComment && e.HeadSHA == "":
+		return s.checkCommentID(ctx, *t, id)
+	case e.Type == common.EventIssueOpened && t.Type == targetIssue && e.HeadSHA == "":
 		return nil
+	case e.Type == eventPullReview && t.Type == targetPull && commitSHA.MatchString(e.HeadSHA):
+		return nil
+	default:
+		return reject(errInvalidRequest, "invalid trigger type or head SHA for this target")
 	}
-	return reject(errInvalidRequest, "invalid trigger type or head SHA for this target")
 }
 
 // The JSON decoder calls UnmarshalJSON for each occurrence, including null.
@@ -92,13 +96,32 @@ func (s *Service) initTask(w http.ResponseWriter, r *http.Request) {
 	var verified verifiedControl
 	reply, err := s.reserve(r.Context(), request.InitRequest, &verified)
 	if err != nil {
-		s.acknowledgeRejection(r.Context(), request.Target, request.Event, verified, err)
-		s.respondError(w, r, err)
+		s.rejectTask(w, r, request.Target, request.Event, sql.NullString{}, verified, err)
 		return
 	}
 	s.logger.InfoContext(r.Context(), "task reservation accepted", common.LogStatus, http.StatusOK, "created", reply.Created)
 	s.notify()
 	common.WriteJSON(w, http.StatusOK, reply)
+}
+
+func (s *Service) rejectTask(w http.ResponseWriter, r *http.Request, t common.Target, e common.TriggerEvent,
+	taskID sql.NullString, verified verifiedControl, cause error) {
+	if errors.Is(cause, errAutomatedEvent) {
+		// A marker can appear between init and submit, or before a retry of init.
+		if err := s.store.ReleaseIgnoredReservation(r.Context(), db.ReleaseIgnoredReservationParams{
+			OriginRepository: strings.ToLower(t.Repository),
+			OriginType:       t.Type,
+			OriginNumber:     int64(t.Number),
+			InitialEventType: e.Type,
+			InitialEventID:   e.ID,
+			TaskID:           taskID,
+		}); err != nil {
+			cause = err
+		}
+	} else {
+		s.acknowledgeRejection(r.Context(), t, e, verified, cause)
+	}
+	s.respondError(w, r, cause)
 }
 
 func (s *Service) reserve(ctx context.Context, request common.InitRequest, verified *verifiedControl) (common.InitResponse, error) {
@@ -294,7 +317,7 @@ func (s *Service) verifyIssueTrigger(ctx context.Context, t common.Target, event
 		*verified, err = s.verifyTrigger(ctx, t, event, "")
 		return err
 	}
-	request, _, err := s.issueStart(issue, event)
+	request, _, err := s.issueStart(ctx, issue, event)
 	if err != nil {
 		return err
 	}
@@ -305,11 +328,14 @@ func (s *Service) verifyIssueTrigger(ctx context.Context, t common.Target, event
 	return nil
 }
 
-func (s *Service) issueStart(issue issueInfo, event common.TriggerEvent) (string, mention.Directives, error) {
+func (s *Service) issueStart(ctx context.Context, issue issueInfo, event common.TriggerEvent) (string, mention.Directives, error) {
 	if strconv.FormatInt(issue.id, 10) != event.ID {
 		return "", mention.Directives{}, reject(errInvalidRequest, "opening event ID does not match the issue")
 	}
-	if err := s.cfg.authorize(issue.author); err != nil {
+	if issue.bot {
+		return "", mention.Directives{}, errAutomatedEvent
+	}
+	if err := s.authorizeTrigger(ctx, issue.authorID, issue.author); err != nil {
 		return "", mention.Directives{}, err
 	}
 	request, directives := mention.ParseIssueStart(issue.body, issue.title, s.cfg.ControlBot)
@@ -325,7 +351,11 @@ func (s *Service) verifiedComment(ctx context.Context, t common.Target, e common
 	if err != nil {
 		return commentInfo{}, err
 	}
-	return c, s.cfg.authorize(c.author)
+	// A webhook can arrive before we receive the provider's create response.
+	if common.IsGeneratedComment(c.body) {
+		return commentInfo{}, errAutomatedEvent
+	}
+	return c, s.authorizeTrigger(ctx, c.authorID, c.author)
 }
 
 func (c *Config) authorize(login string) error {

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -23,8 +24,8 @@ func hiddenGitLabNote(n *gitlab.Note) bool {
 	return n.System || n.Internal || n.Confidential
 }
 
-func (g *gitLabHost) userID(ctx context.Context) (int64, error) {
-	if id := g.botID.Load(); id != 0 {
+func (g *gitLabHost) currentUserID(ctx context.Context) (int64, error) {
+	if id := g.tokenOwnerID.Load(); id != 0 {
 		return id, nil
 	}
 	user, err := gitLabResult(g.client.Users.CurrentUser(gitlab.WithContext(ctx)))
@@ -34,7 +35,7 @@ func (g *gitLabHost) userID(ctx context.Context) (int64, error) {
 	if user.ID <= 0 {
 		return 0, errGitLab
 	}
-	g.botID.Store(user.ID)
+	g.tokenOwnerID.Store(user.ID)
 	return user.ID, nil
 }
 
@@ -56,28 +57,39 @@ func (g *gitLabHost) comment(ctx context.Context, t common.Target, id int64) (co
 		!gitLabOriginal(n.CreatedAt, n.UpdatedAt) || hiddenGitLabNote(&n.Note) {
 		return commentInfo{}, errNotFound
 	}
-	bot, err := g.userID(ctx)
-	if err != nil {
-		return commentInfo{}, err
+	if n.Author.Bot {
+		return commentInfo{}, errAutomatedEvent
 	}
-	if n.Author.Bot || n.Author.ID <= 0 || n.Author.ID == bot {
+	if n.Author.ID <= 0 {
 		return commentInfo{}, errNotAllowed
 	}
 	return commentInfo{
-		author: n.Author.Username,
-		body:   n.Body,
-		at:     *n.CreatedAt,
-		inline: n.Type == gitlab.DiffNote || n.Position != nil,
+		authorID: n.Author.ID,
+		author:   n.Author.Username,
+		body:     n.Body,
+		at:       *n.CreatedAt,
+		inline:   n.Type == gitlab.DiffNote || n.Position != nil,
 	}, nil
 }
 
 // GitLab executes quick actions in API-created notes under the token owner's identity.
 var quickAction = regexp.MustCompile(`(?m)^([ \t]*)/`)
 
-func (g *gitLabHost) postComment(ctx context.Context, t common.Target, body string) (int64, error) {
+func gitLabPostedComment(note *gitlab.Note, fallback string) postedComment {
+	comment := postedComment{
+		id:   note.ID,
+		body: cmp.Or(note.Body, fallback),
+	}
+	if note.CreatedAt != nil {
+		comment.createdAt = *note.CreatedAt
+	}
+	return comment
+}
+
+func (g *gitLabHost) postComment(ctx context.Context, t common.Target, body string) (postedComment, error) {
 	project, err := g.verifiedProject(ctx, t.Repository)
 	if err != nil {
-		return 0, err
+		return postedComment{}, err
 	}
 	body = strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\r", "\n")
 	body = quickAction.ReplaceAllString(body, "${1}&#47;")
@@ -92,19 +104,19 @@ func (g *gitLabHost) postComment(ctx context.Context, t common.Target, body stri
 		}, gitlab.WithContext(ctx)))
 	}
 	if err != nil {
-		return 0, err
+		return postedComment{}, err
 	}
-	return note.ID, nil
+	return gitLabPostedComment(note, body), nil
 }
 
-func (g *gitLabHost) findResultComment(ctx context.Context, t common.Target, marker string, started sql.NullInt64) (int64, error) {
+func (g *gitLabHost) findResultComment(ctx context.Context, t common.Target, marker string, started sql.NullInt64) (postedComment, error) {
 	project, err := g.verifiedProject(ctx, t.Repository)
 	if err != nil {
-		return 0, err
+		return postedComment{}, err
 	}
-	author, err := g.userID(ctx)
+	authorID, err := g.currentUserID(ctx)
 	if err != nil {
-		return 0, err
+		return postedComment{}, err
 	}
 	fetch := func(page gitlab.ListOptions, opt gitlab.RequestOptionFunc) ([]*gitlab.Note, *gitlab.Response, error) {
 		options := gitlab.ListIssueNotesOptions{
@@ -119,16 +131,16 @@ func (g *gitLabHost) findResultComment(ctx context.Context, t common.Target, mar
 	}
 	for note, err := range gitLabList(ctx, gitLabLookup, fetch) {
 		if err != nil {
-			return 0, err
+			return postedComment{}, err
 		}
-		if note.Author.ID == author && !hiddenGitLabNote(note) && strings.HasSuffix(strings.TrimSpace(note.Body), marker) {
-			return note.ID, nil
+		if note.Author.ID == authorID && !hiddenGitLabNote(note) && common.CommentMarker(note.Body) == marker {
+			return gitLabPostedComment(note, ""), nil
 		}
 		if started.Valid && note.CreatedAt != nil && !note.CreatedAt.IsZero() && note.CreatedAt.Unix() < started.Int64-60 {
 			break
 		}
 	}
-	return 0, nil
+	return postedComment{}, nil
 }
 
 // Label and reaction writes can succeed without a JSON response.
@@ -168,7 +180,7 @@ func (g *gitLabHost) setSleeping(ctx context.Context, t common.Target, e common.
 	if err != nil {
 		return err
 	}
-	owner, err := g.userID(ctx)
+	owner, err := g.currentUserID(ctx)
 	if err != nil {
 		return err
 	}

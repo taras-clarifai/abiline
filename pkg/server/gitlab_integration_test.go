@@ -13,7 +13,65 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"gitlab.com/intmaker/abiline/pkg/common"
 )
+
+func TestIntegrationGitLabBotProfile(t *testing.T) {
+	fixture := workerFixture(t)
+	var lookups, writes atomic.Int32
+	fixture.cfg.GitLab = gitLabTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writes.Add(1)
+			fmt.Fprint(w, `{"id":777}`)
+			return
+		}
+		const author = `"author":{"id":80,"username":"alice"},"created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"`
+		switch r.URL.Path {
+		case "/api/v4/projects/7":
+			fmt.Fprint(w, `{"id":7,"path_with_namespace":"team/code","namespace":{"kind":"group"}}`)
+		case "/api/v4/projects/7/issues/5":
+			fmt.Fprint(w, `{"id":123,"project_id":7,"iid":5,"state":"opened","title":"Fix it","description":"@abi task-start",`+author+`}`)
+		case "/api/v4/projects/7/issues/5/notes/42":
+			fmt.Fprint(w, `{"id":42,"project_id":7,"noteable_iid":5,"noteable_type":"Issue","body":"@abi task-status",`+author+`}`)
+		case "/api/v4/users/80":
+			switch lookups.Add(1) {
+			case 1:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case 2:
+				fmt.Fprint(w, `{"id":80,"username":"alice"}`)
+			case 3:
+				fmt.Fprint(w, `{"id":81,"username":"alice","bot":false}`)
+			case 4:
+				fmt.Fprint(w, `{"id":80,"username":"bob","bot":false}`)
+			default:
+				fmt.Fprint(w, `{"id":80,"username":"Alice","bot":true}`)
+			}
+		default:
+			t.Errorf("unexpected GitLab request: %s", r.URL)
+		}
+	})
+	s, err := NewService(fixture.cfg, fixture.store, fixture.logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := s.routes()
+	const note = `{"project_id":7,"target":"issue","number":5,"event":"issue_comment","id":42}`
+	const open = `{"project_id":7,"target":"issue","number":5,"event":"issue_opened","id":123}`
+	for range 4 {
+		if got := post(handler, "/events", "key", note); got.Code != 502 {
+			t.Fatalf("invalid profile: %d %s", got.Code, got.Body)
+		}
+	}
+	for _, body := range []string{note, open, strings.Replace(note, "{", `{"skip_reason":"dispatch_failed",`, 1)} {
+		if got := post(handler, "/events", "key", body); got.Code != 204 {
+			t.Fatalf("bot event: %d %s", got.Code, got.Body)
+		}
+	}
+	if lookups.Load() != 5 || writes.Load() != 0 {
+		t.Fatalf("profile lookups=%d, provider writes=%d", lookups.Load(), writes.Load())
+	}
+}
 
 func TestIntegrationGitLabNoteFeedback(t *testing.T) {
 	fixture := workerFixture(t)
@@ -24,8 +82,8 @@ func TestIntegrationGitLabNoteFeedback(t *testing.T) {
 	cfg.GitLab = gitLabTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/api/v4/")
 		switch {
-		case path == "user":
-			fmt.Fprint(w, `{"id":99}`)
+		case path == "user", path == "users/1":
+			fmt.Fprint(w, `{"id":1,"username":"alice","bot":false}`)
 		case path == "projects/7":
 			fmt.Fprint(w, `{"id":7,"path_with_namespace":"team/code","namespace":{"kind":"group"},"default_branch":"main","permissions":{"group_access":{"access_level":30}}}`)
 		case path == "projects/7/repository/branches/main":
@@ -47,7 +105,7 @@ func TestIntegrationGitLabNoteFeedback(t *testing.T) {
 			reply = note.Body
 			fmt.Fprint(w, `{"id":111}`)
 		case path == "projects/7/issues/5/notes/96/award_emoji" && r.Method == "GET":
-			fmt.Fprint(w, `[{"id":201,"name":"zzz","user":{"id":99}}]`)
+			fmt.Fprint(w, `[{"id":201,"name":"zzz","user":{"id":1}}]`)
 		case path == "projects/7/issues/5/notes/96/award_emoji/201" && r.Method == "DELETE":
 			w.WriteHeader(http.StatusForbidden)
 		case strings.HasSuffix(path, "/award_emoji"):
@@ -63,7 +121,18 @@ func TestIntegrationGitLabNoteFeedback(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		case strings.HasPrefix(path, "projects/7/issues/5/notes/"):
 			id := strings.TrimPrefix(path, "projects/7/issues/5/notes/")
-			body := map[string]string{"91": "@abi task-status", "92": "hey @ABI!", "93": "@abi task-stop", "94": "@abi", "95": "thanks", "96": "@abi fix it\nabi-repo: team/code", "97": "@abi fix it"}[id]
+			body := map[string]string{
+				"91":  "@abi task-status",
+				"92":  "hey @ABI!",
+				"93":  "@abi task-stop",
+				"94":  "@abi",
+				"95":  "thanks",
+				"96":  "@abi fix it\nabi-repo: team/code",
+				"97":  "@abi fix it",
+				"98":  "@abi task-restart\nabi-effort: high",
+				"99":  "@abi task-status\n\n<!-- abiline:execution:exec_one -->",
+				"111": "@abi task-status",
+			}[id]
 			fmt.Fprintf(w, `{"id":%s,"noteable_iid":5,"project_id":7,"noteable_type":"Issue","body":%q,"author":{"id":1,"username":"alice"},"created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`, id, body)
 		default:
 			t.Errorf("unexpected GitLab request: %s", path)
@@ -102,6 +171,25 @@ func TestIntegrationGitLabNoteFeedback(t *testing.T) {
 		}
 	}
 	const work = `{"project_id":7,"target":"issue","number":5,"event":"issue_comment","id":96}`
+	target := common.Target{
+		Repository: "team/code",
+		Type:       targetIssue,
+		Number:     5,
+	}
+	const event = `{"project_id":7,"target":"issue","number":5,"event":"issue_comment","id":98}`
+	if got := post(s.routes(), "/events", "key", event); got.Code != 204 || !strings.Contains(reply, "No restart was queued") {
+		t.Fatalf("token owner restart: %d %q", got.Code, reply)
+	}
+	// A webhook can beat the create response (99), or a stored reply can lose its marker (111).
+	awards, reply = nil, ""
+	for _, id := range []string{"99", "111"} {
+		for _, prefix := range []string{`{`, `{"skip_reason":"dispatch_failed",`} {
+			request := strings.Replace(strings.Replace(event, "98", id, 1), "{", prefix, 1)
+			if got := post(s.routes(), "/events", "key", request); got.Code != 204 || len(awards) != 0 || reply != "" {
+				t.Fatalf("generated note %s: %d awards=%v reply=%q", id, got.Code, awards, reply)
+			}
+		}
+	}
 	const failed = `{"project_id":7,"target":"issue","number":5,"event":"issue_comment","id":97,"skip_reason":"dispatch_failed"}`
 	if got := post(s.routes(), "/events", "key", failed); got.Code != 204 || !strings.Contains(reply, "abi-cli") {
 		t.Fatalf("failed dispatch: %d %q", got.Code, reply)
@@ -110,11 +198,13 @@ func TestIntegrationGitLabNoteFeedback(t *testing.T) {
 	if got := post(s.routes(), "/events", "key", work); got.Code != 409 || !strings.Contains(reply, "issue must be open") {
 		t.Fatalf("closed issue: %d %q", got.Code, reply)
 	}
+	checkGeneratedComment(t, s, target, 111, reply, time.Time{})
 	closed.Store(false)
 	if got := post(s.routes(), "/events", "key", work); got.Code != 202 ||
 		!strings.Contains(reply, "#note_96") || !strings.Contains(reply, "Accepted on retry") {
 		t.Fatalf("missing correction without delete permission: %d %q", got.Code, reply)
 	}
+	checkGeneratedComment(t, s, target, 111, reply, time.Time{})
 	reply = ""
 	if got := post(s.routes(), "/events", "key", strings.Replace(failed, "97", "96", 1)); got.Code != 204 || reply != "" {
 		t.Fatalf("failure report after acceptance: %d %q", got.Code, reply)
@@ -126,6 +216,8 @@ func TestIntegrationGitLabGroupBoundary(t *testing.T) {
 	var reactions, replies atomic.Int32
 	fixture.cfg.GitLab = gitLabTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
 		switch path := strings.TrimPrefix(r.URL.EscapedPath(), "/api/v4/projects/"); path {
+		case "/api/v4/users/1":
+			fmt.Fprint(w, `{"id":1,"username":"alice","bot":false}`)
 		case "1":
 			fmt.Fprint(w, `{"id":1,"path_with_namespace":"team-other/project","namespace":{"kind":"group"}}`)
 		case "2":
@@ -206,6 +298,8 @@ func TestIntegrationGitLabSourceIdentity(t *testing.T) {
 	cfg := fixture.cfg
 	cfg.GitLab = gitLabTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
 		switch strings.TrimPrefix(r.URL.Path, "/api/v4/projects/") {
+		case "/api/v4/users/1":
+			fmt.Fprint(w, `{"id":1,"username":"alice","bot":false}`)
 		case "7":
 			path := "team/sub/code"
 			if moved.Load() {
@@ -287,7 +381,7 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 	base := gitLabFixtureHead(t, remote)
 	var merged, status, result, labeled atomic.Bool
 	var mr, branch, sha atomic.Value
-	var creates, reactions, calls atomic.Int32
+	var creates, reactions, calls, profiles atomic.Int32
 	cfg := fixture.cfg
 	cfg.Agent.Name = "abi"
 	cfg.GitToken = "provider-key"
@@ -299,7 +393,10 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 		path := strings.TrimPrefix(r.URL.Path, "/api/v4/projects/")
 		switch {
 		case r.URL.Path == "/api/v4/user":
-			fmt.Fprint(w, `{"id":99,"username":"bot"}`)
+			fmt.Fprint(w, `{"id":1,"username":"alice"}`)
+		case r.URL.Path == "/api/v4/users/1":
+			profiles.Add(1)
+			fmt.Fprint(w, `{"id":1,"username":"alice","bot":false}`)
 		case path == "7":
 			fmt.Fprint(w, `{"id":7,"path_with_namespace":"Team/Issues/Tracker","namespace":{"kind":"group"}}`)
 		case path == "9":
@@ -360,7 +457,7 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 			clearedSleep.Store(true)
 			w.WriteHeader(http.StatusNoContent)
 		case path == "7/issues/5/notes/50/award_emoji" && r.Method == "GET":
-			fmt.Fprint(w, `[{"id":23,"name":"zzz","user":{"id":2}},{"id":1234,"name":"zzz","user":{"id":99}}]`)
+			fmt.Fprint(w, `[{"id":23,"name":"zzz","user":{"id":2}},{"id":1234,"name":"zzz","user":{"id":1}}]`)
 		case strings.HasSuffix(path, "/award_emoji"):
 			var emoji struct{ Name string }
 			if err := json.NewDecoder(r.Body).Decode(&emoji); err != nil || r.Method != "POST" {
@@ -401,7 +498,10 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 			}
 			fmt.Fprintf(w, `{"id":%s,"author":{"id":1,"username":%q},"noteable_type":"MergeRequest","noteable_iid":5,"project_id":8,"body":%q,"created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`, id, author, command)
 		case path == "8/merge_requests/5/discussions":
-			fmt.Fprint(w, `[{"notes":[{"id":19,"type":"DiffNote","resolvable":true,"author":{"username":"bob"},"position":{"new_path":"pkg/auth.go","new_line":17},"body":"validate input"},{"id":20,"internal":true,"body":"hidden"}]},
+			fmt.Fprint(w, `[{"notes":[{"id":16,"author":{"id":1,"username":"alice"},"body":"manual suggestion"},
+				{"id":17,"author":{"id":1,"username":"alice"},"body":"hidden\n\n<!-- abiline:status -->"},
+				{"id":18,"author":{"id":1,"username":"alice"},"body":"hidden\n\n<!-- abiline:execution:exec_one -->"}]},
+				{"notes":[{"id":19,"type":"DiffNote","resolvable":true,"author":{"username":"bob"},"position":{"new_path":"pkg/auth.go","new_line":17},"body":"validate input"},{"id":20,"internal":true,"body":"hidden"}]},
 				{"notes":[{"id":21,"resolved":true,"body":"hidden"},{"id":22,"body":"hidden"}]},
 				{"notes":[{"id":40,"body":"hidden"}]},{"notes":[{"id":41,"body":"hidden"}]}]`)
 		case path == "8/merge_requests/5/diffs":
@@ -439,8 +539,8 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 	calls.Store(0)
 	first := send(open, 202)
 	t.Logf("opening command: %d GitLab requests", calls.Load())
-	if n := calls.Load(); n > 6 {
-		t.Errorf("opening command used %d GitLab requests", n)
+	if profiles.Load() != 1 || calls.Load()-profiles.Load() > 6 {
+		t.Errorf("opening command used %d GitLab requests including %d profile lookups", calls.Load(), profiles.Load())
 	}
 	claim, err := s.claim(ctx)
 	if err != nil {
@@ -482,6 +582,10 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 		t.Fatal("no MR status reply")
 	}
 	calls.Store(0)
+	send(strings.Replace(note, "40", "777", 1), 204)
+	if calls.Load() != 0 {
+		t.Fatal("stored status reply required another GitLab request")
+	}
 	send(note, 202)
 	t.Logf("MR follow-up: %d GitLab requests", calls.Load())
 	if n := calls.Load(); n > 12 {
@@ -496,7 +600,7 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	prompt, err := s.renderPrompt(row)
-	if err != nil || !strings.Contains(prompt, "validate input") || !strings.Contains(prompt, "pkg/auth.go:17") || !strings.Contains(prompt, "pkg/other.go") || strings.Contains(prompt, "hidden") {
+	if err != nil || !strings.Contains(prompt, "manual suggestion") || !strings.Contains(prompt, "validate input") || !strings.Contains(prompt, "pkg/auth.go:17") || !strings.Contains(prompt, "pkg/other.go") || strings.Contains(prompt, "hidden") {
 		t.Fatalf("context: %q, %v", prompt, err)
 	}
 	if err := s.execute(ctx, follow.ID); err != nil {
@@ -532,6 +636,9 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 	if err != nil || task.Lifecycle != "finalized" {
 		t.Fatalf("merge did not finalize: %s %v", task.Lifecycle, err)
 	}
+	if profiles.Load() != 1 {
+		t.Fatalf("expected one profile lookup for alice, got %d", profiles.Load())
+	}
 }
 
 func TestIntegrationGitLabExistingMR(t *testing.T) {
@@ -544,8 +651,8 @@ func TestIntegrationGitLabExistingMR(t *testing.T) {
 	fixture.cfg.GitLab = gitLabTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		switch path := strings.TrimPrefix(r.URL.Path, "/api/v4/"); path {
-		case "user":
-			fmt.Fprint(w, `{"id":99}`)
+		case "users/1":
+			fmt.Fprint(w, `{"id":1,"username":"alice","bot":false}`)
 		case "projects/7":
 			fmt.Fprint(w, `{"id":7,"path_with_namespace":"team/sub/code","namespace":{"kind":"group"},"default_branch":"main","permissions":{"project_access":{"access_level":30}}}`)
 		case "projects/7/repository/branches/topic":

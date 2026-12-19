@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -39,7 +40,7 @@ type githubHost struct {
 	github, feedback, reactions *github.Client
 	logger                      *slog.Logger
 	cfg                         *Config
-	commentAuthorID             atomic.Int64
+	tokenOwnerID                atomic.Int64
 }
 
 func newGitHubHost(cfg *Config, logger *slog.Logger, options ...github.ClientOptionsFunc) (*githubHost, error) {
@@ -97,11 +98,13 @@ func (s *githubHost) issue(ctx context.Context, repository string, number int) (
 		return issueInfo{}, reject(errNotFound, "GitHub did not return the requested issue")
 	}
 	return issueInfo{
-		state:  issue.GetState(),
-		id:     issue.GetID(),
-		author: issue.GetUser().GetLogin(),
-		body:   issue.GetBody(),
-		title:  issue.GetTitle(),
+		state:    issue.GetState(),
+		id:       issue.GetID(),
+		authorID: issue.GetUser().GetID(),
+		author:   issue.GetUser().GetLogin(),
+		bot:      strings.EqualFold(issue.GetUser().GetType(), "Bot"),
+		body:     issue.GetBody(),
+		title:    issue.GetTitle(),
 	}, nil
 }
 
@@ -117,10 +120,14 @@ func (s *githubHost) comment(ctx context.Context, t common.Target, id int64) (co
 	if comment.GetID() != id || !strings.EqualFold(comment.GetIssueURL(), wantURL) {
 		return commentInfo{}, reject(errInvalidRequest, "triggering comment does not belong to the requested target")
 	}
+	if strings.EqualFold(comment.GetUser().GetType(), "Bot") {
+		return commentInfo{}, errAutomatedEvent
+	}
 	return commentInfo{
-		body:   comment.GetBody(),
-		at:     comment.GetCreatedAt().Time,
-		author: comment.GetUser().GetLogin(),
+		authorID: comment.GetUser().GetID(),
+		body:     comment.GetBody(),
+		at:       comment.GetCreatedAt().Time,
+		author:   comment.GetUser().GetLogin(),
 	}, nil
 }
 
@@ -332,33 +339,48 @@ func (s *githubHost) reactToReview(ctx context.Context, nodeID string) error {
 	return nil
 }
 
-func (s *githubHost) postComment(ctx context.Context, t common.Target, body string) (int64, error) {
+func githubPostedComment(comment *github.IssueComment, fallback string) postedComment {
+	return postedComment{
+		id:        comment.GetID(),
+		body:      cmp.Or(comment.GetBody(), fallback),
+		createdAt: comment.GetCreatedAt().Time,
+	}
+}
+
+func (s *githubHost) postComment(ctx context.Context, t common.Target, body string) (postedComment, error) {
 	owner, repo, _ := strings.Cut(t.Repository, "/")
 	comment, _, err := s.feedback.Issues.CreateComment(ctx, owner, repo, t.Number, github.IssueCommentRequest{
 		Body: body,
 	})
-	return comment.GetID(), err
+	return githubPostedComment(comment, body), err
 }
 
 func (s *githubHost) pullLink(repository string, number int64) string {
 	return fmt.Sprintf("Pull request: https://github.com/%s/pull/%d", repository, number)
 }
 
-func (s *githubHost) findResultComment(ctx context.Context, t common.Target, marker string, startedAt sql.NullInt64) (int64, error) {
-	owner, repo, _ := strings.Cut(t.Repository, "/")
-	number := t.Number
-	authorID := s.commentAuthorID.Load()
-	if authorID == 0 {
-		user, _, err := s.feedback.Users.Get(ctx, "")
-		if err != nil {
-			return 0, err
-		}
-		authorID = user.GetID()
-		if authorID <= 0 {
-			return 0, errInvalidCommentResponse
-		}
-		s.commentAuthorID.Store(authorID)
+func (s *githubHost) currentUserID(ctx context.Context) (int64, error) {
+	if id := s.tokenOwnerID.Load(); id != 0 {
+		return id, nil
 	}
+	user, _, err := s.feedback.Users.Get(ctx, "")
+	if err != nil {
+		return 0, err
+	}
+	id := user.GetID()
+	if id <= 0 {
+		return 0, errInvalidCommentResponse
+	}
+	s.tokenOwnerID.Store(id)
+	return id, nil
+}
+
+func (s *githubHost) findResultComment(ctx context.Context, t common.Target, marker string, startedAt sql.NullInt64) (postedComment, error) {
+	authorID, err := s.currentUserID(ctx)
+	if err != nil {
+		return postedComment{}, err
+	}
+	owner, repo, _ := strings.Cut(t.Repository, "/")
 	options := &github.IssueListCommentsOptions{
 		ListOptions: github.ListOptions{PerPage: 100},
 	}
@@ -367,21 +389,21 @@ func (s *githubHost) findResultComment(ctx context.Context, t common.Target, mar
 		options.Since = &since
 	}
 	for {
-		comments, response, err := s.feedback.Issues.ListComments(ctx, owner, repo, number, options)
+		comments, response, err := s.feedback.Issues.ListComments(ctx, owner, repo, t.Number, options)
 		if err != nil {
-			return 0, err
+			return postedComment{}, err
 		}
 		for _, comment := range comments {
 			if comment.GetID() > 0 && comment.GetUser().GetID() == authorID &&
-				strings.HasSuffix(strings.TrimSpace(comment.GetBody()), marker) {
-				return comment.GetID(), nil
+				common.CommentMarker(comment.GetBody()) == marker {
+				return githubPostedComment(comment, ""), nil
 			}
 		}
 		if response.NextPage == 0 {
-			return 0, nil
+			return postedComment{}, nil
 		}
 		if response.NextPage <= options.Page {
-			return 0, errGitHub
+			return postedComment{}, errGitHub
 		}
 		options.Page = response.NextPage
 	}
