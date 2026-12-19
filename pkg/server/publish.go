@@ -514,7 +514,7 @@ func (s *Service) recordPublishedHead(ctx context.Context, taskID, head string) 
 func (s *Service) createDraftPR(ctx context.Context, task db.Task) (*pullRequest, error) {
 	issue := fmt.Sprintf("%s#%d", task.OriginRepository, task.OriginNumber)
 	s.logger.DebugContext(ctx, "creating draft pull request", "branch", task.Branch, "base_branch", task.BaseBranch)
-	pull, err := s.createDraft(ctx, task, "Implement "+issue, "Refs "+issue+"\n\n"+publicationMarker(task.ID))
+	pull, err := s.createDraft(ctx, task, "Implement "+issue, "Closes "+issue+"\n\n"+publicationMarker(task.ID))
 	if !errors.Is(err, errDraftRejected) {
 		return pull, err
 	}

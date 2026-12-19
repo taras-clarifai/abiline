@@ -414,7 +414,8 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 			fmt.Fprintf(w, `{"name":"main","protected":true,"commit":{"id":%q}}`, base)
 		case path == "8/merge_requests" && r.Method == "POST":
 			var body map[string]string
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !strings.HasPrefix(body["title"], "Draft: ") || !strings.Contains(body["description"], "team/issues/tracker#5") {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !strings.HasPrefix(body["title"], "Draft: ") ||
+				!strings.HasPrefix(body["description"], "Closes team/issues/tracker#5\n") {
 				t.Errorf("draft: %v, %v", body, err)
 			}
 			creates.Add(1)

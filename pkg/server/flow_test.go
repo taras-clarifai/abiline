@@ -1059,6 +1059,9 @@ func testDraftPublication(t *testing.T, mode string) {
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || !request.Draft {
 				t.Error("expected draft creation")
 			}
+			if !strings.HasPrefix(request.Body, "Closes owner/tracker#42\n") {
+				t.Errorf("draft should close the original issue: %q", request.Body)
+			}
 			sha, err := exec.Command("git", "-C", remote, "rev-parse", "refs/heads/"+request.Head).Output()
 			if err != nil {
 				t.Error(err)

@@ -46,7 +46,7 @@ You can also start on an existing PR or MR. Use a writable, unprotected branch i
 
 ### If the linked PR or MR is closed
 
-For a task started on an issue, reopen the linked PR or MR before requesting more work. If Abiline can't find it, check the server token's access. If it was merged or deleted and you can't reopen it, post `@abi task-finish` on the original issue and start a new issue.
+If the original issue is still open, reopen the linked PR or MR before requesting more work. If Abiline can't find it, check the server token's access. If it was merged or deleted and you can't reopen it, post `@abi task-finish` on the original issue and start a new issue.
 
 If the PR or MR closes after Abiline prepares a commit but before it pushes, Abiline saves the commit in the task workspace. After reopening, post a new work comment and include the `refs/abiline/unpublished/...` reference from the result to ask Abiline to reapply those changes.
 
@@ -66,7 +66,7 @@ Both `task-stop` and `task-restart` stop OpenCode if it is running. They cannot 
 
 Automatic cleanup follows the thread where the task started:
 
-- **Started on an issue:** Closing the issue ends the task. Closing, merging or deleting a linked PR or MR leaves the task open. Follow-up work still requires the linked PR or MR to be open.
+- **Started on an issue:** Closing the issue ends the task. Abiline adds a line like `Closes owner/tracker#42` to the draft PR or MR description, even when the code is in another repository. By default, GitHub or GitLab closes the issue when you merge into the code repository's default branch. If the issue stays open, the task stays open.
 - **Started on a PR or MR:** Closing or merging that PR or MR ends the task.
 
 All tasks also end after the idle timeout (48 hours by default). Check `task-status` for `finalized`. Start a new issue for more work.
