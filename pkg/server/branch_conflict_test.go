@@ -65,11 +65,12 @@ func executeNext(t *testing.T, s *Service, want string) db.GetExecutionByIDRow {
 }
 
 func TestIntegrationExistingIssueBranch(t *testing.T) {
-	for _, mode := range []string{"unknown branch", "pushed before draft", "replaced before draft", "deleted before draft",
+	for _, mode := range []string{"unknown branch", "pushed before draft", "resumed before draft", "replaced before draft", "replaced after cleanup", "deleted before draft",
 		"unrelated PR", "collision during run", "collision with PR", "deleted during run", "branch API unavailable"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			var branchHead atomic.Value
+			var branchChecks atomic.Int32
 			s := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
 				switch {
 				case r.URL.Path == "/repos/owner/backend/pulls" && r.Method == http.MethodGet:
@@ -82,6 +83,7 @@ func TestIntegrationExistingIssueBranch(t *testing.T) {
 					w.WriteHeader(http.StatusUnprocessableEntity)
 					fmt.Fprint(w, `{"message":"Draft unavailable"}`)
 				case strings.HasPrefix(r.URL.Path, "/repos/owner/backend/branches/"):
+					branchChecks.Add(1)
 					if branchHead.Load() == "" {
 						http.NotFound(w, r)
 						return true
@@ -119,7 +121,11 @@ func TestIntegrationExistingIssueBranch(t *testing.T) {
 			if err != nil || task.PullNumber.Valid || task.PublishedSha != first.CandidateSha {
 				t.Fatalf("expected a pushed branch without a PR, got %q %v", task.PublishedSha, err)
 			}
-			if mode == "replaced before draft" {
+			if mode == "resumed before draft" || mode == "replaced after cleanup" {
+				expireForCleanup(t, s)
+				cleanTasks(t, s)
+			}
+			if mode == "replaced before draft" || mode == "replaced after cleanup" {
 				fixtureGit(t, remote, "branch", "-f", branch, "main")
 			}
 			head := advanceIssueBranch(t, s, task)
@@ -128,6 +134,7 @@ func TestIntegrationExistingIssueBranch(t *testing.T) {
 			}
 			branchHead.Store(head)
 			queueFollowup(t, s, id, "103")
+			branchChecks.Store(0)
 			setAgentScript(t, s, `test "$(cat README)" = external
 echo followup >> README`)
 			if mode == "deleted during run" || mode == "branch API unavailable" {
@@ -163,9 +170,16 @@ echo followup >> README`)
 				executeNext(t, s, "succeeded")
 				return
 			}
-			if mode != "pushed before draft" {
+			if mode != "pushed before draft" && mode != "resumed before draft" {
 				executeNext(t, s, "failed")
-				if changed, err := s.workspace(task).HasChanges(ctx); err != nil || changed {
+				if mode == "replaced after cleanup" {
+					if _, err := os.Lstat(s.workspace(task).Path); !os.IsNotExist(err) {
+						t.Fatalf("installed a replacement branch: %v", err)
+					}
+					if got, err := s.workspace(task).RemoteHead(ctx, ""); err != nil || got != head {
+						t.Fatalf("changed remote branch: %q, %v", got, err)
+					}
+				} else if changed, err := s.workspace(task).HasChanges(ctx); err != nil || changed {
 					t.Fatalf("adopted a replacement branch: %v %v", changed, err)
 				}
 				stored, err := s.store.GetTaskByID(ctx, id)
@@ -182,6 +196,9 @@ echo followup >> README`)
 				return
 			}
 			next := executeNext(t, s, "publishing")
+			if got := branchChecks.Load(); got != 1 {
+				t.Fatalf("checked branch protection %d times, want once", got)
+			}
 			if err := s.publishPending(ctx, time.Now().Unix()); err != nil {
 				t.Fatal(err)
 			}
@@ -556,9 +573,8 @@ func TestIntegrationControlAfterExternalPush(t *testing.T) {
 	for _, command := range []string{"finish", "restart"} {
 		t.Run(command, func(t *testing.T) {
 			ctx := t.Context()
-			var reply atomic.Value
 			s, draft := publishedDraftFixture(t, controlComment("105", "@abi Follow up"), controlComment("103", "@abi task-finish"),
-				controlComment("104", "@abi task-restart Use pagination"), captureControlReply(t, &reply))
+				controlComment("104", "@abi task-restart Use pagination"))
 			task := *draft.Load()
 			queueFollowup(t, s, task.ID, "105")
 			claim, done := startQueuedRun(t, s, "echo partial > README")
@@ -576,14 +592,19 @@ func TestIntegrationControlAfterExternalPush(t *testing.T) {
 				control(finishRequest)
 				checkStopped(t, s, claim, done)
 				control(restart)
+				reopenFixture(t, s)
 				if _, err := s.claim(ctx); !errors.Is(err, sql.ErrNoRows) {
-					t.Fatalf("restart after finish: %v", err)
+					t.Fatalf("restart ran before cleanup: %v", err)
 				}
-				if got := post(s.routes(), "/tasks/init", "key", initIssue); got.Code != http.StatusConflict || !strings.Contains(got.Body.String(), "task-finish") {
-					t.Fatalf("work after finish: %d %s", got.Code, got.Body)
-				}
-				if text, _ := reply.Load().(string); !strings.Contains(text, "finished") {
-					t.Fatalf("missing explanation for ignored restart: %q", text)
+				cleanTasks(t, s)
+				setAgentScript(t, s, `test "$(cat README)" = external
+test -z "$(git stash list)"`)
+				next := executeNext(t, s, "succeeded")
+				resumed, err := s.store.GetTaskByID(ctx, next.TaskID)
+				if err != nil || resumed.ID != task.ID || resumed.SessionID == task.SessionID ||
+					resumed.PublishedSha != updated.PublishedSha || resumed.PullNumber.Int64 != 12 {
+					t.Fatalf("restart after finish: task %s session %s head %s PR %v (%v)",
+						resumed.ID, resumed.SessionID, resumed.PublishedSha, resumed.PullNumber, err)
 				}
 			} else {
 				control(restart)

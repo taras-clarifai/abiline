@@ -35,7 +35,7 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
 FROM tasks WHERE source_repository = ? AND pull_number = ?;
 
 -- name: CompleteInitialization :exec
-UPDATE tasks SET initialized_at = unixepoch(), expires_at = ?
+UPDATE tasks SET initialized_at = unixepoch(), initial_event_type = ?, initial_event_id = ?
 WHERE id = ? AND initialized_at IS NULL;
 
 -- name: ReleaseIgnoredReservation :exec
@@ -55,28 +55,34 @@ AND NOT EXISTS (
 ORDER BY expires_at, id LIMIT 32;
 
 -- name: RequestFinalization :execrows
-UPDATE tasks SET lifecycle = 'finalizing', finalization_reason = sqlc.arg(reason)
-WHERE tasks.id = sqlc.arg(id) AND lifecycle = 'open'
+UPDATE tasks SET lifecycle = 'finalizing', finalization_reason = coalesce(finalization_reason, sqlc.arg(reason))
+WHERE tasks.id = sqlc.arg(id)
 AND (sqlc.narg(expired_before) IS NULL OR (
     expires_at <= sqlc.narg(expired_before)
     AND NOT EXISTS (
         SELECT 1 FROM executions WHERE task_id = tasks.id AND status IN ('preparing', 'running', 'publishing', 'reconciling')
     )
+))
+AND (lifecycle = 'open' OR (
+    lifecycle = 'finalizing' AND sqlc.narg(expired_before) IS NULL
+    AND EXISTS (SELECT 1 FROM executions WHERE task_id = tasks.id AND status = 'queued')
 ));
 
 -- name: RequireWorkspaceCleanup :exec
 UPDATE tasks SET workspace_cleanup = 1 WHERE id = ?;
 
+-- A claimed execution may have installed the checkout before recording its session.
 -- name: FinalizeIdleTask :exec
 UPDATE tasks SET lifecycle = 'finalized', setup_environment = NULL
 WHERE tasks.id = ? AND tasks.lifecycle = 'finalizing'
+AND session_id = '' AND cleanup_running = 0
 AND (initialized_at IS NULL OR (NOT workspace_cleanup AND (NOT tag_cleanup OR (tag_setup AND after_create_state = 'pending'))))
 AND NOT EXISTS (
-    SELECT 1 FROM executions WHERE task_id = tasks.id AND status IN ('preparing', 'running', 'publishing', 'reconciling')
+    SELECT 1 FROM executions WHERE task_id = tasks.id AND (status <> 'cancelled' OR boot_id <> '')
 );
 
 -- name: ListPendingCleanup :many
-SELECT id, setup_environment, cleanup_attempts, tag, tag_cleanup, tag_setup, after_create_state, workspace_cleanup,
+SELECT id, setup_environment, cleanup_attempts, tag, tag_cleanup, tag_setup, after_create_state, workspace_cleanup, finalization_reason,
        origin_repository, origin_type, origin_number, source_repository, pull_number
 FROM tasks
 WHERE lifecycle = 'finalizing' AND initialized_at IS NOT NULL AND cleanup_running = 0 AND cleanup_after <= ?
@@ -96,11 +102,24 @@ WHERE id = ? AND lifecycle = 'finalizing';
 
 -- name: CompleteCleanup :exec
 UPDATE tasks SET setup_environment = NULL, cleanup_running = 0, cleanup_boot_id = NULL,
-    cleanup_systemd_invocation = '', lifecycle = 'finalized'
+    cleanup_systemd_invocation = '', lifecycle = 'finalized', workspace_cleanup = 0,
+    session_id = '', expected_sha = published_sha, after_create_state = 'pending', hook_in_progress = 0
 WHERE id = ? AND lifecycle = 'finalizing' AND cleanup_running = 1;
+
+-- name: ResumeQueuedTask :execrows
+UPDATE OR IGNORE tasks SET
+    lifecycle = CASE WHEN sqlc.narg(finalization_reason) IS NULL THEN 'open' ELSE 'finalizing' END,
+    finalization_reason = sqlc.narg(finalization_reason),
+    expires_at = sqlc.arg(expires_at), cleanup_attempts = 0, cleanup_after = 0
+WHERE tasks.id = sqlc.arg(id) AND lifecycle = 'finalized'
+AND EXISTS (SELECT 1 FROM executions WHERE task_id = tasks.id AND status = 'queued');
 
 -- name: RecordWorkspace :exec
 UPDATE tasks SET branch = ?, session_id = ?, expected_sha = ? WHERE id = ?;
+
+-- name: ReplaceClosedIssueBranch :execrows
+UPDATE tasks SET branch = ?, pull_number = NULL, published_sha = '', expected_sha = ''
+WHERE id = ? AND origin_type = 'issue' AND pull_number = ? AND session_id = '' AND lifecycle = 'open';
 
 -- name: RecordWorkspaceHead :exec
 UPDATE tasks SET expected_sha = ? WHERE id = ?;

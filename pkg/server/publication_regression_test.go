@@ -131,6 +131,41 @@ func TestIntegrationLinkedPullMissingBeforePush(t *testing.T) {
 	testUnavailablePullBeforePush(t, http.StatusNotFound, "failed", "access")
 }
 
+func TestIntegrationResumeIssueAfterMerge(t *testing.T) {
+	var merged atomic.Pointer[db.Task]
+	s, draft := publishedDraftFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+		task := merged.Load()
+		if task == nil || r.URL.Path != "/repos/owner/backend/pulls/12" {
+			return false
+		}
+		fmt.Fprintf(w, `{"number":12,"state":"closed","merged":true,
+			"base":{"ref":"main","repo":{"full_name":"owner/backend"}},
+			"head":{"ref":%q,"sha":%q,"repo":{"full_name":"owner/backend"}}}`, task.Branch, task.PublishedSha)
+		return true
+	})
+	original := draft.Load()
+	merged.Store(original)
+	fixtureGit(t, s.remoteURL(""), "merge", "--ff-only", original.Branch)
+	fixtureGit(t, s.remoteURL(""), "branch", "-d", original.Branch)
+	if err := s.requestFinalization(t.Context(), original.ID, issueClosed, sql.NullInt64{}); err != nil {
+		t.Fatal(err)
+	}
+	cleanTasks(t, s)
+	queueFollowup(t, s, original.ID, "103")
+	setAgentScript(t, s, `test "$(cat README)" = changed
+echo followup >> README`)
+	next := executeNext(t, s, "publishing")
+	task, err := s.store.GetTaskByID(t.Context(), next.TaskID)
+	if err != nil || task.ID != original.ID || task.Branch == original.Branch || task.PullNumber.Valid ||
+		task.PublishedSha != "" || task.ExpectedSha != original.PublishedSha {
+		t.Fatalf("new issue branch: %q, PR %v, base %s (%v)", task.Branch, task.PullNumber, task.ExpectedSha, err)
+	}
+	pending, err := s.store.ListPendingComments(t.Context(), time.Now().Unix())
+	if err != nil || len(pending) != 1 || pending[0].PullNumber.Int64 != 12 {
+		t.Fatalf("original result lost its PR link: %d pending (%v)", len(pending), err)
+	}
+}
+
 func testUnavailablePullBeforePush(t *testing.T, status int, outcome, hint string) {
 	var unavailable atomic.Pointer[db.Task]
 	service, draft := publishedDraftFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
@@ -178,7 +213,7 @@ func testUnavailablePullBeforePush(t *testing.T, status int, outcome, hint strin
 		"event":{"type":"issue_comment","id":"104"},"message":"Follow up"}`)
 	body := got.Body.String()
 	if got.Code != status || !strings.Contains(body, hint) ||
-		!strings.Contains(body, "@abi task-finish") || !strings.Contains(body, "new issue") {
+		status == http.StatusConflict && (!strings.Contains(body, "@abi task-finish") || !strings.Contains(body, "new branch")) {
 		t.Errorf("issue follow-up without an open PR: %d %s", got.Code, body)
 	}
 

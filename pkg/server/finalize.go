@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io/fs"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -14,10 +17,13 @@ import (
 )
 
 const (
-	lifecycleOpen = "open"
-	issueClosed   = "issue_closed"
-	pullClosed    = "pr_closed"
-	expired       = "expired"
+	lifecycleOpen       = "open"
+	lifecycleFinalizing = "finalizing"
+	lifecycleFinalized  = "finalized"
+	issueClosed         = "issue_closed"
+	pullClosed          = "pr_closed"
+	expired             = "expired"
+	legacyWorkspace     = "legacy_workspace"
 )
 
 func (s *Service) finalizeTask(w http.ResponseWriter, r *http.Request) {
@@ -57,7 +63,15 @@ func (s *Service) finalize(w http.ResponseWriter, r *http.Request, request commo
 		return
 	}
 	s.logger.DebugContext(ctx, "checking task for finalization", "reason", request.Reason, "lifecycle", task.Lifecycle)
-	if task.Lifecycle == lifecycleOpen {
+	verify := task.Lifecycle == lifecycleOpen
+	if task.Lifecycle == lifecycleFinalizing {
+		verify, err = s.store.TaskHasQueuedExecution(ctx, task.ID)
+		if err != nil {
+			s.respondError(w, r, err)
+			return
+		}
+	}
+	if verify {
 		if err := s.verifyClosed(ctx, t); err != nil {
 			s.respondError(w, r, err)
 			return
@@ -127,24 +141,28 @@ func (s *Service) expiry() sql.NullInt64 {
 	}
 }
 
-func (s *Service) checkTaskAdmission(ctx context.Context, q *db.Queries, task db.Task) error {
-	if task.Lifecycle != lifecycleOpen {
-		if task.FinalizationReason.String == common.ControlFinish {
-			return reject(errConflict, "task-finish ended this task; start a new issue for further work")
-		}
-		return reject(errConflict, "task is finalizing or already finalized")
+func pastExpiry(task db.Task) bool {
+	return task.Lifecycle == lifecycleOpen && task.ExpiresAt.Valid && task.ExpiresAt.Int64 <= time.Now().Unix()
+}
+
+// Older controllers could leave a partial checkout before recording a session.
+func (s *Service) hasLegacyWorkspace(task db.Task) (bool, error) {
+	if task.SessionID != "" {
+		return true, nil
 	}
-	if task.ExpiresAt.Valid && task.ExpiresAt.Int64 <= time.Now().Unix() {
-		active, err := q.TaskHasActiveExecution(ctx, task.ID)
-		if err != nil {
-			return err
+	for _, root := range []string{s.cfg.WorktreesPath, s.cfg.RepositoriesPath} {
+		if root == "" {
+			continue
 		}
-		if !active {
-			return reject(errConflict, "task expired due to inactivity")
+		_, err := os.Lstat(filepath.Join(root, task.ID))
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return false, err
 		}
 	}
-	_, err := s.cfg.taskTag(task.Tag, task.SourceRepository)
-	return err
+	return false, nil
 }
 
 func (s *Service) expireTasks(ctx context.Context, now int64) error {
@@ -273,25 +291,78 @@ func (s *Service) cleanupAttempt(ctx context.Context, task db.ListPendingCleanup
 	err = s.cleanup(ctx, task)
 	record, cancel := recordContext(ctx)
 	defer cancel()
-	switch {
-	case err == nil:
-		if err := s.store.CompleteCleanup(record, task.ID); err != nil {
-			return err
-		}
-		s.logger.InfoContext(ctx, "task cleanup completed")
-		return nil
-	case errors.Is(err, runner.ErrProcessActive):
+	if errors.Is(err, runner.ErrProcessActive) {
 		s.logError(ctx, "cleanup requires operator reconciliation", err)
 		return err
-	default:
+	}
+	if err != nil {
 		if ctx.Err() == nil {
 			s.logError(ctx, "will retry task cleanup", err, "attempt", task.CleanupAttempts+1)
 		}
 		return s.store.RetryCleanup(record, task.ID)
 	}
+
+	err = s.store.Transaction(record, func(q *db.Queries) error {
+		if err := q.CompleteCleanup(record, task.ID); err != nil {
+			return err
+		}
+		_, err := q.ResumeQueuedTask(record, db.ResumeQueuedTaskParams{
+			ID:        task.ID,
+			ExpiresAt: s.expiry(),
+		})
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	s.logger.InfoContext(ctx, "task cleanup completed")
+	s.notifyWorker()
+	return nil
 }
 
 func (s *Service) cleanup(ctx context.Context, task db.ListPendingCleanupRow) error {
+	if !common.ValidateTaskID(task.ID) {
+		return runner.ErrWorkspaceIdentity
+	}
+	if task.FinalizationReason.String != legacyWorkspace {
+		if err := s.cleanupCommands(ctx, task); err != nil {
+			return err
+		}
+	}
+	for _, root := range []string{s.cfg.WorktreesPath, s.cfg.RepositoriesPath} {
+		if root == "" {
+			continue
+		}
+		if err := removeTaskDirectory(root, task.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func removeTaskDirectory(parent, id string) error {
+	path := filepath.Join(parent, id)
+	if err := os.RemoveAll(path); !errors.Is(err, os.ErrPermission) {
+		return err
+	}
+	// Build caches may contain read-only directories. WalkDir skips symlinks.
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := fs.WalkDir(root.FS(), id, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || !entry.IsDir() {
+			return err
+		}
+		return root.Chmod(name, 0700)
+	}); err != nil {
+		return err
+	}
+	return root.RemoveAll(id)
+}
+
+func (s *Service) cleanupCommands(ctx context.Context, task db.ListPendingCleanupRow) error {
 	var workspaceErr error
 	if task.WorkspaceCleanup {
 		workspaceErr = s.runCleanup(ctx, s.cfg.Workspace.CleanupCommand, task.ID, nil)

@@ -62,6 +62,7 @@ type Execution struct {
 	PublishBootID     sql.NullString
 	PublicationWrite  string
 	SystemdInvocation string
+	ResultPullNumber  sql.NullInt64
 }
 
 type GeneratedComment struct {

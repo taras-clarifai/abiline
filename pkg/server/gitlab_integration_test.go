@@ -729,13 +729,22 @@ func testGitLabExistingMR(t *testing.T, ending string) {
 		if got := post(handler, "/events", "key", closure); got.Code != http.StatusAccepted {
 			t.Fatalf("MR closure: %d %s", got.Code, got.Body)
 		}
+		cleanTasks(t, fixture)
 		task, err := fixture.store.GetTaskByID(t.Context(), execution.TaskID)
 		if err != nil || task.Lifecycle != "finalized" || task.FinalizationReason.String != pullClosed {
 			t.Fatalf("MR task after closure: %q, %v, %v", task.Lifecycle, task.FinalizationReason, err)
 		}
+		if ending == "closed" {
+			state.Store("opened")
+			send(7, 202)
+			if resumed := executeNext(t, fixture, "succeeded"); resumed.TaskID != task.ID {
+				t.Fatalf("reopened MR changed task ID: %s", resumed.TaskID)
+			}
+		}
 		return
 	}
 	send(2, 204)
+	cleanTasks(t, fixture)
 	send(2, 204)
 	send(4, 204)
 	send(5, 204)

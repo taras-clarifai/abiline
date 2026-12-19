@@ -487,10 +487,23 @@ func TestIntegrationFinalizeIssue(t *testing.T) {
 	if replayed.Code != 202 || replayed.Body.String() != reply.Body.String() {
 		t.Fatalf("receipt changed after closure: %d %s", replayed.Code, replayed.Body)
 	}
-	closed.Store(false)
-	response = post(handler, "/tasks", "key", strings.Replace(body, `"100"`, `"104"`, 1))
+	next := strings.Replace(body, `"100"`, `"104"`, 1)
+	response = post(handler, "/tasks", "key", next)
 	if response.Code != 409 {
-		t.Fatalf("finalized task accepted new work: %d %s", response.Code, response.Body)
+		t.Fatalf("closed issue accepted new work: %d %s", response.Code, response.Body)
+	}
+	closed.Store(false)
+	if got := reserveFixture(t, handler); got != id {
+		t.Fatalf("reopened issue reserved a different task: %s", got)
+	}
+	task, err := store.GetTaskByID(t.Context(), id)
+	if err != nil || task.Lifecycle != "finalized" {
+		t.Fatalf("replay or reservation reopened task: %s %v", task.Lifecycle, err)
+	}
+	queueFollowup(t, service, id, "104")
+	task, err = store.GetTaskByID(t.Context(), id)
+	if err != nil || task.Lifecycle != lifecycleOpen || task.FinalizationReason.Valid {
+		t.Fatalf("reopened task: %s %v %v", task.Lifecycle, task.FinalizationReason, err)
 	}
 }
 
@@ -505,9 +518,14 @@ func TestIntegrationExpireReservation(t *testing.T) {
 	if err != nil || task.Lifecycle != "finalized" || task.InitializedAt.Valid {
 		t.Fatalf("unsubmitted reservation was not finalized: %q, %v", task.Lifecycle, err)
 	}
-	response := post(handler, "/tasks/init", "key", initIssue)
-	if response.Code != 409 {
-		t.Fatalf("expired task granted a second reservation: %d %s", response.Code, response.Body)
+	response := post(handler, "/tasks/init", "key", strings.Replace(initIssue, `"100"`, `"103"`, 1))
+	if response.Code != 200 || !strings.Contains(response.Body.String(), id) {
+		t.Fatalf("expired reservation: %d %s", response.Code, response.Body)
+	}
+	queueFollowup(t, service, id, "103")
+	task, err = store.GetTaskByID(t.Context(), id)
+	if err != nil || !task.InitializedAt.Valid || task.Lifecycle != lifecycleOpen {
+		t.Fatalf("expired reservation did not resume: %q, %v", task.Lifecycle, err)
 	}
 }
 
@@ -774,21 +792,22 @@ func TestIntegrationPrepareIssueWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	workspace, task, err := service.prepare(ctx, execution.TaskID)
+	created, task, err := service.prepare(ctx, execution.TaskID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if task.ID != id || execution.EventID != "100" || !strings.HasPrefix(task.SessionID, "ses_") {
+	if !created || task.ID != id || execution.EventID != "100" || !strings.HasPrefix(task.SessionID, "ses_") {
 		t.Fatalf("wrong execution or workspace state: %s %s %s", task.ID, execution.EventID, task.SessionID)
 	}
+	workspace := service.workspace(task)
 	if content, err := os.ReadFile(filepath.Join(workspace.Path, "README")); err != nil || string(content) != "base\n" {
 		t.Fatalf("worktree did not check out verified base: %q, %v", content, err)
 	}
 	if _, err := service.claim(ctx); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("same task got concurrent work: %v", err)
 	}
-	reused, sameTask, err := service.prepare(ctx, execution.TaskID)
-	if err != nil || reused.Path != workspace.Path || task.SessionID != sameTask.SessionID {
+	created, sameTask, err := service.prepare(ctx, execution.TaskID)
+	if err != nil || created || service.workspace(sameTask).Path != workspace.Path || task.SessionID != sameTask.SessionID {
 		t.Fatalf("worktree or session was not reused: %v", err)
 	}
 	service.cfg.Workspace.GitCommand = []string{"/usr/bin/env", "/bin/false"}
@@ -833,10 +852,11 @@ func TestIntegrationWorkspaceSubmodules(t *testing.T) {
 				}
 				allowFixtureSubmodules(t)
 			}
-			workspace, _, err := service.prepare(t.Context(), id)
+			_, task, err := service.prepare(t.Context(), id)
 			if err != nil {
 				t.Fatal(err)
 			}
+			workspace := service.workspace(task)
 			for _, name := range []string{"dep/README", "dep/dep/README"} {
 				data, err := os.ReadFile(filepath.Join(workspace.Path, name))
 				if enabled && (err != nil || string(data) != "base\n") || !enabled && !os.IsNotExist(err) {
@@ -1381,6 +1401,7 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 	if got := post(handler, "/tasks/finalize", "key", closure); got.Code != http.StatusAccepted {
 		t.Fatalf("PR closure: %d %s", got.Code, got.Body)
 	}
+	cleanTasks(t, service)
 	task, err = service.store.GetTaskByID(ctx, task.ID)
 	if err != nil || task.Lifecycle != "finalized" || task.FinalizationReason.String != pullClosed {
 		t.Fatalf("PR task after closure: %q, %v, %v", task.Lifecycle, task.FinalizationReason, err)

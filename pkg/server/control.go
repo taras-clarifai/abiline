@@ -76,16 +76,19 @@ func (s *Service) applyControl(ctx context.Context, request common.ControlReques
 		return nil
 	}
 	if !interruption.applied && request.Command != common.ControlStatus {
-		status = ignoredControl(request.Command, task, interruption.superseded)
+		status = interruption.ignoredReason(request.Command, task)
 	}
 	s.acknowledgeControl(ctx, request, verified.reviewID, status, interruption.applied)
 	return nil
 }
 
-func ignoredControl(command string, task db.Task, superseded bool) string {
+func (result interruptResult) ignoredReason(command string, task db.Task) string {
+	if result.detached {
+		return "This PR or MR is no longer linked to the task. Post the command on the original issue."
+	}
 	switch command {
 	case common.ControlStop:
-		if superseded {
+		if result.superseded {
 			return "I didn't stop OpenCode because a newer run is active. Post a new `task-stop` to stop it."
 		}
 		return "There is no active OpenCode run to stop."
@@ -93,12 +96,9 @@ func ignoredControl(command string, task db.Task, superseded bool) string {
 		if task.ID == "" {
 			return "There is no task to finish."
 		}
-		return "This task is finishing or already finished."
+		return "Cleanup is already in progress or complete."
 	default:
-		if task.ID != "" && task.Lifecycle != lifecycleOpen {
-			return "No restart was queued. This task is finishing or already finished and cannot be restarted."
-		}
-		if superseded {
+		if result.superseded {
 			return "No restart was queued because a newer OpenCode run is active. Post a new `task-restart` to restart it."
 		}
 		return "No restart was queued. There is no previous request for this task. Post a new work comment to start work."
@@ -160,15 +160,17 @@ type interruptResult struct {
 	applied    bool
 	duplicate  bool
 	superseded bool
+	detached   bool
 }
 
 func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun, request common.ControlRequest) (interruptResult, error) {
 	var result interruptResult
 	var targetErr error
-	canRestart := task.Lifecycle == lifecycleOpen && task.InitializedAt.Valid
+	canRestart := task.InitializedAt.Valid
 	if canRestart && request.Command == common.ControlRestart {
 		var head string
 		head, targetErr = s.verifyTaskTarget(ctx, task)
+		targetErr = reviewAdmissionError(task, request.Target.Type, targetErr)
 		if targetErr == nil && request.Event.Type == eventPullReview && request.Event.HeadSHA != head {
 			targetErr = errReviewHead
 		}
@@ -184,6 +186,17 @@ func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun
 		result.duplicate = rows == 0
 		if err != nil || result.duplicate || task.ID == "" {
 			return err
+		}
+		// The worker may have replaced the linked review during remote verification.
+		if request.Target.Type == targetPull && task.OriginType == targetIssue {
+			current, err := taskForTarget(ctx, q, request.Target)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if current.ID != task.ID {
+				result.detached = true
+				return nil
+			}
 		}
 		// Finish applies to the whole task, including a run started during verification.
 		if request.Command == common.ControlFinish {

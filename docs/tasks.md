@@ -46,9 +46,11 @@ You can also start on an existing PR or MR. Use a writable, unprotected branch i
 
 ### If the linked PR or MR is closed
 
-If the original issue is still open, reopen the linked PR or MR before requesting more work. If Abiline can't find it, check the server token's access. If it was merged or deleted and you can't reopen it, post `@abi task-finish` on the original issue and start a new issue.
+To keep working on the same branch, reopen the linked PR or MR and its original issue before requesting more work. If Abiline can't find the PR or MR, check the server token's access.
 
-If the PR or MR closes after Abiline prepares a commit but before it pushes, Abiline saves the commit in the task workspace. After reopening, post a new work comment and include the `refs/abiline/unpublished/...` reference from the result to ask Abiline to reapply those changes.
+If the PR or MR was merged or you want a new branch, leave it closed. Reopen the original issue if necessary. If the task is still active, post `@abi task-finish` first. Your next work request on the issue starts from the current base branch. Abiline opens a new draft if there are changes.
+
+If the PR or MR closes after Abiline prepares a commit but before it pushes, Abiline saves the commit in the task workspace until cleanup. To reapply it, reopen the PR or MR before cleanup and include the `refs/abiline/unpublished/...` reference from the result in a new work comment.
 
 ## Control a task
 
@@ -60,13 +62,17 @@ Post a command as a new comment, outside quotes and code blocks. A tab or four l
 | `@abi task-stop` | Stop the active OpenCode run. Keep queued requests. `task-cancel` and `task-abort` also work. |
 | `@abi task-restart` | Queue the current request again with its original context. If the task is idle, repeat the latest request. |
 | `@abi task-restart Use cursor pagination instead.` | Queue the new instructions as the next request, even if the previous run has finished. |
-| `@abi task-finish` | End the task permanently, cancel queued work and run cleanup. Leave the issue, PR or MR and remote branch in place. |
+| `@abi task-finish` | Stop OpenCode, cancel queued work and clean up local resources. Leave the issue, PR or MR and remote branch in place. |
 
 Both `task-stop` and `task-restart` stop OpenCode if it is running. They cannot interrupt setup, hooks or publication. Restarts join the end of the queue on the same open task. If a newer run starts before the restart is processed, post a fresh command.
 
-Automatic cleanup follows the thread where the task started:
+## Cleanup and resuming work
 
-- **Started on an issue:** Closing the issue ends the task. Abiline adds a line like `Closes owner/tracker#42` to the draft PR or MR description, even when the code is in another repository. By default, GitHub or GitLab closes the issue when you merge into the code repository's default branch. If the issue stays open, the task stays open.
-- **Started on a PR or MR:** Closing or merging that PR or MR ends the task.
+Abiline cleans up after the idle timeout (48 hours by default) or when the thread where the task started closes:
 
-All tasks also end after the idle timeout (48 hours by default). Check `task-status` for `finalized`. Start a new issue for more work.
+- **Started on an issue:** Closing the issue triggers cleanup. Abiline adds a line like `Closes owner/tracker#42` to the draft PR or MR description, even when the code is in another repository. By default, GitHub or GitLab closes the issue when you merge into the code repository's default branch. Closing only the linked PR or MR does not trigger cleanup.
+- **Started on a PR or MR:** Closing or merging that PR or MR triggers cleanup.
+
+`finalized` in `task-status` means cleanup is complete. Cleanup removes the local checkout, unpublished changes, saved Git refs and task jails. The task ID, settings and request history stay on the server.
+
+To resume, post a new `@abi` request or `@abi task-restart` on the open thread. Reopening alone does not run anything. Requests sent during `finalizing` wait in the queue until cleanup succeeds. The next run creates a fresh workspace and OpenCode conversation, using the current head of the linked branch if the PR or MR is open.

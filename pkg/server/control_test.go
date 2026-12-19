@@ -532,10 +532,11 @@ echo saved > .abiline/scratch`)
 	if reactions.Load() != 1 {
 		t.Fatalf("got %d reactions", reactions.Load())
 	}
-	space, task, err := service.prepare(t.Context(), claim.TaskID)
+	_, task, err := service.prepare(t.Context(), claim.TaskID)
 	if err != nil || task.Lifecycle != lifecycleOpen {
 		t.Fatalf("cannot continue stopped task: %s %v", task.Lifecycle, err)
 	}
+	space := service.workspace(task)
 	fixtureGit(t, space.Path, "rev-parse", "--verify", "refs/stash")
 	fixtureGit(t, space.Path, "rev-parse", "--verify", "refs/abiline/cancelled/"+claim.ID)
 	if text, err := os.ReadFile(filepath.Join(space.Path, ".abiline/scratch")); err != nil || string(text) != "saved\n" {
@@ -618,12 +619,13 @@ func TestIntegrationFinishActiveTask(t *testing.T) {
 	if err != nil || queued.Status != "cancelled" {
 		t.Fatalf("queued follow-up: %s %v", queued.Status, err)
 	}
+	cleanTasks(t, service)
 	task, err := service.store.GetTaskByID(t.Context(), claim.TaskID)
 	if err != nil || task.Lifecycle != "finalized" || reactions.Load() != 1 || replies.Load() != 1 {
 		t.Fatalf("task: %s, reactions: %d, replies: %d, %v", task.Lifecycle, reactions.Load(), replies.Load(), err)
 	}
-	if got := post(handler, "/tasks/init", "key", initIssue); got.Code != 409 {
-		t.Fatalf("admission after finish: %d %s", got.Code, got.Body)
+	if got := reserveFixture(t, handler); got != claim.TaskID {
+		t.Fatalf("admission after finish: got task %s", got)
 	}
 }
 
@@ -693,10 +695,56 @@ func TestIntegrationFinishFromLinkedReview(t *testing.T) {
 	if got := post(service.Handler(), "/tasks/control", "key", body); got.Code != 204 {
 		t.Fatalf("finish: %d %s", got.Code, got.Body)
 	}
+	cleanTasks(t, service)
 	task, err := service.store.GetTaskByID(t.Context(), draft.Load().ID)
 	if err != nil || task.Lifecycle != "finalized" || task.PublishedSha != draft.Load().PublishedSha {
 		t.Fatalf("issue task: %s %v", task.Lifecycle, err)
 	}
+}
+
+func TestIntegrationFinishFromDetachedPull(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	service, draft := publishedDraftFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/repos/owner/backend/issues/comments/200" {
+			return false
+		}
+		close(entered)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		fmt.Fprint(w, `{"id":200,"body":"@abi task-finish","user":{"login":"maintainer"},
+			"issue_url":"https://api.github.com/repos/owner/backend/issues/12"}`)
+		return true
+	})
+	id := draft.Load().ID
+	expireForCleanup(t, service)
+	cleanTasks(t, service)
+	queueFollowup(t, service, id, "103")
+	body := `{"target":{"repository":"owner/backend","type":"pull_request","number":12},
+		"event":{"type":"issue_comment","id":"200"},"command":"finish"}`
+	done := make(chan int, 1)
+	go func() { done <- post(service.routes(), "/tasks/control", "key", body).Code }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("finish verification did not start")
+	}
+	rows, err := service.store.ReplaceClosedIssueBranch(t.Context(), db.ReplaceClosedIssueBranchParams{
+		ID: id,
+		PullNumber: sql.NullInt64{
+			Int64: 12,
+			Valid: true,
+		},
+		Branch: "agent/new",
+	})
+	close(release)
+	if code := <-done; err != nil || rows != 1 || code != http.StatusNoContent {
+		t.Fatalf("replaced %d branches (%v), finish status %d", rows, err, code)
+	}
+	setAgentScript(t, service, ":")
+	executeNext(t, service, "succeeded")
 }
 
 func TestIntegrationFinishBeforePublication(t *testing.T) {
@@ -718,6 +766,7 @@ func TestIntegrationFinishBeforePublication(t *testing.T) {
 	if err := service.publishPending(ctx, now); err != nil {
 		t.Fatal(err)
 	}
+	cleanTasks(t, service)
 	task, err = service.store.GetTaskByID(ctx, execution.TaskID)
 	if err != nil || task.Lifecycle != "finalized" || task.PublishedSha != "" || task.PullNumber.Valid {
 		t.Fatalf("task after publication: %s, SHA %q, PR %v, %v", task.Lifecycle, task.PublishedSha, task.PullNumber, err)

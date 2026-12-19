@@ -14,6 +14,10 @@ var (
 	errBranchOwner = errors.New("A pull request already exists for the issue branch but could not be verified. Ask a maintainer to check branch ownership before retrying.")
 )
 
+func hasUnlinkedBranch(task db.Task) bool {
+	return task.PublishedSha != "" && !task.PullNumber.Valid
+}
+
 func (s *Service) issueBranchHead(ctx context.Context, task db.Task) (string, error) {
 	if task.PublishedSha == "" {
 		base, err := s.workspace(task).PendingBaseUpdate(ctx, s.cfg.GitToken)
@@ -46,13 +50,16 @@ func (s *Service) issueBranchHead(ctx context.Context, task db.Task) (string, er
 	return head, s.verifyWritableHead(ctx, task.SourceRepository, task.Branch, head)
 }
 
-func syncTarget(task db.Task, head string) runner.SyncTarget {
-	branch := task.Branch
+func fetchBranch(task db.Task) string {
 	if task.PublishedSha == "" {
-		branch = task.BaseBranch
+		return task.BaseBranch
 	}
+	return task.Branch
+}
+
+func syncTarget(task db.Task, head string) runner.SyncTarget {
 	return runner.SyncTarget{
-		Branch:          branch,
+		Branch:          fetchBranch(task),
 		SHA:             head,
 		FastForwardOnly: !task.PullNumber.Valid,
 	}

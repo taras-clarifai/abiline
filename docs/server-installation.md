@@ -245,6 +245,8 @@ The supplied launcher names the jails `abiline-agent-<task_id>`, `abiline-git-<t
 
 On finish, closure or expiry, Abiline waits for active work to stop and runs workspace cleanup from `/` with `PATH`, `HOME` and `LANG`. Abiline appends the task ID, so omit `"{task_id}"` from `workspace.cleanup_command`. This also covers untagged tasks and failed workspace preparation. Eligible tag cleanup follows even if workspace cleanup fails, unless process inactivity cannot be confirmed. Each command has the `hooks.timeout_seconds` deadline. Missing or failed cleanup leaves the task in `finalizing` and both commands may run again. Make both safe to repeat.
 
+After cleanup commands succeed, Abiline removes the task worktree and private Git repository, including unpublished commits and stashes. This also applies in raw mode. Export any changes you need before cleanup. New requests wait for cleanup to succeed, then reuse the task ID with a fresh checkout, session and setup environment.
+
 For hooks, install each script with `sudo install -o root -g abiline -m 0640 before-run.sh /etc/abiline/` and set the matching path under `hooks`. Keep scratch files under `.abiline/`. Hooks must leave the rest of the checkout and index unchanged.
 
 Use tag setup for task variables. To pass service variables only to OpenCode, list their names under `agent.passthrough_environment`.
@@ -267,10 +269,10 @@ Install [setup.sh](examples/postgres/setup.sh) and [cleanup.sh](examples/postgre
 
 Each command has the `hooks.timeout_seconds` deadline:
 
-- **Setup** runs once before `hooks.after_create`. Leave stdout empty or write a JSON object of strings such as `{"DB_NAME":"abi_task_example"}` (256 KiB total, 32 KiB per value). Duplicate names, reserved names, passthrough names and null values fail setup. Failed or interrupted setup blocks further runs.
+- **Setup** runs once per workspace before `hooks.after_create`. Leave stdout empty or write a JSON object of strings such as `{"DB_NAME":"abi_task_example"}` (256 KiB total, 32 KiB per value). Duplicate names, reserved names, passthrough names and null values fail setup. Failed or interrupted setup blocks further runs until cleanup.
 - **Cleanup** runs after active work stops on `task-finish`, closure or idle expiry. With setup configured, cleanup runs only if setup started, even if it failed. A cleanup-only tag runs after any accepted submission, even if the task never ran. Make cleanup safe to repeat and tolerate missing resources and setup output.
 
-Keep the tag, repository access and commands available until tasks finish. Failed cleanup leaves the task in `finalizing` for retry.
+Keep the tag, repository access and commands available for cleanup and any later requests on the task.
 
 ### Non-secret CI settings
 
@@ -371,7 +373,7 @@ Follow `sudo journalctl -fu abiline.service`. After editing YAML or credentials,
 ## Recovery
 
 - **Missing receipt:** [Replay the saved submission](github.md#logs-and-recovery) if the state file contains a confirmed task ID. Otherwise rerun the original workflow to recover its reservation before closure or expiry. An unsubmitted reservation runs no tag commands.
-- **Interrupted setup:** Check the journal and the tag jail's records for the task ID. The server will not repeat setup. Restore missing commands or repository access before retrying cleanup.
+- **Interrupted setup:** Check the journal and the tag jail's records for the task ID. The server will not repeat setup in the same workspace. Restore missing commands or repository access before retrying cleanup.
 - **Interrupted execution:** After a reboot or verified restart of the same unit, the server marks interrupted runs failed, retries idempotent cleanup and resumes pending publication without rerunning OpenCode. It checks remote commits and draft PRs before repeating writes. An uncertain push can hold the branch and delay cleanup.
 - **Work on hold:** If the server cannot verify that prior processes stopped, it logs the affected IDs. Pause dispatch, verify inactivity and check GitHub for changes before intervening. Attempts without a recorded boot ID need manual reconciliation even after reboot. Preserve the database, private Git repository and worktree, including unpublished changes. Follow-ups require the expected clean branch.
 

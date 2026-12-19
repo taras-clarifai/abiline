@@ -103,7 +103,7 @@ func (s *Service) verifySubmission(ctx context.Context, task db.Task, request co
 			return err
 		}
 		_, err := s.verifyTaskPull(ctx, task)
-		return err
+		return reviewAdmissionError(task, request.Target.Type, err)
 	}
 	head, err := s.verifyTaskTarget(ctx, task)
 	if err != nil {
@@ -121,12 +121,25 @@ func (s *Service) submissionDigest(request common.SubmitRequest) ([]byte, error)
 	return s.cipher.Receipt(payload), nil
 }
 
+// Expire idle work before inserting the new request so cleanup cannot cancel it.
+func (s *Service) taskForEnqueue(ctx context.Context, q *db.Queries, request common.SubmitRequest) (db.Task, error) {
+	task, err := s.acceptingTask(ctx, q, request)
+	if err != nil || !pastExpiry(task) {
+		return task, err
+	}
+	applied, err := markFinalizing(ctx, q, task.ID, expired, task.ExpiresAt)
+	if err != nil || !applied {
+		return task, err
+	}
+	return q.GetTaskByID(ctx, task.ID)
+}
+
 func (s *Service) enqueue(ctx context.Context, q *db.Queries, request common.SubmitRequest, digest []byte) (common.ExecutionReceipt, bool, error) {
 	reply, err := s.findReceipt(ctx, q, request, digest)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return reply, false, err
 	}
-	task, err := s.acceptingTask(ctx, q, request)
+	task, err := s.taskForEnqueue(ctx, q, request)
 	if err != nil {
 		return reply, false, err
 	}
@@ -135,8 +148,9 @@ func (s *Service) enqueue(ctx context.Context, q *db.Queries, request common.Sub
 	}
 	if !task.InitializedAt.Valid {
 		if err := q.CompleteInitialization(ctx, db.CompleteInitializationParams{
-			ID:        task.ID,
-			ExpiresAt: s.expiry(),
+			ID:               task.ID,
+			InitialEventType: request.Event.Type,
+			InitialEventID:   request.Event.ID,
 		}); err != nil {
 			return reply, false, err
 		}
@@ -158,7 +172,47 @@ func (s *Service) enqueue(ctx context.Context, q *db.Queries, request common.Sub
 	if err := q.EnqueueExecution(ctx, execution); err != nil {
 		return reply, false, err
 	}
+	if err := s.activateQueuedTask(ctx, q, task); err != nil {
+		return reply, false, err
+	}
 	return queuedReceipt(task.ID, id), true, nil
+}
+
+func (s *Service) activateQueuedTask(ctx context.Context, q *db.Queries, task db.Task) error {
+	switch task.Lifecycle {
+	case lifecycleOpen:
+		return q.RenewExpiry(ctx, db.RenewExpiryParams{
+			ID:        task.ID,
+			ExpiresAt: s.expiry(),
+		})
+	case lifecycleFinalizing:
+		// Cleanup will activate the queued work after releasing the old workspace.
+		return nil
+	case lifecycleFinalized:
+		return s.resumeQueuedTask(ctx, q, task)
+	default:
+		return errExecutionState
+	}
+}
+
+func (s *Service) resumeQueuedTask(ctx context.Context, q *db.Queries, task db.Task) error {
+	expiresAt := s.expiry()
+	legacy, err := s.hasLegacyWorkspace(task)
+	if err != nil {
+		return err
+	}
+	rows, err := q.ResumeQueuedTask(ctx, db.ResumeQueuedTaskParams{
+		ID:        task.ID,
+		ExpiresAt: expiresAt,
+		FinalizationReason: sql.NullString{
+			String: legacyWorkspace,
+			Valid:  legacy,
+		},
+	})
+	if err == nil && rows == 0 {
+		return reject(errConflict, "branch is already reserved by another task")
+	}
+	return err
 }
 
 // Serialize admission across databases before taking either store's single connection.
@@ -206,7 +260,7 @@ func (s *Service) acceptingTask(ctx context.Context, q *db.Queries, request comm
 		return task, reject(errNotFound, "submitted target does not belong to this task")
 	}
 	s.setStoredTaskLogAttrs(ctx, task)
-	if err := s.checkTaskAdmission(ctx, q, task); err != nil {
+	if _, err := s.cfg.taskTag(task.Tag, task.SourceRepository); err != nil {
 		return task, err
 	}
 	return task, checkTaskEvent(task, request.Event)

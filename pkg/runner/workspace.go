@@ -110,6 +110,12 @@ func (w Workspace) create(ctx context.Context, pat string) (string, error) {
 	if err != nil || !shaPattern.MatchString(sha) || w.Expected != "" && sha != w.Expected {
 		return "", errors.Join(ErrWorkspaceIdentity, err)
 	}
+	// Without a linked review, a resumed issue branch must still descend from our last push.
+	if w.Published != "" && sha != w.Published {
+		if _, err := w.bareGit(ctx, "merge-base", "--is-ancestor", w.Published, sha); err != nil {
+			return "", errors.Join(ErrBranchReplaced, err)
+		}
+	}
 	w.debug(ctx, "checking out workspace", "branch", w.Branch, "base_sha", sha)
 	if err := setupCheckout(ctx, w.Path, [][]string{
 		{"init", "--template="},

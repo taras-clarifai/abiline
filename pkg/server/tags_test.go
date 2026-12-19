@@ -209,6 +209,11 @@ func TestIntegrationTaskTagLifecycle(t *testing.T) {
 	if err != nil || string(order) != want {
 		t.Fatalf("execution order %q, want %q (%v)", order, want, err)
 	}
+	runTaggedExecution(t, s, id, "104", "succeeded")
+	order, err = os.ReadFile(filepath.Join(dir, "order"))
+	if err != nil || string(order) != want+"pg "+id+"\nhook\nagent\n" {
+		t.Fatalf("setup after cleanup: %q (%v)", order, err)
+	}
 }
 
 func TestIntegrationFailedTagSetup(t *testing.T) {

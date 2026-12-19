@@ -303,6 +303,21 @@ func TestIntegrationBranchCanBeReusedAfterFinalization(t *testing.T) {
 	if rows, err := service.store.ReserveTask(ctx, params); err != nil || rows != 1 {
 		t.Fatalf("reserve reused branch: %d, %v", rows, err)
 	}
+	if err := service.store.EnqueueExecution(ctx, db.EnqueueExecutionParams{
+		ID:      "followup",
+		TaskID:  original,
+		Receipt: []byte{},
+		Message: []byte{},
+		Context: []byte{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := service.store.ResumeQueuedTask(ctx, db.ResumeQueuedTaskParams{
+		ID:        original,
+		ExpiresAt: service.expiry(),
+	}); err != nil || rows != 0 {
+		t.Fatalf("resumed with a branch owned by another task: %d, %v", rows, err)
+	}
 }
 
 func queueIssueExecution(t *testing.T, service *Service) string {
@@ -566,6 +581,7 @@ func TestIntegrationFinalizationDuringPublicationValidation(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+	cleanTasks(t, service)
 	task, err := service.store.GetTaskByID(ctx, execution.TaskID)
 	if err != nil || task.Lifecycle != "finalized" {
 		t.Fatalf("task was not finalized: %q, %v", task.Lifecycle, err)
@@ -611,6 +627,7 @@ func TestIntegrationReconcilePushBeforeFinalization(t *testing.T) {
 	if err := service.publishPending(ctx, time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
+	cleanTasks(t, service)
 	task, err = service.store.GetTaskByID(ctx, task.ID)
 	if err != nil || task.PublishedSha != execution.CandidateSha || task.PullNumber.Valid || task.Lifecycle != "finalized" {
 		t.Fatalf("finalization lost published branch state: %+v, %v", task, err)

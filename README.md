@@ -16,7 +16,7 @@ Abiline runs OpenCode on your server, posts the result on the issue and opens a 
 
 OpenCode picks up the same conversation, workspace and branch. You decide when to merge.
 
-Use `@abi task-status` to check progress, `@abi task-stop` to cancel the current run or `@abi task-restart Use cursor pagination instead.` to replace the request. To end the task and run cleanup while keeping the issue, PR or MR open, post `@abi task-finish`. See [task commands](docs/tasks.md).
+Use `@abi task-status` to check progress, `@abi task-stop` to cancel the current run or `@abi task-restart Use cursor pagination instead.` to replace the request. Post `@abi task-finish` to clean up local resources while keeping the issue, PR or MR open. A later request resumes the same task with a fresh checkout and OpenCode session. See [task commands](docs/tasks.md).
 
 ## Architecture
 

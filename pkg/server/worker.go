@@ -178,26 +178,44 @@ func (s *Service) endRun(ctx context.Context, task db.Task, run *activeRun, summ
 	return stopped
 }
 
-func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByIDRow) (agentOutcome, error) {
-	var outcome agentOutcome
+func (s *Service) prepareExecution(ctx context.Context, execution db.GetExecutionByIDRow) (db.Task, error) {
 	s.logger.DebugContext(ctx, "preparing workspace", "repository", execution.SourceRepository)
-	_, task, err := s.prepare(ctx, execution.TaskID)
+	created, task, err := s.prepare(ctx, execution.TaskID)
+	if errors.Is(err, errLinkedPullClosed) && canReplaceClosedReview(task, execution.TargetType) {
+		if err := s.replaceClosedIssueBranch(ctx, task); err != nil {
+			return task, err
+		}
+		created, task, err = s.prepare(ctx, execution.TaskID)
+	}
 	if err != nil {
 		s.logError(ctx, "workspace preparation failed", err)
-		return outcome, safePhaseError(err, errWorkspace)
+		return task, safePhaseError(err, errWorkspace)
+	}
+	if execution.TargetType == targetPull && task.PullNumber.Int64 != execution.TargetNumber {
+		return task, errConflict
 	}
 	head, err := s.verifyTaskTarget(ctx, task)
 	if err != nil {
-		return outcome, err
+		return task, err
 	}
 	if _, err := s.verifiedReview(ctx, execution.TargetRepository, int(execution.TargetNumber), common.TriggerEvent{
 		Type:    execution.EventType,
 		ID:      execution.EventID,
 		HeadSHA: execution.ReviewedSha,
 	}, head); err != nil {
-		return outcome, err
+		return task, err
 	}
-	if err := s.syncWorkspace(ctx, &task, head); err != nil {
+	if created && hasUnlinkedBranch(task) {
+		return task, nil
+	}
+	err = s.syncWorkspace(ctx, &task, head)
+	return task, err
+}
+
+func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByIDRow) (agentOutcome, error) {
+	var outcome agentOutcome
+	task, err := s.prepareExecution(ctx, execution)
+	if err != nil {
 		return outcome, err
 	}
 	space := s.workspace(task)
@@ -460,13 +478,10 @@ func (s *Service) recordOutcome(ctx context.Context, q *db.Queries, taskID strin
 	if err := q.FinishExecution(ctx, outcome); err != nil {
 		return err
 	}
-	if err := q.RenewExpiry(ctx, db.RenewExpiryParams{
+	return q.RenewExpiry(ctx, db.RenewExpiryParams{
 		ID:        taskID,
 		ExpiresAt: s.expiry(),
-	}); err != nil {
-		return err
-	}
-	return q.FinalizeIdleTask(ctx, taskID)
+	})
 }
 
 var (
@@ -506,63 +521,98 @@ func (s *Service) loadOpenTask(ctx context.Context, id string) (db.Task, error) 
 	return task, err
 }
 
-func (s *Service) prepare(ctx context.Context, id string) (runner.Workspace, db.Task, error) {
-	task, err := s.loadOpenTask(ctx, id)
+func (s *Service) replaceClosedIssueBranch(ctx context.Context, task db.Task) error {
+	if err := s.verifyOriginIssue(ctx, task); err != nil {
+		return err
+	}
+	if err := s.verifySource(ctx, &common.IssueSource{
+		Repository: task.SourceRepository,
+		BaseBranch: task.BaseBranch,
+	}); err != nil {
+		return err
+	}
+	rows, err := s.store.ReplaceClosedIssueBranch(ctx, db.ReplaceClosedIssueBranchParams{
+		ID:         task.ID,
+		PullNumber: task.PullNumber,
+		Branch:     "agent/" + task.ID + "-" + uuid.NewString(),
+	})
+	return s.checkExecutionUpdate(ctx, "replace closed issue branch", rows, err)
+}
+
+func (s *Service) prepare(ctx context.Context, id string) (created bool, task db.Task, err error) {
+	task, err = s.loadOpenTask(ctx, id)
 	if err != nil {
-		return runner.Workspace{}, task, err
+		return false, task, err
 	}
 	if task.HookInProgress != 0 {
-		return runner.Workspace{}, task, errHookUnresolved
+		return false, task, errHookUnresolved
 	}
 	cleanupConfigured := len(s.cfg.Workspace.CleanupCommand) != 0
 	if task.WorkspaceCleanup && !cleanupConfigured {
-		return runner.Workspace{}, task, errCleanupCommand
+		return false, task, errCleanupCommand
 	}
 	// Even a failed checkout can leave a workspace Git jail behind.
 	if cleanupConfigured && !task.WorkspaceCleanup {
 		if err := s.store.RequireWorkspaceCleanup(ctx, task.ID); err != nil {
-			return runner.Workspace{}, task, err
+			return false, task, err
 		}
 		task.WorkspaceCleanup = true
 	}
 	if task.Branch == "" {
 		task.Branch = "agent/" + task.ID
 	}
-	space := s.workspace(task)
-	if task.SessionID != "" {
-		s.logger.DebugContext(ctx, "checking existing workspace", "branch", task.Branch, "expected_sha", task.ExpectedSha)
-		head, err := space.ReuseHead(ctx)
-		if err != nil || head == task.ExpectedSha {
-			return space, task, err
-		}
-		s.logger.InfoContext(ctx, "recovering synchronized workspace", "published_sha", task.PublishedSha, "actual_sha", head)
-		err = s.completeSync(ctx, &task, head)
-		return s.workspace(task), task, err
+	if task.SessionID == "" {
+		return s.createWorkspace(ctx, task)
 	}
-	// A standalone PR may have moved while its first execution waited in the queue.
-	head, err := s.currentTaskHead(ctx, task)
+
+	space := s.workspace(task)
+	s.logger.DebugContext(ctx, "checking existing workspace", "branch", task.Branch, "expected_sha", task.ExpectedSha)
+	head, err := space.ReuseHead(ctx)
+	if err != nil || head == task.ExpectedSha {
+		return false, task, err
+	}
+	s.logger.InfoContext(ctx, "recovering synchronized workspace", "published_sha", task.PublishedSha, "actual_sha", head)
+	err = s.completeSync(ctx, &task, head)
+	return false, task, err
+}
+
+func (s *Service) createWorkspace(ctx context.Context, task db.Task) (bool, db.Task, error) {
+	space := s.workspace(task)
+	unlinked := hasUnlinkedBranch(task)
+	var head string
+	var err error
+	if unlinked {
+		head, err = s.issueBranchHead(ctx, task)
+	} else {
+		head, err = s.currentTaskHead(ctx, task)
+	}
 	if err != nil {
-		return space, task, err
+		return false, task, err
 	}
 
 	refresh := head != "" && head != task.PublishedSha
 	if refresh {
-		space.Expected, space.Published = head, head
+		space.Expected = head
+		if task.PullNumber.Valid {
+			space.Published = head
+		}
 		task.PublishedSha = head
 	}
-	space.Expected, err = s.verifiedWorkspaceHead(ctx, task.SourceRepository, space.BaseBranch, space.Expected)
-	if err != nil {
-		return space, task, err
+	// issueBranchHead already verified the repository, branch ownership and exact SHA.
+	if !unlinked {
+		space.Expected, err = s.verifiedWorkspaceHead(ctx, task.SourceRepository, space.BaseBranch, space.Expected)
+		if err != nil {
+			return false, task, err
+		}
 	}
 	s.logger.DebugContext(ctx, "creating workspace", "fetch_branch", space.BaseBranch, "branch", task.Branch)
 	sha, err := space.Create(ctx, s.cfg.GitToken)
 	if err != nil {
-		return space, task, err
+		return false, task, err
 	}
 	task.ExpectedSha = sha
 	task.SessionID = "ses_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	s.logger.InfoContext(ctx, "OpenCode session ID generated", "session_id", task.SessionID)
-	space.Expected = sha
 	err = s.store.Transaction(ctx, func(q *db.Queries) error {
 		if refresh {
 			if err := q.RecordPushedHead(ctx, db.RecordPushedHeadParams{
@@ -579,14 +629,10 @@ func (s *Service) prepare(ctx context.Context, id string) (runner.Workspace, db.
 			ExpectedSha: task.ExpectedSha,
 		})
 	})
-	return space, task, err
+	return true, task, err
 }
 
 func (s *Service) workspace(task db.Task) runner.Workspace {
-	fetchBranch := task.BaseBranch
-	if task.OriginType == targetPull {
-		fetchBranch = task.Branch
-	}
 	return runner.Workspace{
 		TaskID:     task.ID,
 		Path:       filepath.Join(s.cfg.WorktreesPath, task.ID),
@@ -594,7 +640,7 @@ func (s *Service) workspace(task db.Task) runner.Workspace {
 		Remote:     s.remoteURL(task.SourceRepository),
 		GitBase:    s.cfg.gitBase(),
 		Branch:     task.Branch,
-		BaseBranch: fetchBranch,
+		BaseBranch: fetchBranch(task),
 		Expected:   task.ExpectedSha,
 		Published:  task.PublishedSha,
 		Submodules: task.Submodules,

@@ -50,7 +50,8 @@ func (q *Queries) BeginCreateHook(ctx context.Context, id string) (int64, error)
 
 const completeCleanup = `-- name: CompleteCleanup :exec
 UPDATE tasks SET setup_environment = NULL, cleanup_running = 0, cleanup_boot_id = NULL,
-    cleanup_systemd_invocation = '', lifecycle = 'finalized'
+    cleanup_systemd_invocation = '', lifecycle = 'finalized', workspace_cleanup = 0,
+    session_id = '', expected_sha = published_sha, after_create_state = 'pending', hook_in_progress = 0
 WHERE id = ? AND lifecycle = 'finalizing' AND cleanup_running = 1
 `
 
@@ -69,29 +70,32 @@ func (q *Queries) CompleteCreateHook(ctx context.Context, id string) error {
 }
 
 const completeInitialization = `-- name: CompleteInitialization :exec
-UPDATE tasks SET initialized_at = unixepoch(), expires_at = ?
+UPDATE tasks SET initialized_at = unixepoch(), initial_event_type = ?, initial_event_id = ?
 WHERE id = ? AND initialized_at IS NULL
 `
 
 type CompleteInitializationParams struct {
-	ExpiresAt sql.NullInt64
-	ID        string
+	InitialEventType string
+	InitialEventID   string
+	ID               string
 }
 
 func (q *Queries) CompleteInitialization(ctx context.Context, arg CompleteInitializationParams) error {
-	_, err := q.db.ExecContext(ctx, completeInitialization, arg.ExpiresAt, arg.ID)
+	_, err := q.db.ExecContext(ctx, completeInitialization, arg.InitialEventType, arg.InitialEventID, arg.ID)
 	return err
 }
 
 const finalizeIdleTask = `-- name: FinalizeIdleTask :exec
 UPDATE tasks SET lifecycle = 'finalized', setup_environment = NULL
 WHERE tasks.id = ? AND tasks.lifecycle = 'finalizing'
+AND session_id = '' AND cleanup_running = 0
 AND (initialized_at IS NULL OR (NOT workspace_cleanup AND (NOT tag_cleanup OR (tag_setup AND after_create_state = 'pending'))))
 AND NOT EXISTS (
-    SELECT 1 FROM executions WHERE task_id = tasks.id AND status IN ('preparing', 'running', 'publishing', 'reconciling')
+    SELECT 1 FROM executions WHERE task_id = tasks.id AND (status <> 'cancelled' OR boot_id <> '')
 )
 `
 
+// A claimed execution may have installed the checkout before recording its session.
 func (q *Queries) FinalizeIdleTask(ctx context.Context, id string) error {
 	_, err := q.db.ExecContext(ctx, finalizeIdleTask, id)
 	return err
@@ -375,7 +379,7 @@ func (q *Queries) ListInterruptedCleanups(ctx context.Context) ([]ListInterrupte
 }
 
 const listPendingCleanup = `-- name: ListPendingCleanup :many
-SELECT id, setup_environment, cleanup_attempts, tag, tag_cleanup, tag_setup, after_create_state, workspace_cleanup,
+SELECT id, setup_environment, cleanup_attempts, tag, tag_cleanup, tag_setup, after_create_state, workspace_cleanup, finalization_reason,
        origin_repository, origin_type, origin_number, source_repository, pull_number
 FROM tasks
 WHERE lifecycle = 'finalizing' AND initialized_at IS NOT NULL AND cleanup_running = 0 AND cleanup_after <= ?
@@ -386,19 +390,20 @@ ORDER BY cleanup_after, id LIMIT 8
 `
 
 type ListPendingCleanupRow struct {
-	ID               string
-	SetupEnvironment []byte
-	CleanupAttempts  int64
-	Tag              string
-	TagCleanup       bool
-	TagSetup         bool
-	AfterCreateState string
-	WorkspaceCleanup bool
-	OriginRepository string
-	OriginType       string
-	OriginNumber     int64
-	SourceRepository string
-	PullNumber       sql.NullInt64
+	ID                 string
+	SetupEnvironment   []byte
+	CleanupAttempts    int64
+	Tag                string
+	TagCleanup         bool
+	TagSetup           bool
+	AfterCreateState   string
+	WorkspaceCleanup   bool
+	FinalizationReason sql.NullString
+	OriginRepository   string
+	OriginType         string
+	OriginNumber       int64
+	SourceRepository   string
+	PullNumber         sql.NullInt64
 }
 
 func (q *Queries) ListPendingCleanup(ctx context.Context, cleanupAfter int64) ([]ListPendingCleanupRow, error) {
@@ -419,6 +424,7 @@ func (q *Queries) ListPendingCleanup(ctx context.Context, cleanupAfter int64) ([
 			&i.TagSetup,
 			&i.AfterCreateState,
 			&i.WorkspaceCleanup,
+			&i.FinalizationReason,
 			&i.OriginRepository,
 			&i.OriginType,
 			&i.OriginNumber,
@@ -589,14 +595,37 @@ func (q *Queries) RenewExpiry(ctx context.Context, arg RenewExpiryParams) error 
 	return err
 }
 
+const replaceClosedIssueBranch = `-- name: ReplaceClosedIssueBranch :execrows
+UPDATE tasks SET branch = ?, pull_number = NULL, published_sha = '', expected_sha = ''
+WHERE id = ? AND origin_type = 'issue' AND pull_number = ? AND session_id = '' AND lifecycle = 'open'
+`
+
+type ReplaceClosedIssueBranchParams struct {
+	Branch     string
+	ID         string
+	PullNumber sql.NullInt64
+}
+
+func (q *Queries) ReplaceClosedIssueBranch(ctx context.Context, arg ReplaceClosedIssueBranchParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, replaceClosedIssueBranch, arg.Branch, arg.ID, arg.PullNumber)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const requestFinalization = `-- name: RequestFinalization :execrows
-UPDATE tasks SET lifecycle = 'finalizing', finalization_reason = ?1
-WHERE tasks.id = ?2 AND lifecycle = 'open'
+UPDATE tasks SET lifecycle = 'finalizing', finalization_reason = coalesce(finalization_reason, ?1)
+WHERE tasks.id = ?2
 AND (?3 IS NULL OR (
     expires_at <= ?3
     AND NOT EXISTS (
         SELECT 1 FROM executions WHERE task_id = tasks.id AND status IN ('preparing', 'running', 'publishing', 'reconciling')
     )
+))
+AND (lifecycle = 'open' OR (
+    lifecycle = 'finalizing' AND ?3 IS NULL
+    AND EXISTS (SELECT 1 FROM executions WHERE task_id = tasks.id AND status = 'queued')
 ))
 `
 
@@ -674,6 +703,29 @@ func (q *Queries) ReserveTask(ctx context.Context, arg ReserveTaskParams) (int64
 		arg.TagCleanup,
 		arg.Effort,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const resumeQueuedTask = `-- name: ResumeQueuedTask :execrows
+UPDATE OR IGNORE tasks SET
+    lifecycle = CASE WHEN ?1 IS NULL THEN 'open' ELSE 'finalizing' END,
+    finalization_reason = ?1,
+    expires_at = ?2, cleanup_attempts = 0, cleanup_after = 0
+WHERE tasks.id = ?3 AND lifecycle = 'finalized'
+AND EXISTS (SELECT 1 FROM executions WHERE task_id = tasks.id AND status = 'queued')
+`
+
+type ResumeQueuedTaskParams struct {
+	FinalizationReason sql.NullString
+	ExpiresAt          sql.NullInt64
+	ID                 string
+}
+
+func (q *Queries) ResumeQueuedTask(ctx context.Context, arg ResumeQueuedTaskParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, resumeQueuedTask, arg.FinalizationReason, arg.ExpiresAt, arg.ID)
 	if err != nil {
 		return 0, err
 	}

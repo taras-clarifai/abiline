@@ -153,10 +153,25 @@ func (s *Service) currentTaskHead(ctx context.Context, task db.Task) (string, er
 	return pull.sha, nil
 }
 
+func canReplaceClosedReview(task db.Task, targetType string) bool {
+	return targetType == targetIssue && task.OriginType == targetIssue && task.SessionID == ""
+}
+
+// Admission can wait for cleanup. The worker must have a fresh workspace before replacing the branch.
+func reviewAdmissionError(task db.Task, targetType string, err error) error {
+	if targetType != targetIssue || !errors.Is(err, errLinkedPullClosed) {
+		return err
+	}
+	if canReplaceClosedReview(task, targetType) || task.Lifecycle != lifecycleOpen || pastExpiry(task) {
+		return nil
+	}
+	return err
+}
+
 func (s *Service) verifyTaskPull(ctx context.Context, task db.Task) (string, error) {
 	head, err := s.currentTaskHead(ctx, task)
-	if errors.Is(err, errLinkedPullClosed) || errors.Is(err, errLinkedPullMissing) {
-		return "", reject(err, err.Error()+". If you can't restore it, post `@"+s.cfg.ControlBot+" task-finish` on the issue and start a new issue")
+	if errors.Is(err, errLinkedPullClosed) {
+		return "", reject(err, err.Error()+". To use a new branch instead, post `@"+s.cfg.ControlBot+" task-finish` on the issue, then request work there")
 	}
 	if err != nil || head == "" {
 		return "", err

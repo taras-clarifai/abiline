@@ -25,7 +25,7 @@ IFS=' ' read -r local source ref old || exit 1
 
 func (w Workspace) RemoteHead(ctx context.Context, pat string) (string, error) {
 	ref := "refs/heads/" + w.Branch
-	value, err := controllerGit(ctx, w.Repository, w.auth(pat), "ls-remote", "--refs", w.Remote, ref)
+	value, err := controllerGit(ctx, "/", w.auth(pat), "ls-remote", "--refs", w.Remote, ref)
 	if err != nil || value == "" {
 		return value, err
 	}

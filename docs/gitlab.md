@@ -179,7 +179,7 @@ Enable **Comments**, **Issues** (or **Work item** events for issues) and **Merge
 
 2. Check the dispatch pipeline and the issue for an eyes reaction, progress label and result. If there are changes, follow the link to the draft MR. Retry the original dispatch job to verify it does not queue a second execution.
 3. Leave an unresolved diff comment. A direct `@abi` mention on a diff gets `:eyes:` and `:zzz:` but does not start work. Post `@abi Address the review feedback.` as a **new top-level MR comment**. For large discussions or diffs, include essential details in the request.
-4. Check progress with `@abi task-status`. By default, merging the MR into the default branch closes the original issue and ends the task. If the issue stays open, close it or post `@abi task-finish` to end the task. See [task commands and issue options](tasks.md).
+4. Check progress with `@abi task-status`. By default, merging the MR into the default branch closes the original issue and triggers cleanup. If the issue stays open, close it or post `@abi task-finish` to run cleanup. See [task commands and issue options](tasks.md).
 
 ## Troubleshooting
 

@@ -21,9 +21,9 @@ SELECT e.id, e.task_id, e.message, t.origin_repository, t.origin_type, t.origin_
        t.source_repository, t.pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id ORDER BY e.sequence DESC LIMIT 1;
 
--- name: TaskHasActiveExecution :one
+-- name: TaskHasQueuedExecution :one
 SELECT EXISTS (
-    SELECT 1 FROM executions WHERE task_id = ? AND status IN ('preparing', 'running', 'publishing', 'reconciling')
+    SELECT 1 FROM executions WHERE task_id = ? AND status = 'queued'
 );
 
 -- name: GetTaskExecutionStatus :one
@@ -50,7 +50,7 @@ WHERE id = ? AND status = 'queued';
 
 -- name: ListPendingComments :many
 SELECT e.id, e.task_id, e.target_repository, e.target_type, e.target_number, e.status, e.comment_attempts, e.comment_started_at,
-       e.result, e.error, t.origin_repository, t.origin_type, t.origin_number, t.source_repository, t.pull_number
+       e.result, e.error, t.origin_repository, t.origin_type, t.origin_number, t.source_repository, e.result_pull_number AS pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id
 WHERE e.comment_state = 'pending' AND e.comment_after <= ?
 ORDER BY e.comment_after, e.sequence LIMIT 16;

@@ -3,10 +3,14 @@
 package server
 
 import (
+	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"gitlab.com/intmaker/abiline/pkg/db"
 )
 
 func expireForCleanup(t *testing.T, s *Service) int64 {
@@ -16,6 +20,169 @@ func expireForCleanup(t *testing.T, s *Service) int64 {
 		t.Fatal(err)
 	}
 	return now
+}
+
+func cleanTasks(t *testing.T, s *Service) {
+	t.Helper()
+	if err := s.cleanFinalizedTasks(t.Context(), time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIntegrationResumeExpiredWorkspace(t *testing.T) {
+	s := workerFixture(t)
+	setAgentScript(t, s, ":")
+	first := executeIssueFixture(t, s)
+	ctx := t.Context()
+	task, err := s.store.GetTaskByID(ctx, first.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	space := s.workspace(task)
+	expireForCleanup(t, s)
+	cleanTasks(t, s)
+	for _, path := range []string{space.Path, space.Repository} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed: %v", path, err)
+		}
+	}
+	fixtureGit(t, space.Remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "New base")
+	reopenFixture(t, s)
+	queueFollowup(t, s, task.ID, "103")
+	setAgentScript(t, s, `test "$(git log -1 --format=%s)" = "New base"`)
+	executeNext(t, s, "succeeded")
+	resumed, err := s.store.GetTaskByID(ctx, task.ID)
+	if err != nil || resumed.SessionID == "" || resumed.SessionID == task.SessionID || resumed.Branch != task.Branch {
+		t.Fatalf("resumed session %s branch %s (%v)", resumed.SessionID, resumed.Branch, err)
+	}
+}
+
+func TestIntegrationCleanupReadOnlyWorkspace(t *testing.T) {
+	s := workerFixture(t)
+	setAgentScript(t, s, ":")
+	first := executeIssueFixture(t, s)
+	cache := filepath.Join(s.cfg.WorktreesPath, first.TaskID, "cache")
+	outside := t.TempDir()
+	if err := os.Mkdir(cache, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, "artifact"), nil, 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(cache, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(outside, 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cache, 0555); err != nil {
+		t.Fatal(err)
+	}
+	expireForCleanup(t, s)
+	queueFollowup(t, s, first.TaskID, "103")
+	cleanTasks(t, s)
+	if info, err := os.Stat(outside); err != nil || info.Mode().Perm() != 0750 {
+		t.Fatalf("cleanup followed workspace symlink: %v, %v", info, err)
+	}
+	executeNext(t, s, "succeeded")
+}
+
+func TestIntegrationWorkDuringCleanupRetry(t *testing.T) {
+	s := workerFixture(t)
+	s.cfg.Workspace.CleanupCommand = []string{"/bin/false"}
+	setAgentScript(t, s, ":")
+	first := executeIssueFixture(t, s)
+	ctx := t.Context()
+	if err := s.store.RenewExpiry(ctx, db.RenewExpiryParams{
+		ID: first.TaskID,
+		ExpiresAt: sql.NullInt64{
+			Int64: time.Now().Unix() - 1,
+			Valid: true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	queueFollowup(t, s, first.TaskID, "103")
+	cleanTasks(t, s)
+	queueFollowup(t, s, first.TaskID, "104")
+	reopenFixture(t, s)
+	if _, err := s.claim(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("claim during cleanup retry: %v", err)
+	}
+	s.cfg.Workspace.CleanupCommand = []string{"/bin/true"}
+	if err := s.cleanFinalizedTasks(ctx, time.Now().Unix()+600); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []string{"103", "104"} {
+		if got := executeNext(t, s, "succeeded"); got.EventID != event {
+			t.Fatalf("expected event %s, got %s", event, got.EventID)
+		}
+	}
+	expireForCleanup(t, s)
+	cleanTasks(t, s)
+	task, err := s.store.GetTaskByID(ctx, first.TaskID)
+	if err != nil || task.Lifecycle != "finalized" || task.SessionID != "" || task.CleanupAttempts != 1 {
+		t.Fatalf("second cleanup: %s, session %s, attempts %d (%v)", task.Lifecycle, task.SessionID, task.CleanupAttempts, err)
+	}
+}
+
+func TestIntegrationResumeLegacyWorkspace(t *testing.T) {
+	s := workerFixture(t)
+	ctx := t.Context()
+	id := queueIssueExecution(t, s)
+	expireForCleanup(t, s)
+	// Older finalized tasks kept their session and checkout even after launcher cleanup.
+	if err := s.store.RecordWorkspace(ctx, db.RecordWorkspaceParams{
+		ID:        id,
+		Branch:    "agent/" + id,
+		SessionID: "ses_old",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(s.cfg.WorktreesPath, id), 0700); err != nil {
+		t.Fatal(err)
+	}
+	queueFollowup(t, s, id, "103")
+	cleanTasks(t, s)
+	setAgentScript(t, s, `test "$4" != ses_old`)
+	executeNext(t, s, "succeeded")
+}
+
+func TestIntegrationResumeLegacyPartialCheckout(t *testing.T) {
+	s := workerFixture(t)
+	id := queueIssueExecution(t, s)
+	expireForCleanup(t, s)
+	// Older controllers could finalize after installing just the private repository.
+	if err := os.MkdirAll(filepath.Join(s.cfg.RepositoriesPath, id), 0700); err != nil {
+		t.Fatal(err)
+	}
+	queueFollowup(t, s, id, "103")
+	cleanTasks(t, s)
+	setAgentScript(t, s, ":")
+	executeNext(t, s, "succeeded")
+}
+
+func TestIntegrationCleanupUnrecordedCheckout(t *testing.T) {
+	s := workerFixture(t)
+	id := queueIssueExecution(t, s)
+	ctx := t.Context()
+	claim, err := s.claim(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The controller can stop between installing the checkout and recording the session.
+	path := filepath.Join(s.cfg.WorktreesPath, id)
+	if err := os.MkdirAll(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.finish(ctx, claim.ID, id, "failed", "", "Interrupted"); err != nil {
+		t.Fatal(err)
+	}
+	expireForCleanup(t, s)
+	cleanTasks(t, s)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("unrecorded checkout not removed: %v", err)
+	}
 }
 
 func TestIntegrationTaskLaunchersAndCleanup(t *testing.T) {
@@ -107,7 +274,7 @@ func TestIntegrationCleanupAfterFailedPreparation(t *testing.T) {
 			store := reopenFixture(t, s)
 			now := expireForCleanup(t, s)
 			task, err := store.GetTaskByID(ctx, id)
-			if err != nil || task.AfterCreateState != "pending" || (task.Lifecycle == "finalizing") != (test.want != "") {
+			if err != nil || task.AfterCreateState != "pending" || task.Lifecycle != "finalizing" {
 				t.Fatalf("failed checkout: lifecycle=%s setup=%s (%v)", task.Lifecycle, task.AfterCreateState, err)
 			}
 			if err := s.cleanFinalizedTasks(ctx, now); err != nil {

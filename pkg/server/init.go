@@ -246,7 +246,7 @@ func checkTaskEvent(task db.Task, event common.TriggerEvent) error {
 	if task.InitialEventType == event.Type && task.InitialEventID == event.ID {
 		return nil
 	}
-	if !task.InitializedAt.Valid {
+	if !task.InitializedAt.Valid && task.Lifecycle == lifecycleOpen && !pastExpiry(task) {
 		return reject(errConflict, "task is waiting for its initial submission; rerun the original workflow")
 	}
 	if event.Type == common.EventIssueOpened {
@@ -274,7 +274,7 @@ func (s *Service) existingReservation(ctx context.Context, request common.InitRe
 	if source != nil && (source.Repository != task.SourceRepository || source.BaseBranch != task.BaseBranch) {
 		return common.InitResponse{}, reject(errConflict, "source repository or base branch differs from the reserved task")
 	}
-	if err := s.checkTaskAdmission(ctx, s.store.Queries, task); err != nil {
+	if _, err := s.cfg.taskTag(task.Tag, task.SourceRepository); err != nil {
 		return common.InitResponse{}, err
 	}
 	return common.InitResponse{

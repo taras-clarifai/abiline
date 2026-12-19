@@ -457,7 +457,7 @@ func (q *Queries) ListInterruptedExecutions(ctx context.Context) ([]ListInterrup
 
 const listPendingComments = `-- name: ListPendingComments :many
 SELECT e.id, e.task_id, e.target_repository, e.target_type, e.target_number, e.status, e.comment_attempts, e.comment_started_at,
-       e.result, e.error, t.origin_repository, t.origin_type, t.origin_number, t.source_repository, t.pull_number
+       e.result, e.error, t.origin_repository, t.origin_type, t.origin_number, t.source_repository, e.result_pull_number AS pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id
 WHERE e.comment_state = 'pending' AND e.comment_after <= ?
 ORDER BY e.comment_after, e.sequence LIMIT 16
@@ -693,14 +693,14 @@ func (q *Queries) StartPublicationReconciliation(ctx context.Context, arg StartP
 	return result.RowsAffected()
 }
 
-const taskHasActiveExecution = `-- name: TaskHasActiveExecution :one
+const taskHasQueuedExecution = `-- name: TaskHasQueuedExecution :one
 SELECT EXISTS (
-    SELECT 1 FROM executions WHERE task_id = ? AND status IN ('preparing', 'running', 'publishing', 'reconciling')
+    SELECT 1 FROM executions WHERE task_id = ? AND status = 'queued'
 )
 `
 
-func (q *Queries) TaskHasActiveExecution(ctx context.Context, taskID string) (bool, error) {
-	row := q.db.QueryRowContext(ctx, taskHasActiveExecution, taskID)
+func (q *Queries) TaskHasQueuedExecution(ctx context.Context, taskID string) (bool, error) {
+	row := q.db.QueryRowContext(ctx, taskHasQueuedExecution, taskID)
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
