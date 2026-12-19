@@ -287,6 +287,21 @@ func (s *Service) cleanupAttempt(ctx context.Context, task db.ListPendingCleanup
 }
 
 func (s *Service) cleanup(ctx context.Context, task db.ListPendingCleanupRow) error {
+	var workspaceErr error
+	if task.WorkspaceCleanup {
+		workspaceErr = s.runCleanup(ctx, s.cfg.Workspace.CleanupCommand, task.ID, nil)
+		if errors.Is(workspaceErr, runner.ErrProcessActive) {
+			return workspaceErr
+		}
+	}
+	setupNotStarted := task.TagSetup && task.AfterCreateState == "pending"
+	if !task.TagCleanup || setupNotStarted {
+		return workspaceErr
+	}
+	return errors.Join(workspaceErr, s.cleanupTag(ctx, task))
+}
+
+func (s *Service) cleanupTag(ctx context.Context, task db.ListPendingCleanupRow) error {
 	tag, err := s.cfg.taskTag(task.Tag, task.SourceRepository)
 	if err != nil {
 		return err
@@ -298,9 +313,16 @@ func (s *Service) cleanup(ctx context.Context, task db.ListPendingCleanupRow) er
 	if err != nil {
 		return err
 	}
+	return s.runCleanup(ctx, tag.Cleanup, task.ID, environment)
+}
+
+func (s *Service) runCleanup(ctx context.Context, command []string, taskID string, environment map[string]string) error {
+	if len(command) == 0 {
+		return errCleanupCommand
+	}
 	cleanup, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.Hooks.TimeoutSeconds)*time.Second)
 	defer cancel()
-	return runner.TagCleanup(cleanup, tag.Cleanup, task.ID, environment)
+	return runner.Cleanup(cleanup, command, taskID, environment)
 }
 
 func (s *Service) loadTaskEnvironment(taskID string, encrypted []byte) (map[string]string, error) {

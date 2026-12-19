@@ -41,13 +41,17 @@ GitLab pipeline --+
 
 ## Security
 
-**Authorize OpenCode once on the server.** You can use your existing account without putting a model API key in CI.
+**Authorize OpenCode on the server.** You can use your existing account without putting a model API key in CI.
 
-The agent can run code from the repository. For production, use a Linux server with the supplied [systemd unit](docs/abiline.service) and a separate OS account for the trusted CI runner. The [example configuration](docs/abiline.yaml) uses [jai](https://jai.scs.stanford.edu/) to isolate OpenCode, workspace Git, hooks and tag commands from the server's private files. Only the OpenCode jail gets the provider login.
+The agent can run code from the repository. For production, use a Linux server with the supplied [systemd unit](docs/abiline.service) and a separate OS account for the trusted CI runner. The [example configuration](docs/abiline.yaml) uses [jai](https://jai.scs.stanford.edu/) and a [task launcher](docs/abiline-jai). Each task has separate writable homes for OpenCode, workspace Git and hooks. OpenCode uses a read-only installation. Follow-ups reuse the task's session until finalization removes the homes.
+
+The launcher copies provider credentials from a dedicated login jail into each new OpenCode home. Repository code running there can access that task's conversations and provider credentials. Use only repositories you trust with that access.
 
 Abiline also supports [raw mode](docs/server-installation.md#execution-commands). Commands run directly as the service account with **no filesystem isolation**. A separate Git checkout alone does not protect credentials or other tasks.
 
 ## Get started
+
+**Already running Abiline?** [Upgrade from a shared OpenCode jail](docs/upgrading.md).
 
 - **GitHub:** [Install the server](docs/server-installation.md), then [set up GitHub Actions](docs/github.md).
 - **GitLab:** [Set up the server and dispatch project](docs/gitlab.md). Each participating project needs one webhook. Its CI configuration stays as it is.

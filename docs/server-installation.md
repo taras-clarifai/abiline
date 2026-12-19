@@ -2,9 +2,11 @@
 
 Install one [systemd service](abiline.service) for [GitHub](github.md), [GitLab](gitlab.md) or [both](#github-and-gitlab-on-one-server). Run the commands from the Abiline checkout in one Bash shell with `sudo`. To try OpenCode first, see [local testing](testing.md).
 
+**Existing installations:** If tasks share an OpenCode jail, follow the [step-by-step upgrade guide](upgrading.md) before replacing the server.
+
 ## 1. Build and create the account
 
-Use Linux with systemd 248+, cgroup v2, local storage with id-mapped mounts, Make, Go 1.26, Git, curl, tar and OpenSSL. Install [jai](https://jai.scs.stanford.edu/install.html) system-wide with its setuid launcher and dedicated `jai` user.
+Use Linux with systemd 248+, cgroup v2, local storage with id-mapped mounts, Make, Go 1.26, Git, curl, tar, GNU coreutils, GNU findutils and OpenSSL. Install [jai](https://jai.scs.stanford.edu/install.html) system-wide with its setuid launcher and dedicated `jai` user.
 
 ```sh
 stat -fc %T /sys/fs/cgroup   # expect cgroup2fs
@@ -22,9 +24,17 @@ Check for `Linger=yes` and `RuntimePath=/run/user/<uid>`. Keep `/var/lib/abiline
 
 For ARM, replace `make build` with `make build GOOS=linux GOARCH=arm64` or `make build GOOS=linux GOARCH=arm GOARM=7`. Copy the binaries from `bin/` to the target host. Check the installed revision with `abiline -version`.
 
-## 2. Install OpenCode inside jai
+## 2. Install OpenCode and the task launcher
 
-Initialize the new account, disable the interactive `.jairc` loader and install the [OpenCode profile](opencode.conf):
+Obtain [OpenCode](https://opencode.ai/docs/) v2.5.1 for the server and verify its digest separately. The example uses the executable from your own account. Adjust the source path if needed. Install the executable and [launcher](abiline-jai) as root so the service and tasks cannot modify them.
+
+```bash
+sudo install -d -o root -g root -m 0755 /opt/abiline/bin
+sudo install -o root -g root -m 0755 "$HOME/.opencode/bin/opencode" /opt/abiline/bin/opencode
+sudo install -o root -g root -m 0755 docs/abiline-jai /usr/local/bin/abiline-jai
+```
+
+Initialize the new account, disable the interactive `.jairc` loader and install the [OpenCode profile](opencode.conf). Create the host configuration directory before using the profile. Jai mounts it read-only for shared skills and configuration. Keep secrets out of it.
 
 ```sh
 as_abiline() (
@@ -33,13 +43,13 @@ as_abiline() (
 )
 as_abiline jai --init
 as_abiline sed -i '/^script? \.jairc$/d' /home/abiline/.jai/.defaults
+as_abiline mkdir -p -m 0700 /home/abiline/.config/opencode
 sudo install -o abiline -g abiline -m 0600 docs/opencode.conf /home/abiline/.jai/opencode.conf
-agent() { as_abiline jai -C opencode -mstrict -D "$@"; }
-agent bash -o pipefail -ec 'curl -fsSL https://opencode.ai/v2/install | bash -s -- --version 2.5.1 --no-modify-path'
+agent() { as_abiline jai -C opencode --storage=/home/abiline/.jai -mstrict -D -j abiline-login "$@"; }
 agent sh -ec 'command -v opencode; opencode --version'
 ```
 
-Expect `/home/abiline/.opencode/bin/opencode` and `opencode v2.5.1`. Sign in **inside the service jail**. Skip login if your provider does not require it.
+Expect `/opt/abiline/bin/opencode` and `opencode v2.5.1`. Sign in **inside the login jail**. Use a dedicated account with only the providers needed by tasks. Skip login if your provider does not require it.
 
 ```sh
 agent opencode auth login --standalone
@@ -47,9 +57,15 @@ agent opencode auth list --standalone
 agent opencode models --standalone
 ```
 
-Check your model with the [standalone probe](testing.md#probe-the-model). Preserve `/home/abiline/.jai/opencode.home` across upgrades to keep the login and conversations.
+Check your model with the [standalone probe](testing.md#probe-the-model). Keep `abiline-login` for administration only. On the first run, the launcher pipes `auth export` from this jail into `auth import` in the task's new jail, with no checkout mounted or task variables passed. It copies all saved provider credentials, never the session database. Follow-ups reuse the task home, including any token refreshes. Login changes apply to new homes only. Providers with single-use refresh tokens may require signing in again or using a credential that supports independent clients.
 
-### Optional: Add OpenCode skills inside jai
+Repository subprocesses inside the OpenCode jail can read its credentials and session data. Git and hook jails receive neither. Strict jai does not restrict networking.
+
+### Upgrading from a shared jail
+
+The new server rejects direct `jai` commands for OpenCode, Git and hooks that lack a `"{task_id}"` argument. Existing conversations do not migrate automatically. Follow the [upgrade guide](upgrading.md) to back up your installation, switch launchers and verify isolation.
+
+### Optional: Add shared OpenCode skills
 
 Clone [agent-skills](https://github.com/addyosmani/agent-skills) on the host:
 
@@ -57,13 +73,13 @@ Clone [agent-skills](https://github.com/addyosmani/agent-skills) on the host:
 git clone https://github.com/addyosmani/agent-skills.git "$HOME/agent-skills"
 ```
 
-Choose [skill directories](https://github.com/addyosmani/agent-skills/tree/0.6.19/skills) after `--` or use `skills/` for all. Each install replaces `~/.config/opencode/skills/addyosmani/` inside jai. Keep local skills outside that directory.
+Choose [skill directories](https://github.com/addyosmani/agent-skills/tree/0.6.19/skills) after `--` or use `skills/` for all. Each install replaces the service account's `~/.config/opencode/skills/addyosmani/` on the host. Keep local skills outside that directory.
 
 ```bash
 (
   set -eo pipefail
   git -C "$HOME/agent-skills" archive 0.6.19 -- skills/code-review-and-quality skills/test-driven-development |
-    agent bash -ec '
+    as_abiline bash -ec '
       mkdir -p "$HOME/.config/opencode/skills"
       cd "$HOME/.config/opencode/skills"
       stage=$(mktemp -d .agent-skills.XXXXXXXX)
@@ -81,25 +97,22 @@ Look for `code-review-and-quality` and `test-driven-development` in the log. Req
 
 To update, run `git -C "$HOME/agent-skills" fetch --tags origin`, review the [new tag](https://github.com/addyosmani/agent-skills/tags) and rerun the install block with that tag.
 
-### Optional: Install RTK inside jai
+### Optional: Install RTK
 
-To shorten shell command output, install [RTK](https://github.com/rtk-ai/rtk) in the OpenCode jail:
+To shorten shell command output, download the [RTK v1.3.0 release](https://github.com/rtk-ai/rtk/releases/tag/v1.3.0) for your server and extract `rtk` into `$HOME/Downloads`. Install it alongside OpenCode and configure its hook as the service user on the host:
 
 ```sh
-agent bash -o pipefail -ec '
-  curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/v1.3.0/install.sh |
-    RTK_VERSION=v1.3.0 RTK_INSTALL_DIR="$HOME/.opencode/bin" sh
-'
+sudo install -o root -g root -m 0755 "$HOME/Downloads/rtk" /opt/abiline/bin/rtk
+as_abiline /opt/abiline/bin/rtk init -g --opencode --hook-only --no-patch
 agent rtk --version
-agent rtk init -g --opencode --hook-only --no-patch
 agent rtk hook opencode --agent build 'git status'
 ```
 
-Expect `rtk 1.3.0` and `{"command":"rtk git status"}`. Skip the installer's Claude Code step. After a task, check `agent rtk gain --history`.
+Expect `rtk 1.3.0` and `{"command":"rtk git status"}`. RTK history is private to each task.
 
 ## 3. Configure the server
 
-**Upgrading:** Keep your existing files and keys. Rename `server:` to `network:` and move `max_queued` to the top level beside `max_concurrent`. Keep `host`, `port` and any Unix socket settings under `network:`. The service rejects the old layout.
+**Upgrading:** Follow the [shared jail migration](upgrading.md) if needed. Keep your server keys. Rename `server:` to `network:` and move `max_queued` to the top level beside `max_concurrent`. Keep `host`, `port` and any Unix socket settings under `network:`. The service rejects the old layout.
 
 **New installation only:** Copy the [example configuration](abiline.yaml) and generate two independent keys:
 
@@ -221,11 +234,16 @@ Keep the strict jai commands in [abiline.yaml](abiline.yaml) for filesystem isol
 |---|---|---|
 | `agent.opencode_command` | `[opencode]` | Provide the launcher and executable. Leave `run`, session and model flags to Abiline. |
 | `workspace.git_command` | `[/usr/bin/git]` | Run Git in a separate jail from OpenCode. |
+| `workspace.cleanup_command` | Disabled | Trusted host command. Accept the task ID as the last argument and delete only that task's launcher state. |
 | `hooks.command` | `[/bin/sh, -s]` | Read the script from stdin in the worktree. |
 | `task_tags.<name>.setup` | Disabled | Accept the task ID as the last argument. Run from `/` with `PATH`, `HOME` and `LANG`. |
 | `task_tags.<name>.cleanup` | Disabled | Accept the task ID as the last argument. Run from `/` with any saved task variables. |
 
-Use a YAML list of literal arguments. Start with an absolute executable path or a command on `PATH`. Wrappers must forward arguments, stdin, stdout and exit status.
+Use a YAML list of literal arguments. Start with an absolute executable path or a command on `PATH`. In the OpenCode, Git and hook command lists, a whole argument `"{task_id}"` is replaced with the controller-generated task ID. Using it requires `workspace.cleanup_command`. There is no shell expansion. Wrappers must forward arguments, stdin, stdout and exit status.
+
+The supplied launcher names the jails `abiline-agent-<task_id>`, `abiline-git-<task_id>` and `abiline-hooks-<task_id>`. It pins storage to `~/.jai` for the service, overriding profile `storage` settings. Abiline rejects `JAI_CONFIG_DIR` in tag output and `agent.passthrough_environment` so task homes and cleanup use the same directory. Keep the homes and readiness markers across service restarts. Custom wrappers must enforce their own isolation.
+
+On finish, closure or expiry, Abiline waits for active work to stop and runs workspace cleanup from `/` with `PATH`, `HOME` and `LANG`. Abiline appends the task ID, so omit `"{task_id}"` from `workspace.cleanup_command`. This also covers untagged tasks and failed workspace preparation. Eligible tag cleanup follows even if workspace cleanup fails, unless process inactivity cannot be confirmed. Each command has the `hooks.timeout_seconds` deadline. Missing or failed cleanup leaves the task in `finalizing` and both commands may run again. Make both safe to repeat.
 
 For hooks, install each script with `sudo install -o root -g abiline -m 0640 before-run.sh /etc/abiline/` and set the matching path under `hooks`. Keep scratch files under `.abiline/`. Hooks must leave the rest of the checkout and index unchanged.
 
@@ -305,28 +323,28 @@ LIMIT 20;
 '
 ```
 
-Setup helper:
+Use the task ID and session ID from the same row. This works until task cleanup removes the home. Inspect it only when the task is idle. Use the root-installed CLI inside the task jail:
 
 ```bash
 as_abiline() (
   cd / || exit 1
   sudo -u abiline env -i HOME=/home/abiline PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 "$@"
 )
-agent() { as_abiline jai -C opencode -mstrict -D "$@"; }
+task=task_REPLACE_ME
+sid=ses_REPLACE_ME
+task_agent() { as_abiline jai -C opencode --storage=/home/abiline/.jai -mstrict -D -j "abiline-agent-$task" "$@"; }
 ```
 
 Session messages:
 
 ```bash
-agent opencode session export --standalone "$sid" | jq '.messages' | less
+task_agent /opt/abiline/bin/opencode session export --standalone "$sid" | jq '.messages' | less
 ```
 
 Logs:
 
 ```bash
-log=/home/abiline/.jai/opencode.home/.local/share/opencode/log/opencode.log
-
-sudo grep -F "$sid" "$log" | less
+task_agent sh -c 'grep -F "$1" "$HOME/.local/share/opencode/log/opencode.log"' sh "$sid" | less
 ```
 
 ### Problems
@@ -340,7 +358,7 @@ Follow `sudo journalctl -fu abiline.service`. After editing YAML or credentials,
 | Startup loop or `NAMESPACE` failure | Check `sudo systemctl cat abiline.service`, the installed binary and `/home/abiline/.jai`. Credentials must be root-only (0600); YAML must be readable by `abiline`. Check the first error in the journal. |
 | `startup recovery failed for task` and `Encrypted task data could not be read` | Check that `TASK_ENCRYPTION_KEY` matches the database. Restore the original key from backup and restart. A new random key cannot decrypt existing tasks. |
 | `can't cd to /run/user/...` in `ExecStartPre` or jai `move_mount` fails there | Check `loginctl show-user abiline -p Linger -p RuntimePath` and `systemctl status "user-runtime-dir@$(id -u abiline).service"`. Restore lingering with `sudo loginctl enable-linger abiline`. Keep `ProtectHome=read-only` and `ReadWritePaths`; `ProtectHome=yes` hides the required paths. |
-| `jai: filesystem error: cannot make canonical path` for `/home/abiline/.config/opencode` or a similar path | Remove extra `dir`, `dir!` and `rdir` grants for OpenCode and RTK from the jai profile. These refer to host directories. Use the [supplied profile](opencode.conf) and run `agent true` to verify jai starts before retrying the installation. |
+| `jai: filesystem error: cannot make canonical path` for `/home/abiline/.config/opencode` | Create the service account's host directory as in step 2. The [profile](opencode.conf) grants read-only access. Run `agent true` to verify jai starts. |
 | jai works manually but fails in the unit | Compare `sudo systemctl cat abiline.service` with the [example](abiline.service). `NoNewPrivileges=yes` disables jai's setuid launcher. Check for additional mount or namespace restrictions. |
 | `chdir: Permission denied` or Git/hook failure | Check `sudo namei -l /var/lib/abiline-worktrees` and [test the launchers](testing.md#test-all-four-jails). The server accepts an existing absolute, symlink-free directory owned by `abiline` (0700 or 0711). Use 0711 for the example's strict jai parent, 0700 for each task. Changing the parent does not move existing worktrees. |
 | A setup or passthrough variable is missing | jai 0.3 filters names including `DATABASE_URL`, `*_TOKEN` and `*_API_KEY` even when Abiline forwards them. `DB_NAME` passes by default. If needed, add `setenv NAME` after `conf .defaults` only in the profile that needs it. `default.conf` is shared by Git, hooks and tag commands. |

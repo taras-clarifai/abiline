@@ -1,5 +1,11 @@
 package common
 
+import (
+	"strings"
+
+	"github.com/google/uuid"
+)
+
 type EventReference struct {
 	ProjectID  int64  `json:"project_id"`
 	Target     string `json:"target"`
@@ -62,6 +68,11 @@ type InitResponse struct {
 	Tag    string `json:"tag,omitempty"`
 	// A pointer lets clients distinguish an explicit false from a missing value.
 	Created *bool `json:"created"`
+}
+
+func ValidateTaskID(taskID string) bool {
+	id, ok := strings.CutPrefix(taskID, "task_")
+	return ok && len(id) == 36 && uuid.Validate(id) == nil
 }
 
 const (

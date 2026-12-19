@@ -10,7 +10,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"gitlab.com/intmaker/abiline/pkg/common"
 )
+
+const TaskIDArgument = "{task_id}"
 
 var (
 	ErrAgentFailed    = errors.New("OpenCode execution failed")
@@ -51,6 +55,21 @@ func command(ctx context.Context, dir string, variables map[string]string, prefi
 	return cmd, nil
 }
 
+func (w Workspace) command(ctx context.Context, variables map[string]string, prefix []string, args ...string) (*exec.Cmd, error) {
+	if slices.Contains(prefix, TaskIDArgument) {
+		if !common.ValidateTaskID(w.TaskID) || prefix[0] == TaskIDArgument {
+			return nil, ErrWorkspaceIdentity
+		}
+		prefix = slices.Clone(prefix)
+		for i, arg := range prefix {
+			if arg == TaskIDArgument {
+				prefix[i] = w.TaskID
+			}
+		}
+	}
+	return command(ctx, w.Path, variables, prefix, args...)
+}
+
 func (w Workspace) RunOpenCode(runCtx context.Context, prefix []string, model, session, prompt string, variables map[string]string) (string, error) {
 	ctx, cancel := context.WithCancel(runCtx)
 	defer cancel()
@@ -58,7 +77,7 @@ func (w Workspace) RunOpenCode(runCtx context.Context, prefix []string, model, s
 	if model != "" {
 		args = append(args, "--model", model)
 	}
-	cmd, err := command(ctx, w.Path, variables, prefix, args...)
+	cmd, err := w.command(ctx, variables, prefix, args...)
 	if err != nil {
 		return "", err
 	}

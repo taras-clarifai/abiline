@@ -35,7 +35,7 @@ func (s *Service) submitTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) submit(ctx context.Context, request common.SubmitRequest, verified *verifiedControl) (common.ExecutionReceipt, error) {
-	if id, ok := strings.CutPrefix(request.TaskID, "task_"); ok && len(id) == 36 && uuid.Validate(id) == nil {
+	if common.ValidateTaskID(request.TaskID) {
 		common.LogAttrs(ctx).TaskID = request.TaskID
 	}
 	if err := s.validateTrigger(ctx, &request.Target, request.Event); err != nil {

@@ -42,7 +42,10 @@ var (
 	errDefaultEffort   = errors.New("agent.effort_levels.default is required when configuring effort levels")
 	errInvalidBot      = errors.New("control_bot must be a bot mention name without @")
 	errOpenCodeCommand = errors.New("invalid or unavailable agent.opencode_command")
+	errSharedJail      = errors.New("shared jai commands for OpenCode, Git or hooks are unsafe; migrate to the per-task launcher in docs/upgrading.md")
 	errGitCommand      = errors.New("invalid or unavailable workspace.git_command")
+	errCleanupCommand  = errors.New("invalid or unavailable workspace.cleanup_command")
+	errMissingCleanup  = errors.New("workspace.cleanup_command is required for launchers using {task_id}")
 	errHookCommand     = errors.New("invalid or unavailable hooks.command")
 	errTaskTag         = errors.New("task_tags requires valid tag names and executable setup or cleanup commands")
 	errTagUnavailable  = errors.New("configured commands for the reserved task tag are unavailable")
@@ -187,6 +190,7 @@ func (a AgentConfig) modelForEffort(effort string) string {
 
 type WorkspaceConfig struct {
 	GitCommand         []string `yaml:"git_command"`
+	CleanupCommand     []string `yaml:"cleanup_command"`
 	WorktreesDirectory string   `yaml:"worktrees_directory"`
 }
 
@@ -210,6 +214,10 @@ func (c *Config) validateSetupEnvironment(environment map[string]string) error {
 }
 
 func (e EnvironmentConfig) reserved(name string) bool {
+	// Workspace cleanup runs without task variables and must use the same jail storage.
+	if name == "JAI_CONFIG_DIR" {
+		return true
+	}
 	for _, prefix := range e.ReservedPrefixes {
 		if strings.HasPrefix(name, prefix) {
 			return true
@@ -419,14 +427,8 @@ func (cfg *Config) prepareShared() error {
 	if !mention.ValidBot(cfg.ControlBot) {
 		return errInvalidBot
 	}
-	if !runner.ResolveCommand(cfg.Agent.OpenCodeCommand) {
-		return errOpenCodeCommand
-	}
-	if !runner.ResolveCommand(cfg.Workspace.GitCommand) {
-		return errGitCommand
-	}
-	if !runner.ResolveCommand(cfg.Hooks.Command) {
-		return errHookCommand
+	if err := cfg.prepareCommands(); err != nil {
+		return err
 	}
 	if cfg.GitLab != nil {
 		if err := cfg.GitLab.validate(); err != nil || len(cfg.GitLab.AllowedUsers) == 0 || strings.Contains(cfg.Agent.Name, ",") {
@@ -461,6 +463,34 @@ func (cfg *Config) prepareShared() error {
 	}
 	if !filepath.IsAbs(cfg.RootDirectory) || filepath.Clean(cfg.RootDirectory) == "/" {
 		return errMissingRoot
+	}
+	return nil
+}
+
+func (cfg *Config) prepareCommands() error {
+	if !runner.ResolveCommand(cfg.Agent.OpenCodeCommand) {
+		return errOpenCodeCommand
+	}
+	if !runner.ResolveCommand(cfg.Workspace.GitCommand) {
+		return errGitCommand
+	}
+	cleanup := cfg.Workspace.CleanupCommand
+	if cleanup != nil && (!runner.ResolveCommand(cleanup) || slices.Contains(cleanup, runner.TaskIDArgument)) {
+		return errCleanupCommand
+	}
+	if !runner.ResolveCommand(cfg.Hooks.Command) {
+		return errHookCommand
+	}
+
+	for _, argv := range [][]string{cfg.Agent.OpenCodeCommand, cfg.Workspace.GitCommand, cfg.Hooks.Command} {
+		taskScoped := slices.Contains(argv, runner.TaskIDArgument)
+		// Migration guard for legacy direct jai commands. Custom wrappers own their isolation policy.
+		if !taskScoped && filepath.Base(argv[0]) == "jai" {
+			return errSharedJail
+		}
+		if taskScoped && len(cleanup) == 0 {
+			return errMissingCleanup
+		}
 	}
 	return nil
 }

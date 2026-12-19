@@ -7,7 +7,7 @@ Run from the checkout on Linux with Make, Go 1.26 and Git. The Make targets need
 | `make build` | Build `bin/abiline` and `bin/abi-cli` | None |
 | `make lint` | Check formatting and run `go vet` | None |
 | `make test` | Run unit and integration tests with local Git and simulated providers | None |
-| `make test-jails` | OpenCode binary, workspace Git, hook, tag setup and cleanup in strict jai | None |
+| `make test-jails` | Read-only CLI, task and role isolation, tag commands and cleanup in strict jai | None |
 | `make test-live-opencode` | Concurrent sessions and a follow-up with only the `opencode` profile | Three short prompts |
 | `make test-live` | All four jails, then the live session tests | Three short prompts |
 
@@ -15,9 +15,9 @@ To run one suite, use `make test-unit` or `make test-integration`. The jail and 
 
 ## Test with your existing OpenCode profile
 
-For the service account, keep the `agent` helper from [server installation](server-installation.md#2-install-opencode-inside-jai). Skip the next block and go straight to the model probe.
+For the service account, keep the `agent` helper from [server installation](server-installation.md#2-install-opencode-and-the-task-launcher). Skip the next block and go straight to the model probe.
 
-For your own profile, run this block outside jai with `JAI_MODE` unset. Leave `JAI_CONFIG_DIR` unset for `~/.jai`, or export the absolute directory containing `opencode.conf`.
+For your own profile, install the same root-owned CLI and launcher and configure a dedicated `abiline-login` jail as in server installation. Run this block outside jai with `JAI_MODE` unset. Leave `JAI_CONFIG_DIR` unset for `~/.jai`, or export the absolute directory containing `opencode.conf`. Keep jai storage in that directory. The live tests copy the login jail's provider credentials into disposable task homes.
 
 ```sh
 agent() (
@@ -25,7 +25,7 @@ agent() (
   launcher=$(command -v jai) || exit 1
   env -i HOME="$HOME" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
     JAI_CONFIG_DIR="$dir" ABILINE_LIVE_VALUE=synthetic-task-value \
-    "$launcher" -C opencode -mstrict -D "$@"
+    "$launcher" -C opencode --storage="$dir" -mstrict -D -j abiline-login "$@"
 )
 agent sh -ec 'echo "$JAI_MODE $JAI_JAIL $ABILINE_LIVE_VALUE"; command -v opencode'
 agent opencode --version
@@ -33,7 +33,7 @@ agent opencode auth list --standalone
 agent opencode models --standalone
 ```
 
-Expect `strict`, your jail name, `synthetic-task-value` and OpenCode v2.5.0 or v2.5.1.
+Expect `strict`, `abiline-login`, `synthetic-task-value`, `/opt/abiline/bin/opencode` and OpenCode v2.5.1.
 
 ### Probe the model
 
@@ -54,11 +54,11 @@ For your own profile, test concurrent sessions and a follow-up:
 make test-live-opencode
 ```
 
-Check for `PASS` and `ok`. The test sessions remain in the jail.
+Check for `PASS` and `ok`. Each task must be able to export its own session and unable to export the other's session. The test removes its task homes on exit.
 
 ## Test all four jails
 
-Use `opencode.conf` for OpenCode and `default.conf` for Git, hooks and tag commands. Keep parent directories private. Allow the `ABILINE_LIVE_VALUE` and `LIVE_*` test variables. Run `make test-jails` without model access or `make test-live` for the full suite:
+Use `opencode.conf` for OpenCode and `default.conf` for Git, hooks and tag commands. Allow the `ABILINE_LIVE_VALUE` and `LIVE_*` test variables. `make test-jails` checks that the CLI and installation directory are read-only and the second task cannot see the first task's home or temporary files. Both tasks must export their own synthetic session and return `Session not found` for the other's ID. The test verifies removal of the task homes, jail files and readiness markers. Run it without model access or use `make test-live` for the full suite:
 
 ```sh
 make test-jails
@@ -115,8 +115,8 @@ Use fresh tasks on the disposable installation. Watch `sudo journalctl -fu abili
 | Symptom | Check |
 |---|---|
 | `opencode: no such configuration file` or `ensure_dir` fails | Run outside jai as the profile owner. With jai 0.3, unset an empty `JAI_CONFIG_DIR` and remove trailing slashes from custom paths. |
-| `.../tmp/.../.jairc...: No such file or directory` | Reproduced with jai 0.3's optional `script? .jairc` loader. Disable that line in the service user's `.defaults` as in [server installation](server-installation.md#2-install-opencode-inside-jai). Keep the environment filters. |
-| Wrong CLI, missing login or empty variable | Check `command -v opencode` inside the strict jail. Put `setenv PATH=${HOME}/.opencode/bin:${PATH}` after `conf .defaults`. Check the jail name, storage and `setenv NAME` exceptions. The server does not inherit the host's `JAI_CONFIG_DIR`. |
+| `.../tmp/.../.jairc...: No such file or directory` | Reproduced with jai 0.3's optional `script? .jairc` loader. Disable that line in the service user's `.defaults` as in [server installation](server-installation.md#2-install-opencode-and-the-task-launcher). Keep the environment filters. |
+| Wrong CLI, missing login or empty variable | Check `command -v opencode` inside the strict jail, the [profile](opencode.conf), `abiline-login` and `setenv NAME` exceptions. The server does not inherit the host's `JAI_CONFIG_DIR`. |
 | `chdir` denied, mount error or Git preflight fails | Use local storage supporting id-mapped mounts. Outside the jail's private home and `/tmp`, every parent must be searchable by the jai UID. Point `ABILINE_LIVE_WORKTREES` at the prepared worktree parent, not the state directory or a VM shared folder. |
 | `abi-cli: create private state: link ... operation not permitted` | `init` needs hard links before it can reserve a task. Reproduced on `vboxsf`. Use a private directory on local storage, e.g. `ABI_WORKDIR=$(mktemp -d)` and `--state "$ABI_WORKDIR/first.json"`. |
 | `provider.no-route` or `Model unavailable` | Run `agent opencode auth list --standalone` and `agent opencode models --standalone` as the jail owner. A model listed on the host may be unavailable in the service profile. Sign in there and repeat the standalone probe. |

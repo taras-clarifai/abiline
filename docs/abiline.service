@@ -34,9 +34,10 @@ Delegate=no
 TimeoutStopSec=30s
 LimitCORE=0
 PrivateTmp=yes
-# Keep the jai profiles and persistent homes writable.
+# Task homes and launcher state. Shared tools and configuration are read-only.
 ProtectHome=read-only
 ReadWritePaths=/home/abiline/.jai
+ReadOnlyPaths=/opt/abiline/bin
 ProtectSystem=full
 
 [Install]

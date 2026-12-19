@@ -86,7 +86,7 @@ func (q *Queries) CompleteInitialization(ctx context.Context, arg CompleteInitia
 const finalizeIdleTask = `-- name: FinalizeIdleTask :exec
 UPDATE tasks SET lifecycle = 'finalized', setup_environment = NULL
 WHERE tasks.id = ? AND tasks.lifecycle = 'finalizing'
-AND (initialized_at IS NULL OR NOT tag_cleanup OR (tag_setup AND after_create_state = 'pending'))
+AND (initialized_at IS NULL OR (NOT workspace_cleanup AND (NOT tag_cleanup OR (tag_setup AND after_create_state = 'pending'))))
 AND NOT EXISTS (
     SELECT 1 FROM executions WHERE task_id = tasks.id AND status IN ('preparing', 'running', 'publishing', 'reconciling')
 )
@@ -103,7 +103,7 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup
 FROM tasks WHERE id = ?
 `
 
@@ -148,6 +148,7 @@ func (q *Queries) GetTaskByID(ctx context.Context, id string) (Task, error) {
 		&i.TagSetup,
 		&i.TagCleanup,
 		&i.Effort,
+		&i.WorkspaceCleanup,
 	)
 	return i, err
 }
@@ -158,7 +159,7 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup
 FROM tasks
 WHERE origin_repository = ? AND origin_type = ? AND origin_number = ?
 `
@@ -210,6 +211,7 @@ func (q *Queries) GetTaskByOrigin(ctx context.Context, arg GetTaskByOriginParams
 		&i.TagSetup,
 		&i.TagCleanup,
 		&i.Effort,
+		&i.WorkspaceCleanup,
 	)
 	return i, err
 }
@@ -220,7 +222,7 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup
 FROM tasks WHERE source_repository = ? AND pull_number = ?
 `
 
@@ -270,6 +272,7 @@ func (q *Queries) GetTaskByPull(ctx context.Context, arg GetTaskByPullParams) (T
 		&i.TagSetup,
 		&i.TagCleanup,
 		&i.Effort,
+		&i.WorkspaceCleanup,
 	)
 	return i, err
 }
@@ -372,7 +375,7 @@ func (q *Queries) ListInterruptedCleanups(ctx context.Context) ([]ListInterrupte
 }
 
 const listPendingCleanup = `-- name: ListPendingCleanup :many
-SELECT id, setup_environment, cleanup_attempts, tag,
+SELECT id, setup_environment, cleanup_attempts, tag, tag_cleanup, tag_setup, after_create_state, workspace_cleanup,
        origin_repository, origin_type, origin_number, source_repository, pull_number
 FROM tasks
 WHERE lifecycle = 'finalizing' AND initialized_at IS NOT NULL AND cleanup_running = 0 AND cleanup_after <= ?
@@ -387,6 +390,10 @@ type ListPendingCleanupRow struct {
 	SetupEnvironment []byte
 	CleanupAttempts  int64
 	Tag              string
+	TagCleanup       bool
+	TagSetup         bool
+	AfterCreateState string
+	WorkspaceCleanup bool
 	OriginRepository string
 	OriginType       string
 	OriginNumber     int64
@@ -408,6 +415,10 @@ func (q *Queries) ListPendingCleanup(ctx context.Context, cleanupAfter int64) ([
 			&i.SetupEnvironment,
 			&i.CleanupAttempts,
 			&i.Tag,
+			&i.TagCleanup,
+			&i.TagSetup,
+			&i.AfterCreateState,
+			&i.WorkspaceCleanup,
 			&i.OriginRepository,
 			&i.OriginType,
 			&i.OriginNumber,
@@ -601,6 +612,15 @@ func (q *Queries) RequestFinalization(ctx context.Context, arg RequestFinalizati
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const requireWorkspaceCleanup = `-- name: RequireWorkspaceCleanup :exec
+UPDATE tasks SET workspace_cleanup = 1 WHERE id = ?
+`
+
+func (q *Queries) RequireWorkspaceCleanup(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, requireWorkspaceCleanup, id)
+	return err
 }
 
 const reserveTask = `-- name: ReserveTask :execrows

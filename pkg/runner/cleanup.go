@@ -13,7 +13,7 @@ import (
 
 var ErrProcessActive = errors.New("process tree inactivity could not be verified")
 
-func TagCleanup(ctx context.Context, argv []string, taskID string, variables map[string]string) error {
+func Cleanup(ctx context.Context, argv []string, taskID string, variables map[string]string) error {
 	cmd, err := command(ctx, "/", variables, argv, taskID)
 	if err != nil {
 		return err

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -22,6 +23,8 @@ import (
 
 type liveConfig struct {
 	AgentLauncher     []string `yaml:"agent_launcher"`
+	AgentBinary       string   `yaml:"agent_binary"`
+	CleanupCommand    []string `yaml:"cleanup_command"`
 	GitCommand        []string `yaml:"git_command"`
 	HookCommand       []string `yaml:"hook_command"`
 	TagLauncher       []string `yaml:"tag_launcher"`
@@ -42,6 +45,9 @@ func liveCommands(t *testing.T) liveConfig {
 	var cfg liveConfig
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		t.Fatal(err)
+	}
+	if !filepath.IsAbs(cfg.AgentBinary) {
+		t.Fatal("use an absolute agent_binary")
 	}
 	if !common.ValidateEnvironmentName(cfg.ModeVariable) || !common.ValidateEnvironmentName(cfg.ConfigDirVariable) {
 		t.Fatal("invalid live mode_variable or config_dir_variable")
@@ -68,6 +74,87 @@ func (cfg liveConfig) resolve(t *testing.T, argv []string) []string {
 	return append([]string{"/usr/bin/env", cfg.ConfigDirVariable + "=" + configDir}, argv...)
 }
 
+type liveTask struct {
+	Workspace
+	storage   string
+	sessionID string
+	marker    string
+}
+
+func (task liveTask) jailPath(role string) string {
+	return filepath.Join(task.storage, "abiline-"+role+"-"+task.TaskID)
+}
+
+func (task liveTask) checkHome(t *testing.T, role string) {
+	t.Helper()
+	base := task.jailPath(role)
+	if info, err := os.Lstat(base + ".home"); err != nil || !info.IsDir() {
+		t.Fatalf("missing %s jail home: %v", role, err)
+	}
+	if role == "agent" {
+		if info, err := os.Lstat(base + ".ready"); err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("missing agent readiness marker: %v", err)
+		}
+	}
+}
+
+func (task liveTask) cleanup(t *testing.T, command []string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := Cleanup(ctx, command, task.TaskID, nil); err != nil {
+		t.Error(err)
+	}
+	for _, role := range []string{"agent", "git", "hooks"} {
+		base := task.jailPath(role)
+		for _, suffix := range []string{".home", ".ready", ".jail"} {
+			if _, err := os.Lstat(base + suffix); !os.IsNotExist(err) {
+				t.Errorf("cleanup did not remove %s: %v", base+suffix, err)
+			}
+		}
+	}
+	if err := os.RemoveAll(task.Path); err != nil {
+		t.Error(err)
+	}
+}
+
+func (cfg liveConfig) newTasks(t *testing.T, ctx context.Context, root string) [2]liveTask {
+	t.Helper()
+	removeHomes := cfg.resolve(t, cfg.CleanupCommand)
+	storage := os.Getenv(cfg.ConfigDirVariable)
+	if storage == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		storage = filepath.Join(home, ".jai")
+	}
+	parent := os.Getenv("ABILINE_LIVE_WORKTREES")
+	if parent == "" {
+		parent = root
+	} else if !filepath.IsAbs(parent) {
+		t.Fatal("ABILINE_LIVE_WORKTREES must be an absolute path")
+	}
+	var tasks [2]liveTask
+	for i := range tasks {
+		path, err := os.MkdirTemp(parent, "abiline-live-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		task := &tasks[i]
+		task.Path = path
+		task.TaskID = "task_" + uuid.NewString()
+		task.storage = storage
+		t.Cleanup(func() { task.cleanup(t, removeHomes) })
+		if _, err := controllerGit(ctx, path, nil, "init", "--template="); err != nil {
+			t.Fatal(err)
+		}
+		task.sessionID = "ses_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+		task.marker = "abiline-live-" + uuid.NewString()
+	}
+	return tasks
+}
+
 func TestLiveOpenCode(t *testing.T) {
 	cfg := liveCommands(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
@@ -82,10 +169,11 @@ func TestLiveOpenCode(t *testing.T) {
 	t.Setenv("TASK_ENCRYPTION_KEY", "synthetic-controller-key-for-state")
 	environment := map[string]string{"ABILINE_LIVE_VALUE": "synthetic-task-value"}
 	launcher := cfg.resolve(t, cfg.AgentLauncher)
-	prefix := append(slices.Clone(launcher), "opencode")
-	probe := func(t *testing.T, path string, args ...string) []byte {
+	prefix := append(slices.Clone(launcher), cfg.AgentBinary)
+	tasks := cfg.newTasks(t, ctx, root)
+	probe := func(t *testing.T, task liveTask, args ...string) []byte {
 		t.Helper()
-		cmd, err := command(ctx, path, environment, launcher, args...)
+		cmd, err := task.command(ctx, environment, launcher, args...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -97,48 +185,76 @@ func TestLiveOpenCode(t *testing.T) {
 		return output
 	}
 
-	var spaces [2]Workspace
-	var sessions, markers [2]string
-	parent := os.Getenv("ABILINE_LIVE_WORKTREES")
-	if parent == "" {
-		parent = root
-	} else if !filepath.IsAbs(parent) {
-		t.Fatal("ABILINE_LIVE_WORKTREES must be an absolute path")
-	}
-	for i := range spaces {
-		path, err := os.MkdirTemp(parent, "abiline-live-")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			if err := os.RemoveAll(path); err != nil {
-				t.Error(err)
-			}
-		})
-		spaces[i].Path = path
-		if _, err := controllerGit(ctx, path, nil, "init", "--template="); err != nil {
-			t.Fatal(err)
-		}
-		sessions[i] = "ses_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-		markers[i] = "abiline-live-" + uuid.NewString()
-	}
-	probe(t, spaces[0].Path, "/bin/sh", "-ec", `
+	probe(t, tasks[0], "/bin/sh", "-ec", `
 		test "$(printenv "$3")" = strict
 		test -w .
 		test ! -r "$1"
 		test ! -r "$2"
+		test "$(command -v opencode)" = "$4"
+		test -x "$4"
+		test ! -w "$4"
+		test ! -w "$(dirname "$4")"
+		test -d "$HOME/.config/opencode"
+		test ! -w "$HOME/.config/opencode"
 		test "$ABILINE_LIVE_VALUE" = synthetic-task-value
 		test -z "${ABI_AGENT_API_KEY+x}${GITHUB_PAT+x}${TASK_ENCRYPTION_KEY+x}"
-	`, "live-check", controllerFile, filepath.Join(spaces[1].Path, ".git", "HEAD"), cfg.ModeVariable)
-	version := strings.TrimSpace(string(probe(t, spaces[0].Path, "opencode", "--version")))
+	`, "live-check", controllerFile, filepath.Join(tasks[1].Path, ".git", "HEAD"), cfg.ModeVariable, cfg.AgentBinary)
+	sentinel := "." + tasks[0].marker
+	probe(t, tasks[0], "/bin/sh", "-ec", `
+		printf synthetic > "$HOME/$1"
+		printf synthetic > "/tmp/$1"
+	`, "live-check", sentinel)
+	probe(t, tasks[1], "/bin/sh", "-ec", `
+		test ! -e "$HOME/$1"
+		test ! -e "/tmp/$1"
+	`, "live-check", sentinel)
+	probe(t, tasks[0], "/bin/sh", "-ec", `test "$(cat "$HOME/$1")" = synthetic`, "live-check", sentinel)
+	for _, task := range tasks {
+		task.checkHome(t, "agent")
+	}
+	version := strings.TrimSpace(string(probe(t, tasks[0], cfg.AgentBinary, "--version")))
 	switch strings.TrimPrefix(strings.TrimPrefix(version, "opencode "), "v") {
 	case "2.5.0", "2.5.1":
 	default:
 		t.Fatalf("expected OpenCode v2.5.0 or v2.5.1, got %q", version)
 	}
 
+	exportIsolated := func(t *testing.T, owner int, sid string) []byte {
+		t.Helper()
+		args := []string{cfg.AgentBinary, "session", "export", "--standalone", sid}
+		output := probe(t, tasks[owner], args...)
+		var session struct {
+			Info struct{ ID string }
+		}
+		if err := json.Unmarshal(output, &session); err != nil || session.Info.ID != sid {
+			t.Fatal("owner could not export the expected session")
+		}
+		cmd, err := tasks[1-owner].command(ctx, environment, launcher, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		superviseProcess(cmd)
+		other, err := cmd.Output()
+		if inactiveErr := verifyInactive(ctx, cmd); inactiveErr != nil {
+			t.Fatal(inactiveErr)
+		}
+		exit, ok := errors.AsType[*exec.ExitError](err)
+		if !ok || exit.ExitCode() != 1 || len(other) != 0 || strings.TrimSpace(string(exit.Stderr)) != "Session not found: "+sid {
+			t.Fatalf("sibling export did not report the expected missing session: %v", err)
+		}
+		return output
+	}
+
 	if !t.Run("Jails", func(t *testing.T) {
-		space := spaces[0]
+		var synthetic [2]string
+		for i, task := range tasks {
+			synthetic[i] = "ses_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+			probe(t, task, cfg.AgentBinary, "api", "--standalone", "post", "/api/session", "--data", `{"id":"`+synthetic[i]+`"}`)
+		}
+		for i, sid := range synthetic {
+			exportIsolated(t, i, sid)
+		}
+		space := tasks[0]
 		space.GitCommand = cfg.resolve(t, cfg.GitCommand)
 		hookCommand := cfg.resolve(t, cfg.HookCommand)
 		tagLauncher := cfg.resolve(t, cfg.TagLauncher)
@@ -149,10 +265,7 @@ func TestLiveOpenCode(t *testing.T) {
 		if top, err := space.localGit(ctx, "rev-parse", "--show-toplevel"); err != nil || top != space.Path {
 			t.Fatalf("workspace Git preflight failed: %q, %v", top, err)
 		}
-		sentinel := "." + markers[0]
-		probe(t, space.Path, "/bin/sh", "-ec", `printf synthetic > "$HOME/$1"`, "live-check", sentinel)
-		defer probe(t, space.Path, "/bin/sh", "-ec", `rm -- "$HOME/$1"`, "live-check", sentinel)
-		sibling := filepath.Join(spaces[1].Path, ".git", "HEAD")
+		sibling := filepath.Join(tasks[1].Path, ".git", "HEAD")
 		// Run the probe through Git itself: a direct host Git also passes rev-parse.
 		const gitProbe = `alias.abiline-check=!f() {
 			test "$(printenv "$1")" = strict &&
@@ -189,6 +302,8 @@ func TestLiveOpenCode(t *testing.T) {
 		if err := space.Hook(ctx, hookCommand, script, variables); err != nil {
 			t.Fatalf("hook preflight failed: %v", err)
 		}
+		space.checkHome(t, "git")
+		space.checkHome(t, "hooks")
 		if data, err := os.ReadFile(filepath.Join(space.Path, ".abiline", "hook")); err != nil || string(data) != "ok\n" {
 			t.Fatalf("hook did not write the assigned workspace: %v", err)
 		}
@@ -206,7 +321,7 @@ func TestLiveOpenCode(t *testing.T) {
 			test "$1" = task_live
 			test ! -r "$LIVE_WORKSPACE/.abiline/hook"
 		`, "cleanup")
-		if err := TagCleanup(ctx, cleanup, "task_live", variables); err != nil {
+		if err := Cleanup(ctx, cleanup, "task_live", variables); err != nil {
 			t.Fatalf("cleanup preflight failed: %v", err)
 		}
 	}) {
@@ -219,11 +334,11 @@ func TestLiveOpenCode(t *testing.T) {
 			t.Fatal("set ABILINE_LIVE_MODEL=opencode/big-pickle")
 		}
 		t.Run("ConcurrentSessions", func(t *testing.T) {
-			for i, space := range spaces {
-				t.Run(sessions[i], func(t *testing.T) {
+			for _, task := range tasks {
+				t.Run(task.sessionID, func(t *testing.T) {
 					t.Parallel()
-					prompt := "Reply with OK. Do not use any tools or change files. Remember this identifier: " + markers[i]
-					if report, err := space.RunOpenCode(ctx, prefix, model, sessions[i], prompt, environment); err != nil {
+					prompt := "Reply with OK. Do not use any tools or change files. Remember this identifier: " + task.marker
+					if report, err := task.RunOpenCode(ctx, prefix, model, task.sessionID, prompt, environment); err != nil {
 						t.Fatal(err)
 					} else if strings.TrimSpace(report) == "" {
 						t.Fatal("no model response")
@@ -235,29 +350,29 @@ func TestLiveOpenCode(t *testing.T) {
 			return
 		}
 		const followup = "Reply with OK again. Do not use any tools or change files."
-		if _, err := spaces[0].RunOpenCode(ctx, prefix, model, sessions[0], followup, environment); err != nil {
+		if _, err := tasks[0].RunOpenCode(ctx, prefix, model, tasks[0].sessionID, followup, environment); err != nil {
 			t.Fatal(err)
 		}
-		for i, space := range spaces {
-			output := probe(t, space.Path, "opencode", "session", "export", "--standalone", sessions[i])
-			if !json.Valid(output) || !bytes.Contains(output, []byte(markers[i])) || bytes.Contains(output, []byte(markers[1-i])) ||
+		for i, task := range tasks {
+			output := exportIsolated(t, i, task.sessionID)
+			if !bytes.Contains(output, []byte(task.marker)) || bytes.Contains(output, []byte(tasks[1-i].marker)) ||
 				bytes.Contains(output, []byte(followup)) != (i == 0) {
 				t.Fatal("exported session did not contain the expected isolated conversation history")
 			}
 		}
 
-		if _, err := spaces[1].RunOpenCode(ctx, prefix, "opencode/abiline-nonexistent", sessions[1], "Reply with OK.", environment); !errors.Is(err, ErrAgentFailed) {
+		if _, err := tasks[1].RunOpenCode(ctx, prefix, "opencode/abiline-nonexistent", tasks[1].sessionID, "Reply with OK.", environment); !errors.Is(err, ErrAgentFailed) {
 			t.Fatalf("invalid model did not report an agent failure: %v", err)
 		}
 		deadline, stop := context.WithTimeout(ctx, 5*time.Second)
 		defer stop()
 		waiting := append(slices.Clone(launcher), "/bin/sh", "-ec",
 			`opencode --version >/dev/null; : > timeout-started; exec sleep 60`, "live-timeout")
-		_, err := spaces[1].RunOpenCode(deadline, waiting, model, sessions[1], "Reply with OK.", environment)
+		_, err := tasks[1].RunOpenCode(deadline, waiting, model, tasks[1].sessionID, "Reply with OK.", environment)
 		if !errors.Is(deadline.Err(), context.DeadlineExceeded) || !errors.Is(err, ErrAgentFailed) {
 			t.Fatalf("command did not stop on the agent deadline: context %v, run %v", deadline.Err(), err)
 		}
-		if _, err := os.Stat(filepath.Join(spaces[1].Path, "timeout-started")); err != nil {
+		if _, err := os.Stat(filepath.Join(tasks[1].Path, "timeout-started")); err != nil {
 			t.Fatalf("deadline expired before the command started: %v", err)
 		}
 	})

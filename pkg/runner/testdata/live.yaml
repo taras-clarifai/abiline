@@ -1,9 +1,11 @@
 # Launcher prefix for the CLI and shell probes. The test appends the executable.
-agent_launcher: [jai, -C, opencode, -mstrict]
+agent_launcher: [/usr/local/bin/abiline-jai, agent, "{task_id}"]
+agent_binary: /opt/abiline/bin/opencode
+cleanup_command: [/usr/local/bin/abiline-jai, cleanup]
 # Workspace Git command, including the executable, in its own strict home.
-git_command: [jai, -C, default, -mstrict, -j, abiline-git, /usr/bin/git]
+git_command: [/usr/local/bin/abiline-jai, git, "{task_id}", /usr/bin/git]
 # Receive a hook on stdin with the assigned workspace as the working directory.
-hook_command: [jai, -C, default, -mstrict, -j, abiline-hooks, /bin/sh, -s]
+hook_command: [/usr/local/bin/abiline-jai, hooks, "{task_id}", /bin/sh, -s]
 # Run tag setup and cleanup in a separate home with no working directory grant.
 tag_launcher: [jai, -C, default, -mstrict, -j, abiline-cleanup, -D]
 # Must be unset on the host and report "strict" inside the jail.

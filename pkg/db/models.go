@@ -117,4 +117,5 @@ type Task struct {
 	TagSetup                 bool
 	TagCleanup               bool
 	Effort                   string
+	WorkspaceCleanup         bool
 }

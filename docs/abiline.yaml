@@ -30,8 +30,8 @@ control_bot: abi
 agent:
   # Set the progress label prefix, e.g. "abi: finished".
   name: abi
-  # Use strict jai to isolate OpenCode from server files.
-  opencode_command: [jai, -C, opencode, -mstrict, opencode]
+  # One strict home per task. The executable is installed by root.
+  opencode_command: [/usr/local/bin/abiline-jai, agent, "{task_id}", /opt/abiline/bin/opencode]
   # Omit effort_levels to let OpenCode choose the model.
   effort_levels:
     default:
@@ -63,8 +63,10 @@ workspace:
   # Pre-create this searchable but unlistable parent (0711) for strict jai.
   # Omit for direct commands to use worktrees/ under the private state root.
   worktrees_directory: /var/lib/abiline-worktrees
-  # Run workspace Git in its own strict home.
-  git_command: [jai, -C, default, -mstrict, -j, abiline-git, /usr/bin/git]
+  # Git and hooks have separate homes, also scoped to a single task.
+  git_command: [/usr/local/bin/abiline-jai, git, "{task_id}", /usr/bin/git]
+  # Runs on the host after active work stops. Abiline appends the task ID.
+  cleanup_command: [/usr/local/bin/abiline-jai, cleanup]
 
 environment:
   # Finalize idle tasks after 48 hours; completion resets the timer.
@@ -77,7 +79,7 @@ environment:
 # Optional scripts. Use absolute paths readable by the service account.
 hooks:
   # Read each script on stdin in the assigned worktree, with a separate strict home.
-  command: [jai, -C, default, -mstrict, -j, abiline-hooks, /bin/sh, -s]
+  command: [/usr/local/bin/abiline-jai, hooks, "{task_id}", /bin/sh, -s]
   # Deadline in seconds for each hook, tag setup and cleanup attempt.
   timeout_seconds: 120
   # Once per new worktree. Keep any scratch files under .abiline/.

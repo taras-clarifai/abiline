@@ -1,0 +1,73 @@
+#!/bin/bash -p
+set -euo pipefail
+umask 077
+
+(( $# >= 2 )) || exit 2
+role=$1
+task=$2
+shift 2
+[[ $task =~ ^task_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || exit 2
+dir=${JAI_CONFIG_DIR:-$HOME/.jai}
+[[ $dir = /* && $dir != / && -d $dir && -O $dir && ! -L $dir ]] || exit 2
+export JAI_CONFIG_DIR="$dir"
+
+empty_dir() {
+    local path=$1
+    [[ -d $path ]] || return 0
+
+    # Batch read-only caches. Inaccessible or overlong paths need in-place repair before descent.
+    local -a dirs=(find -P "$path" -xdev -type d -uid "$EUID" ! -perm -0700)
+    if ! "${dirs[@]}" -exec /usr/bin/chmod u+rwx -- {} + 2>/dev/null; then
+        "${dirs[@]}" -execdir /usr/bin/chmod u+rwx -- {} \;
+    fi
+    find -P "$path" -xdev -mindepth 1 -delete
+}
+
+if [[ $role = cleanup ]]; then
+    cd /
+    tmp=/run/jai/$(id -un)/tmp
+    for role in agent git hooks; do
+        jail=abiline-$role-$task
+        empty_dir "$dir/$jail.home"
+        empty_dir "$tmp/$jail"
+        empty_dir "$tmp/.run/$jail"
+        empty_dir "$tmp/.shm/$jail"
+        if [[ -d $dir/$jail.home ]]; then
+            rmdir -- "$dir/$jail.home"
+        fi
+        rm -f -- "$dir/$jail.jail" "$dir/$jail.ready"
+    done
+    exit 0
+fi
+
+# Neither side of the credential transfer gets the checkout or task environment.
+import_credentials() (
+    cd /
+    clean=(env -i HOME="$HOME" PATH="$PATH" LANG=C.UTF-8 JAI_CONFIG_DIR="$dir"
+           jai -C opencode --storage="$dir" -mstrict -D)
+    cli=/opt/abiline/bin/opencode
+    "${clean[@]}" -j abiline-login "$cli" auth export --standalone </dev/null |
+        "${clean[@]}" -j "$1" "$cli" auth import --standalone >/dev/null
+)
+
+jail=abiline-$role-$task
+home=$dir/$jail.home
+[[ ! -L $home ]] || exit 1
+case "$role" in
+    git|hooks) profile=default ;;
+    agent)
+        profile=opencode
+        ready=$dir/$jail.ready
+        [[ ! -L $ready ]] || exit 1
+        if [[ -f $ready ]]; then
+            [[ -d $home ]] || exit 1
+        else
+            [[ ! -L $dir/abiline-login.home ]] || exit 1
+            import_credentials "$jail"
+            [[ -d $home && -O $home && ! -L $home ]] || exit 1
+            : > "$ready"
+        fi
+        ;;
+    *) exit 2 ;;
+esac
+exec jai -C "$profile" --storage="$dir" -mstrict -j "$jail" "$@"

@@ -26,7 +26,7 @@ func (w Workspace) Hook(ctx context.Context, prefix []string, path string, varia
 	if err != nil {
 		return errors.Join(ErrHookChanges, err)
 	}
-	cmd, err := command(ctx, w.Path, variables, prefix)
+	cmd, err := w.command(ctx, variables, prefix)
 	if err != nil {
 		return ErrHookFailed
 	}

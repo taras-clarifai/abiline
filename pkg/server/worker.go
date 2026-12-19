@@ -213,7 +213,7 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 	}
 	agentEnvironment := s.passthroughEnvironment()
 	maps.Copy(agentEnvironment, environment)
-	if err := s.hook(ctx, space, task.ID, "before_run", s.cfg.Hooks.BeforeRun, environment); err != nil {
+	if err := s.hook(ctx, space, "before_run", s.cfg.Hooks.BeforeRun, environment); err != nil {
 		return outcome, err
 	}
 	model := s.cfg.Agent.modelForEffort(task.Effort)
@@ -240,7 +240,7 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 	}
 	secrets := s.secretValues(agentEnvironment)
 	outcome.summary = strings.TrimSpace(redactValues(summary, secrets))
-	if hookErr := s.hook(ctx, space, task.ID, "after_run", s.cfg.Hooks.AfterRun, environment); hookErr != nil {
+	if hookErr := s.hook(ctx, space, "after_run", s.cfg.Hooks.AfterRun, environment); hookErr != nil {
 		return outcome, hookErr
 	}
 	if err != nil {
@@ -259,7 +259,7 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 	if !changed {
 		return outcome, nil
 	}
-	if err := s.hook(ctx, space, task.ID, "before_publish", s.cfg.Hooks.BeforePublish, environment); err != nil {
+	if err := s.hook(ctx, space, "before_publish", s.cfg.Hooks.BeforePublish, environment); err != nil {
 		return outcome, err
 	}
 	if names := s.cfg.Environment.PublishableNames; len(names) != 0 {
@@ -357,7 +357,7 @@ func (s *Service) prepareTaskEnvironment(ctx context.Context, space runner.Works
 			return nil, safePhaseError(err, errTagSetup)
 		}
 	}
-	if err := s.hook(ctx, space, task.ID, "after_create", s.cfg.Hooks.AfterCreate, environment); err != nil {
+	if err := s.hook(ctx, space, "after_create", s.cfg.Hooks.AfterCreate, environment); err != nil {
 		return nil, err
 	}
 	if err := s.store.CompleteCreateHook(ctx, task.ID); err != nil {
@@ -386,13 +386,13 @@ func (s *Service) setupTag(ctx context.Context, command []string, id string) (ma
 	return environment, err
 }
 
-func (s *Service) hook(ctx context.Context, space runner.Workspace, taskID, phase, path string, environment map[string]string) error {
+func (s *Service) hook(ctx context.Context, space runner.Workspace, phase, path string, environment map[string]string) error {
 	if path == "" {
 		return nil
 	}
 	s.logger.DebugContext(ctx, "starting workspace hook", "hook", phase, "timeout_seconds", s.cfg.Hooks.TimeoutSeconds)
 	if err := s.store.SetHookInProgress(ctx, db.SetHookInProgressParams{
-		ID:             taskID,
+		ID:             space.TaskID,
 		HookInProgress: 1,
 	}); err != nil {
 		s.logError(ctx, "cannot start workspace hook", err, "hook", phase)
@@ -415,7 +415,7 @@ func (s *Service) hook(ctx context.Context, space runner.Workspace, taskID, phas
 	record, stop := recordContext(ctx)
 	defer stop()
 	if writeErr := s.store.SetHookInProgress(record, db.SetHookInProgressParams{
-		ID: taskID,
+		ID: space.TaskID,
 	}); writeErr != nil {
 		s.logError(ctx, "cannot record workspace hook completion", writeErr, "hook", phase)
 		return errExecutionState
@@ -514,6 +514,17 @@ func (s *Service) prepare(ctx context.Context, id string) (runner.Workspace, db.
 	if task.HookInProgress != 0 {
 		return runner.Workspace{}, task, errHookUnresolved
 	}
+	cleanupConfigured := len(s.cfg.Workspace.CleanupCommand) != 0
+	if task.WorkspaceCleanup && !cleanupConfigured {
+		return runner.Workspace{}, task, errCleanupCommand
+	}
+	// Even a failed checkout can leave a workspace Git jail behind.
+	if cleanupConfigured && !task.WorkspaceCleanup {
+		if err := s.store.RequireWorkspaceCleanup(ctx, task.ID); err != nil {
+			return runner.Workspace{}, task, err
+		}
+		task.WorkspaceCleanup = true
+	}
 	if task.Branch == "" {
 		task.Branch = "agent/" + task.ID
 	}
@@ -577,6 +588,7 @@ func (s *Service) workspace(task db.Task) runner.Workspace {
 		fetchBranch = task.Branch
 	}
 	return runner.Workspace{
+		TaskID:     task.ID,
 		Path:       filepath.Join(s.cfg.WorktreesPath, task.ID),
 		Repository: filepath.Join(s.cfg.RepositoriesPath, task.ID),
 		Remote:     s.remoteURL(task.SourceRepository),

@@ -24,6 +24,7 @@ var (
 )
 
 type Workspace struct {
+	TaskID     string
 	Path       string
 	Repository string
 	Remote     string
@@ -306,7 +307,7 @@ func (w Workspace) localGit(ctx context.Context, args ...string) (string, error)
 func (w Workspace) localCommand(ctx context.Context, args ...string) (*exec.Cmd, error) {
 	options := []string{"--no-replace-objects", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null",
 		"-c", "core.fsmonitor=false"}
-	cmd, err := command(ctx, w.Path, nil, w.GitCommand, append(options, args...)...)
+	cmd, err := w.command(ctx, nil, w.GitCommand, append(options, args...)...)
 	if err != nil {
 		return nil, err
 	}

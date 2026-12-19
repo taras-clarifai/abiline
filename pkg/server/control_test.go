@@ -631,6 +631,9 @@ func TestIntegrationFinishIdleTaskCleanup(t *testing.T) {
 	service := workerFixture(t, controlComment("103", "@abi task-finish"))
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
+	service.cfg.Workspace.CleanupCommand = []string{"/bin/sh", "-euc", `
+		test -z "${DB_NAME+x}"
+		echo "workspace $1" >> "$HOME/cleaned"`, "cleanup"}
 	service.cfg.TaskTags = map[string]TaskTagConfig{
 		"db": {
 			Setup:   environmentCommand(t, map[string]string{"DB_NAME": "fixture"}),
@@ -664,7 +667,7 @@ func TestIntegrationFinishIdleTaskCleanup(t *testing.T) {
 	if err != nil || task.Lifecycle != "finalized" || task.SetupEnvironment != nil {
 		t.Fatalf("cleanup: %s %v", task.Lifecycle, err)
 	}
-	if data, err := os.ReadFile(filepath.Join(dir, "cleaned")); err != nil || string(data) != "fixture "+id+"\n" {
+	if data, err := os.ReadFile(filepath.Join(dir, "cleaned")); err != nil || string(data) != "workspace "+id+"\nfixture "+id+"\n" {
 		t.Fatalf("cleanup: %q %v", data, err)
 	}
 }

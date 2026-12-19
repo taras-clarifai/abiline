@@ -16,6 +16,9 @@ func TestLoadConfig(t *testing.T) {
 	if err := os.Symlink("/bin/false", opencode); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink("/bin/false", filepath.Join(dir, "jai")); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", dir)
 	t.Setenv("STATE_DIRECTORY", filepath.Join(t.TempDir(), "state"))
 	t.Setenv("ABI_AGENT_API_KEY", "dummy-api-key")
@@ -48,6 +51,9 @@ func TestLoadConfig(t *testing.T) {
 	}
 	if got := cfg.Agent.modelForEffort(""); got != "" {
 		t.Fatalf("model without effort configuration = %q, want OpenCode's default", got)
+	}
+	if cfg.validSetupName("JAI_CONFIG_DIR") {
+		t.Fatal("tag setup could redirect task homes away from workspace cleanup")
 	}
 
 	configs, err = LoadConfigs(strings.NewReader("agent: {effort_levels: {default: {model: provider/standard, reasoning_level: low}}}"))
@@ -130,6 +136,11 @@ task_tags:
 		"agent: {opencode_command: []}",
 		"agent: {opencode_command: [tools/opencode]}",
 		"agent: {opencode_command: [missing]}",
+		"agent: {opencode_command: [jai, -C, opencode, -mstrict, opencode]}",
+		"agent: {opencode_command: [jai, -mstrict, -j, shared, -C, opencode, /opt/abiline/bin/opencode]}",
+		"workspace: {git_command: [jai, -mstrict, -j, abiline-git, /usr/bin/git]}",
+		"hooks: {command: [jai, -mstrict, -j, abiline-hooks, /bin/sh, -s]}",
+		`agent: {opencode_command: [opencode, "{task_id}"]}`,
 		"agent: {default_model: provider/standard}",
 		"agent: {default_reasoning_level: low}",
 		"agent: {effort_levels: {default: {model: provider/standard}, medium: {model: provider/other}}}",
@@ -142,6 +153,9 @@ task_tags:
 		"agent: {effort_levels: {default: {model: provider/large, reasoning_level: 'very high'}}}",
 		`agent: {opencode_command: [opencode, "arg\0"]}`,
 		"workspace: {git_command: []}",
+		"workspace: {cleanup_command: []}",
+		"workspace: {cleanup_command: [missing]}",
+		`workspace: {cleanup_command: [/bin/true, "{task_id}"]}`,
 		"hooks: {command: [missing]}",
 		"cleanup: {command: [/bin/sh, -s]}",
 		"task_tags: {bad/name: {setup: [/bin/true]}}",
@@ -158,6 +172,7 @@ task_tags:
 		"environment: {publishable_names: [SERVICE_URL]}\nagent: {passthrough_environment: [SERVICE_URL]}",
 		"environment: {reserved_prefixes: [BOX_]}\nagent: {passthrough_environment: [BOX_CONFIG]}",
 		"agent: {passthrough_environment: [ABI_AGENT_API_KEY]}",
+		"agent: {passthrough_environment: [JAI_CONFIG_DIR]}",
 		"max_concurrent: 0",
 		"max_queued: 0",
 		"max_queued: -1",
