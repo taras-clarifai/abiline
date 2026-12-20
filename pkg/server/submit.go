@@ -84,7 +84,7 @@ func (s *Service) queueVerified(ctx context.Context, request common.SubmitReques
 	var queued bool
 	err := s.queueTransaction(ctx, func(q *db.Queries) error {
 		var err error
-		reply, queued, err = s.enqueue(ctx, q, request, digest)
+		reply, queued, err = s.enqueue(ctx, q, request, digest, common.IssueSource{})
 		return err
 	})
 	if err == nil && queued {
@@ -134,7 +134,7 @@ func (s *Service) taskForEnqueue(ctx context.Context, q *db.Queries, request com
 	return q.GetTaskByID(ctx, task.ID)
 }
 
-func (s *Service) enqueue(ctx context.Context, q *db.Queries, request common.SubmitRequest, digest []byte) (common.ExecutionReceipt, bool, error) {
+func (s *Service) enqueue(ctx context.Context, q *db.Queries, request common.SubmitRequest, digest []byte, source common.IssueSource) (common.ExecutionReceipt, bool, error) {
 	reply, err := s.findReceipt(ctx, q, request, digest)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return reply, false, err
@@ -157,17 +157,19 @@ func (s *Service) enqueue(ctx context.Context, q *db.Queries, request common.Sub
 	}
 	id := "exec_" + uuid.NewString()
 	execution := db.EnqueueExecutionParams{
-		ID:               id,
-		TaskID:           request.TaskID,
-		TargetRepository: request.Target.Repository,
-		TargetType:       request.Target.Type,
-		TargetNumber:     int64(request.Target.Number),
-		EventType:        request.Event.Type,
-		EventID:          request.Event.ID,
-		ReviewedSha:      request.Event.HeadSHA,
-		Receipt:          digest,
-		Message:          s.cipher.Seal("executions", id, "message", request.Message),
-		Context:          s.cipher.Seal("executions", id, "context", request.Context),
+		ID:                id,
+		TaskID:            request.TaskID,
+		TargetRepository:  request.Target.Repository,
+		TargetType:        request.Target.Type,
+		TargetNumber:      int64(request.Target.Number),
+		EventType:         request.Event.Type,
+		EventID:           request.Event.ID,
+		ReviewedSha:       request.Event.HeadSHA,
+		Receipt:           digest,
+		Message:           s.cipher.Seal("executions", id, "message", request.Message),
+		Context:           s.cipher.Seal("executions", id, "context", request.Context),
+		RestartRepository: source.Repository,
+		RestartBaseBranch: source.BaseBranch,
 	}
 	if err := q.EnqueueExecution(ctx, execution); err != nil {
 		return reply, false, err
@@ -181,10 +183,7 @@ func (s *Service) enqueue(ctx context.Context, q *db.Queries, request common.Sub
 func (s *Service) activateQueuedTask(ctx context.Context, q *db.Queries, task db.Task) error {
 	switch task.Lifecycle {
 	case lifecycleOpen:
-		return q.RenewExpiry(ctx, db.RenewExpiryParams{
-			ID:        task.ID,
-			ExpiresAt: s.expiry(),
-		})
+		return s.advanceOpenTask(ctx, q, task.ID)
 	case lifecycleFinalizing:
 		// Cleanup will activate the queued work after releasing the old workspace.
 		return nil
@@ -195,13 +194,27 @@ func (s *Service) activateQueuedTask(ctx context.Context, q *db.Queries, task db
 	}
 }
 
+func (s *Service) advanceOpenTask(ctx context.Context, q *db.Queries, id string) error {
+	_, err := q.GetNextSourceChange(ctx, id)
+	if err == nil {
+		return q.RequestRestartCleanup(ctx, id)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return q.RenewExpiry(ctx, db.RenewExpiryParams{
+		ID:        id,
+		ExpiresAt: s.expiry(),
+	})
+}
+
 func (s *Service) resumeQueuedTask(ctx context.Context, q *db.Queries, task db.Task) error {
 	expiresAt := s.expiry()
 	legacy, err := s.hasLegacyWorkspace(task)
 	if err != nil {
 		return err
 	}
-	rows, err := q.ResumeQueuedTask(ctx, db.ResumeQueuedTaskParams{
+	rows, err := resumeAfterCleanup(ctx, q, db.ResumeQueuedTaskParams{
 		ID:        task.ID,
 		ExpiresAt: expiresAt,
 		FinalizationReason: sql.NullString{
@@ -213,6 +226,24 @@ func (s *Service) resumeQueuedTask(ctx context.Context, q *db.Queries, task db.T
 		return reject(errConflict, "branch is already reserved by another task")
 	}
 	return err
+}
+
+func resumeAfterCleanup(ctx context.Context, q *db.Queries, params db.ResumeQueuedTaskParams) (int64, error) {
+	source, err := q.GetNextSourceChange(ctx, params.ID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if err == nil && !params.FinalizationReason.Valid {
+		if err := q.ApplyRestartSource(ctx, db.ApplyRestartSourceParams{
+			ID:               params.ID,
+			SourceRepository: source.RestartRepository,
+			BaseBranch:       source.RestartBaseBranch,
+			Branch:           "agent/" + params.ID + "-" + uuid.NewString(),
+		}); err != nil {
+			return 0, err
+		}
+	}
+	return q.ResumeQueuedTask(ctx, params)
 }
 
 // Serialize admission across databases before taking either store's single connection.

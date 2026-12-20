@@ -10,6 +10,29 @@ import (
 	"database/sql"
 )
 
+const applyRestartSource = `-- name: ApplyRestartSource :exec
+UPDATE tasks SET source_repository = ?, base_branch = ?, branch = ?,
+    pull_number = NULL, published_sha = '', expected_sha = ''
+WHERE id = ? AND lifecycle = 'finalized' AND origin_type = 'issue'
+`
+
+type ApplyRestartSourceParams struct {
+	SourceRepository string
+	BaseBranch       string
+	Branch           string
+	ID               string
+}
+
+func (q *Queries) ApplyRestartSource(ctx context.Context, arg ApplyRestartSourceParams) error {
+	_, err := q.db.ExecContext(ctx, applyRestartSource,
+		arg.SourceRepository,
+		arg.BaseBranch,
+		arg.Branch,
+		arg.ID,
+	)
+	return err
+}
+
 const beginCleanup = `-- name: BeginCleanup :execrows
 UPDATE tasks SET cleanup_running = 1, cleanup_attempts = cleanup_attempts + 1, cleanup_after = ?,
     cleanup_boot_id = ?, cleanup_systemd_invocation = ?
@@ -99,6 +122,32 @@ AND NOT EXISTS (
 func (q *Queries) FinalizeIdleTask(ctx context.Context, id string) error {
 	_, err := q.db.ExecContext(ctx, finalizeIdleTask, id)
 	return err
+}
+
+const getNextSourceChange = `-- name: GetNextSourceChange :one
+SELECT e.restart_repository, e.restart_base_branch
+FROM executions AS e JOIN tasks AS t ON t.id = e.task_id
+WHERE e.sequence = (
+    SELECT next.sequence FROM executions AS next WHERE next.task_id = ? AND next.status = 'queued' ORDER BY next.sequence LIMIT 1
+)
+AND t.origin_type = 'issue' AND e.restart_repository <> '' AND e.restart_repository <> t.source_repository
+AND NOT EXISTS (
+    SELECT 1 FROM executions AS active WHERE active.task_id = t.id
+    AND active.status IN ('preparing', 'running', 'publishing', 'reconciling')
+)
+`
+
+type GetNextSourceChangeRow struct {
+	RestartRepository string
+	RestartBaseBranch string
+}
+
+// A repository switch waits for earlier work, including publication.
+func (q *Queries) GetNextSourceChange(ctx context.Context, taskID string) (GetNextSourceChangeRow, error) {
+	row := q.db.QueryRowContext(ctx, getNextSourceChange, taskID)
+	var i GetNextSourceChangeRow
+	err := row.Scan(&i.RestartRepository, &i.RestartBaseBranch)
+	return i, err
 }
 
 const getTaskByID = `-- name: GetTaskByID :one
@@ -641,6 +690,16 @@ func (q *Queries) RequestFinalization(ctx context.Context, arg RequestFinalizati
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const requestRestartCleanup = `-- name: RequestRestartCleanup :exec
+UPDATE tasks SET lifecycle = 'finalizing', finalization_reason = 'repository_change'
+WHERE id = ? AND lifecycle = 'open'
+`
+
+func (q *Queries) RequestRestartCleanup(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, requestRestartCleanup, id)
+	return err
 }
 
 const requireWorkspaceCleanup = `-- name: RequireWorkspaceCleanup :exec

@@ -408,9 +408,13 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 		case path == "7/issues/5/notes/51":
 			at := time.Now().UTC().Format(time.RFC3339)
 			fmt.Fprintf(w, `{"id":51,"project_id":7,"noteable_iid":5,"noteable_type":"Issue","author":{"id":1,"username":"alice"},"body":"@abi task-restart\n\nabi-effort: high","created_at":%q,"updated_at":%q}`, at, at)
+		case path == "7/issues/5/notes/52":
+			fmt.Fprint(w, `{"id":52,"project_id":7,"noteable_iid":5,"noteable_type":"Issue","author":{"id":1,"username":"alice"},"body":"@abi task-restart\nabi-repo: team/sub/web","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`)
+		case path == "10" || path == "team/sub/web":
+			fmt.Fprint(w, `{"id":10,"path_with_namespace":"team/sub/web","namespace":{"kind":"group"},"default_branch":"main","permissions":{"group_access":{"access_level":30}}}`)
 		case path == "8" || r.URL.EscapedPath() == "/api/v4/projects/team%2Fsub%2Fcode":
 			fmt.Fprint(w, `{"id":8,"path_with_namespace":"team/sub/code","namespace":{"kind":"group"},"default_branch":"main","permissions":{"group_access":{"access_level":30}}}`)
-		case path == "8/repository/branches/main":
+		case path == "8/repository/branches/main" || path == "10/repository/branches/main":
 			fmt.Fprintf(w, `{"name":"main","protected":true,"commit":{"id":%q}}`, base)
 		case path == "8/merge_requests" && r.Method == "POST":
 			var body map[string]string
@@ -466,7 +470,7 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 			}
 			switch path {
 			case "8/merge_requests/5/notes/40/award_emoji", "8/merge_requests/5/notes/41/award_emoji",
-				"7/issues/5/award_emoji", "7/issues/5/notes/51/award_emoji":
+				"7/issues/5/award_emoji", "7/issues/5/notes/51/award_emoji", "7/issues/5/notes/52/award_emoji":
 				if emoji.Name != "eyes" {
 					t.Errorf("wrong reaction: %s %q", path, emoji.Name)
 				}
@@ -635,6 +639,12 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 	task, err = s.store.GetTaskByID(ctx, task.ID)
 	if err != nil || task.Lifecycle != lifecycleOpen {
 		t.Fatalf("linked MR merge should keep issue task open: %s %v", task.Lifecycle, err)
+	}
+	send(`{"project_id":7,"target":"issue","number":5,"event":"issue_comment","id":52}`, 204)
+	cleanTasks(t, s)
+	switched := executeNext(t, s, "succeeded")
+	if switched.TaskID != task.ID || switched.SourceRepository != "team/sub/web" || switched.PullNumber.Valid {
+		t.Fatalf("repository restart: %s %s %v", switched.TaskID, switched.SourceRepository, switched.PullNumber)
 	}
 	if profiles.Load() != 1 {
 		t.Fatalf("expected one profile lookup for alice, got %d", profiles.Load())

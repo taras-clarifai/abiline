@@ -808,6 +808,141 @@ func TestIntegrationRestartIdleTask(t *testing.T) {
 	}
 }
 
+func TestIntegrationRestartSwitchesIssueRepository(t *testing.T) {
+	ctx := t.Context()
+	s := workerFixture(t, controlComment("103", "@abi task-restart\nabi-repo: Owner/Backend"),
+		func(w http.ResponseWriter, r *http.Request) bool {
+			switch r.URL.Path {
+			case "/repos/owner/tracker":
+				fmt.Fprint(w, `{"full_name":"owner/tracker","default_branch":"issues","permissions":{"push":true}}`)
+			case "/repos/owner/tracker/git/ref/heads/issues":
+				fmt.Fprint(w, `{"ref":"refs/heads/issues","object":{"sha":"1111111111111111111111111111111111111111"}}`)
+			case "/repos/owner/backend":
+				fmt.Fprint(w, `{"full_name":"owner/backend","default_branch":"main","permissions":{"push":true}}`)
+			default:
+				return false
+			}
+			return true
+		})
+	tracker, backend := localRepository(t), s.remoteURL("")
+	fixtureGit(t, tracker, "branch", "-m", "issues")
+	head := advanceBase(t, backend)
+	s.remoteURL = func(repo string) string {
+		if repo == "owner/backend" {
+			return backend
+		}
+		return tracker
+	}
+	init := `{"target":{"repository":"owner/tracker","type":"issue","number":42},
+		"new_issue_source":{"repository":"owner/tracker"},"event":{"type":"issue_comment","id":"100"}}`
+	got := post(s.routes(), "/tasks/init", "key", init)
+	var reservation common.InitResponse
+	if err := json.Unmarshal(got.Body.Bytes(), &reservation); err != nil || got.Code != 200 {
+		t.Fatalf("reserve tracker: %d %s (%v)", got.Code, got.Body, err)
+	}
+	queueFollowup(t, s, reservation.TaskID, "100")
+	setAgentScript(t, s, `test "$(cat README)" = base`)
+	first := executeNext(t, s, "succeeded")
+	old, err := s.store.GetTaskByID(ctx, first.TaskID)
+	if err != nil || old.SourceRepository != "owner/tracker" || old.SessionID == "" {
+		t.Fatalf("initial workspace: %s %s (%v)", old.SourceRepository, old.SessionID, err)
+	}
+
+	restart := strings.Replace(issueStatus, "status", "restart", 1)
+	for range 2 {
+		if got := post(s.routes(), "/tasks/control", "key", restart); got.Code != 204 {
+			t.Fatalf("restart: %d %s", got.Code, got.Body)
+		}
+	}
+	reopenFixture(t, s)
+	cleanTasks(t, s)
+	setAgentScript(t, s, `test "$(cat README)" = upstream`)
+	next := executeNext(t, s, "succeeded")
+	message, _, err := s.executionInput(next)
+	if err != nil || next.TaskID != old.ID || message != "Follow up" || next.TargetRepository != "owner/tracker" {
+		t.Fatalf("restarted request: %s %q %s (%v)", next.TaskID, message, next.TargetRepository, err)
+	}
+	task, err := s.store.GetTaskByID(ctx, old.ID)
+	if err != nil || task.SourceRepository != "owner/backend" || task.BaseBranch != "main" ||
+		task.ExpectedSha != head || task.SessionID == old.SessionID || task.Branch == old.Branch {
+		t.Fatalf("restarted workspace: %s:%s %s %s (%v)", task.SourceRepository, task.BaseBranch, task.ExpectedSha, task.SessionID, err)
+	}
+	queueFollowup(t, s, task.ID, "104")
+	if follow := executeNext(t, s, "succeeded"); follow.EventID != "104" || follow.SourceRepository != "owner/backend" {
+		t.Fatalf("follow-up: %s %s", follow.EventID, follow.SourceRepository)
+	}
+}
+
+func TestIntegrationRestartRepositoryWaitsForEarlierWork(t *testing.T) {
+	s, draft := publishedDraftFixture(t, controlComment("103", "@abi task-restart Use pagination\nabi-repo: owner/web"),
+		controlComment("105", "@abi Follow up"), func(w http.ResponseWriter, r *http.Request) bool {
+			switch r.URL.Path {
+			case "/repos/owner/web":
+				fmt.Fprint(w, `{"full_name":"owner/web","default_branch":"main","permissions":{"push":true}}`)
+			case "/repos/owner/web/git/ref/heads/main":
+				fmt.Fprint(w, `{"ref":"refs/heads/main","object":{"sha":"2222222222222222222222222222222222222222"}}`)
+			default:
+				return false
+			}
+			return true
+		})
+	id := draft.Load().ID
+	queueFollowup(t, s, id, "104")
+	active, done := startQueuedRun(t, s, ":")
+	queueFollowup(t, s, id, "105")
+	if got := post(s.routes(), "/tasks/control", "key", restartRequest); got.Code != 204 {
+		t.Fatalf("restart: %d %s", got.Code, got.Body)
+	}
+	checkStopped(t, s, active, done)
+	setAgentScript(t, s, ":")
+	if prior := executeNext(t, s, "succeeded"); prior.EventID != "105" || prior.SourceRepository != "owner/backend" {
+		t.Fatalf("earlier work: %s %s", prior.EventID, prior.SourceRepository)
+	}
+	if _, err := s.claim(t.Context()); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("restart claimed before cleanup: %v", err)
+	}
+	cleanTasks(t, s)
+	next := executeNext(t, s, "succeeded")
+	if next.EventID != "103" || next.SourceRepository != "owner/web" || next.PullNumber.Valid {
+		t.Fatalf("replacement: %s %s %v", next.EventID, next.SourceRepository, next.PullNumber)
+	}
+	pending, err := s.store.ListPendingComments(t.Context(), time.Now().Unix())
+	if err != nil || len(pending) != 4 || pending[0].SourceRepository != "owner/backend" || pending[0].PullNumber.Int64 != 12 {
+		t.Fatalf("lost original draft link: %v %v", pending, err)
+	}
+}
+
+func TestIntegrationInvalidRestartRepositoryKeepsRun(t *testing.T) {
+	for _, tt := range []struct {
+		repo string
+		want int
+	}{
+		{"owner/..", 400},
+		{"owner/web\nabi-repo: owner/backend", 400},
+		{"owner/missing", 404},
+		{"owner/restricted", 403},
+	} {
+		t.Run(tt.repo, func(t *testing.T) {
+			s := workerFixture(t, controlComment("103", "@abi task-restart Use pagination\nabi-repo: "+tt.repo))
+			s.cfg.TaskTags = map[string]TaskTagConfig{
+				"db": {
+					Repositories: []string{"owner/backend", "owner/missing"},
+					Cleanup:      []string{"/bin/true"},
+				},
+			}
+			id := reserveTagged(t, s, "db")
+			queueFollowup(t, s, id, "100")
+			startQueuedRun(t, s, ":")
+			if got := post(s.routes(), "/tasks/control", "key", restartRequest); got.Code != tt.want || s.currentRun(id) == nil {
+				t.Fatalf("invalid restart: %d %s", got.Code, got.Body)
+			}
+			if queued, err := s.store.TaskHasQueuedExecution(t.Context(), id); err != nil || queued {
+				t.Fatalf("unexpected replacement: %v %v", queued, err)
+			}
+		})
+	}
+}
+
 func TestIntegrationControlDuringPublication(t *testing.T) {
 	service := workerFixture(t, controlComment("103", "@abi task-stop"), controlComment("104", "@abi task-restart Use pagination"))
 	var logs strings.Builder
@@ -899,7 +1034,7 @@ func TestIntegrationUnsafeRestartRequiresReconciliation(t *testing.T) {
 
 func TestIntegrationRestartOpenCode(t *testing.T) {
 	var reactions, replies atomic.Int32
-	service := workerFixture(t, controlComment("103", "@abi task-restart Use pagination\nabi-repo: a/b"), func(w http.ResponseWriter, r *http.Request) bool {
+	service := workerFixture(t, controlComment("103", "@abi task-restart Use pagination\nabi-repo: Owner/Backend"), func(w http.ResponseWriter, r *http.Request) bool {
 		if r.URL.Path != "/repos/owner/tracker/issues/comments/103/reactions" {
 			return false
 		}

@@ -106,6 +106,28 @@ UPDATE tasks SET setup_environment = NULL, cleanup_running = 0, cleanup_boot_id 
     session_id = '', expected_sha = published_sha, after_create_state = 'pending', hook_in_progress = 0
 WHERE id = ? AND lifecycle = 'finalizing' AND cleanup_running = 1;
 
+-- A repository switch waits for earlier work, including publication.
+-- name: GetNextSourceChange :one
+SELECT e.restart_repository, e.restart_base_branch
+FROM executions AS e JOIN tasks AS t ON t.id = e.task_id
+WHERE e.sequence = (
+    SELECT next.sequence FROM executions AS next WHERE next.task_id = ? AND next.status = 'queued' ORDER BY next.sequence LIMIT 1
+)
+AND t.origin_type = 'issue' AND e.restart_repository <> '' AND e.restart_repository <> t.source_repository
+AND NOT EXISTS (
+    SELECT 1 FROM executions AS active WHERE active.task_id = t.id
+    AND active.status IN ('preparing', 'running', 'publishing', 'reconciling')
+);
+
+-- name: RequestRestartCleanup :exec
+UPDATE tasks SET lifecycle = 'finalizing', finalization_reason = 'repository_change'
+WHERE id = ? AND lifecycle = 'open';
+
+-- name: ApplyRestartSource :exec
+UPDATE tasks SET source_repository = ?, base_branch = ?, branch = ?,
+    pull_number = NULL, published_sha = '', expected_sha = ''
+WHERE id = ? AND lifecycle = 'finalized' AND origin_type = 'issue';
+
 -- name: ResumeQueuedTask :execrows
 UPDATE OR IGNORE tasks SET
     lifecycle = CASE WHEN sqlc.narg(finalization_reason) IS NULL THEN 'open' ELSE 'finalizing' END,

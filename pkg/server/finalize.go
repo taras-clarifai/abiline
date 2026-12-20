@@ -306,7 +306,7 @@ func (s *Service) cleanupAttempt(ctx context.Context, task db.ListPendingCleanup
 		if err := q.CompleteCleanup(record, task.ID); err != nil {
 			return err
 		}
-		_, err := q.ResumeQueuedTask(record, db.ResumeQueuedTaskParams{
+		_, err := resumeAfterCleanup(record, q, db.ResumeQueuedTaskParams{
 			ID:        task.ID,
 			ExpiresAt: s.expiry(),
 		})

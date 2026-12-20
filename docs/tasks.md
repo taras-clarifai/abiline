@@ -34,7 +34,7 @@ Add any of these lines to the issue description or comment that starts the task.
 | `abi-tag: postgres` | Run a [setup or cleanup command](server-installation.md#task-tags) configured by the server operator. |
 | `abi-effort: hard` | Choose an [effort level](server-installation.md#effort-levels): `easy` (alias: `low`), `default` (aliases: `medium`, `normal`) or `hard` (aliases: `high`, `xhigh`). Omit for `default`. |
 
-These settings stay with the task through follow-ups and restarts. In work requests on a PR or MR, the lines count as ordinary text.
+These settings stay with the task through follow-ups and restarts unless you [switch repositories on an issue restart](#switch-repositories). In work requests on a PR or MR, the lines count as ordinary text.
 
 ## Review and follow up
 
@@ -54,7 +54,7 @@ If the PR or MR closes after Abiline prepares a commit but before it pushes, Abi
 
 ## Control a task
 
-Post a command as a new comment, outside quotes and code blocks. A tab or four leading spaces mark a code example. Blank lines and standalone `abi-repo:`, `abi-tag:` and `abi-effort:` lines are ignored for task controls. They do not change the task settings. Other text turns `task-status`, `task-stop` or `task-finish` into a work request.
+Post a command as a new comment, outside quotes and code blocks. A tab or four leading spaces mark a code example. Task controls ignore blank lines and standalone `abi-tag:` and `abi-effort:` lines. Only `task-restart` on an issue uses `abi-repo:`. Other text turns `task-status`, `task-stop` or `task-finish` into a work request.
 
 | Command | Result |
 |---|---|
@@ -65,6 +65,17 @@ Post a command as a new comment, outside quotes and code blocks. A tab or four l
 | `@abi task-finish` | Stop OpenCode, cancel queued work and clean up local resources. Leave the issue, PR or MR and remote branch in place. |
 
 Both `task-stop` and `task-restart` stop OpenCode if it is running. They cannot interrupt setup, hooks or publication. Restarts join the end of the queue on the same open task. If a newer run starts before the restart is processed, post a fresh command.
+
+### Switch repositories
+
+If work started in the issue tracker by mistake, post a new comment on the original issue:
+
+```text
+@abi task-restart
+abi-repo: my-org/backend
+```
+
+This repeats the request in the selected repository. To replace the instructions, add them after `task-restart`. If the repository changes, Abiline cleans up the old workspace, including unpublished changes, and starts a fresh OpenCode session and branch from the new repository's default branch. The old remote branch and any PR or MR stay in place, but the task no longer links to them. Follow-ups on the issue use the new repository.
 
 ## Cleanup and resuming work
 

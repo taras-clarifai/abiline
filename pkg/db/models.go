@@ -63,6 +63,9 @@ type Execution struct {
 	PublicationWrite  string
 	SystemdInvocation string
 	ResultPullNumber  sql.NullInt64
+	RestartRepository string
+	RestartBaseBranch string
+	ResultRepository  string
 }
 
 type GeneratedComment struct {

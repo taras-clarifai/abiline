@@ -191,7 +191,7 @@ func (s *Service) prepareExecution(ctx context.Context, execution db.GetExecutio
 		s.logError(ctx, "workspace preparation failed", err)
 		return task, safePhaseError(err, errWorkspace)
 	}
-	if execution.TargetType == targetPull && task.PullNumber.Int64 != execution.TargetNumber {
+	if execution.TargetType == targetPull && (task.SourceRepository != execution.TargetRepository || task.PullNumber.Int64 != execution.TargetNumber) {
 		return task, errConflict
 	}
 	head, err := s.verifyTaskTarget(ctx, task)
@@ -478,10 +478,7 @@ func (s *Service) recordOutcome(ctx context.Context, q *db.Queries, taskID strin
 	if err := q.FinishExecution(ctx, outcome); err != nil {
 		return err
 	}
-	return q.RenewExpiry(ctx, db.RenewExpiryParams{
-		ID:        taskID,
-		ExpiresAt: s.expiry(),
-	})
+	return s.advanceOpenTask(ctx, q, taskID)
 }
 
 var (

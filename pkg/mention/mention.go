@@ -23,12 +23,23 @@ var (
 	errEffortDirective = errors.New("use a single abi-effort: line with easy, default or hard")
 )
 
+func (d Directives) Repository(validRepo func(string) bool) (string, error) {
+	if len(d.Repos) == 0 {
+		return "", nil
+	}
+	if len(d.Repos) != 1 || !validRepo(d.Repos[0]) {
+		return "", errIssueDirective
+	}
+	return d.Repos[0], nil
+}
+
 func (d Directives) Apply(request *common.InitRequest, source common.IssueSource, validRepo func(string) bool) error {
-	if len(d.Repos) != 0 {
-		if len(d.Repos) != 1 || !validRepo(d.Repos[0]) {
-			return errIssueDirective
-		}
-		source.Repository = d.Repos[0]
+	repo, err := d.Repository(validRepo)
+	if err != nil {
+		return err
+	}
+	if repo != "" {
+		source.Repository = repo
 	} else if source.Repository == "" {
 		source.Repository = request.Target.Repository
 	} else if !validRepo(source.Repository) {

@@ -13,8 +13,8 @@ SELECT count(*) FROM executions WHERE status IN ('preparing', 'running', 'publis
 -- name: EnqueueExecution :exec
 INSERT INTO executions (
     id, task_id, target_repository, target_type, target_number, event_type,
-    event_id, reviewed_sha, receipt, message, context
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    event_id, reviewed_sha, receipt, message, context, restart_repository, restart_base_branch
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: GetLatestEncryptedMessage :one
 SELECT e.id, e.task_id, e.message, t.origin_repository, t.origin_type, t.origin_number,
@@ -50,7 +50,8 @@ WHERE id = ? AND status = 'queued';
 
 -- name: ListPendingComments :many
 SELECT e.id, e.task_id, e.target_repository, e.target_type, e.target_number, e.status, e.comment_attempts, e.comment_started_at,
-       e.result, e.error, t.origin_repository, t.origin_type, t.origin_number, t.source_repository, e.result_pull_number AS pull_number
+       e.result, e.error, t.origin_repository, t.origin_type, t.origin_number,
+       e.result_repository AS source_repository, e.result_pull_number AS pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id
 WHERE e.comment_state = 'pending' AND e.comment_after <= ?
 ORDER BY e.comment_after, e.sequence LIMIT 16;

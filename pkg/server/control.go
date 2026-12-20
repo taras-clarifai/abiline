@@ -63,7 +63,7 @@ func (s *Service) applyControl(ctx context.Context, request common.ControlReques
 		if pinned != nil && verified.at.Unix() < pinned.started.Unix() {
 			pinned = nil
 		}
-		interruption, err = s.interrupt(ctx, task, pinned, request)
+		interruption, err = s.interrupt(ctx, task, pinned, request, verified.restartRepository)
 	}
 	if err != nil {
 		if s.cfg.GitLab == nil {
@@ -163,17 +163,15 @@ type interruptResult struct {
 	detached   bool
 }
 
-func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun, request common.ControlRequest) (interruptResult, error) {
+func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun, request common.ControlRequest, repository string) (interruptResult, error) {
 	var result interruptResult
 	var targetErr error
+	source := common.IssueSource{
+		Repository: repository,
+	}
 	canRestart := task.InitializedAt.Valid
 	if canRestart && request.Command == common.ControlRestart {
-		var head string
-		head, targetErr = s.verifyTaskTarget(ctx, task)
-		targetErr = reviewAdmissionError(task, request.Target.Type, targetErr)
-		if targetErr == nil && request.Event.Type == eventPullReview && request.Event.HeadSHA != head {
-			targetErr = errReviewHead
-		}
+		targetErr = s.verifyRestartTarget(ctx, task, request, &source)
 	}
 	// Serialize control changes with OpenCode startup and the handoff to publication.
 	s.runsMu.Lock()
@@ -218,7 +216,7 @@ func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun
 			if targetErr != nil {
 				return targetErr
 			}
-			replacement, result.applied, err = s.enqueueRestart(ctx, q, task.ID, pinned, request)
+			replacement, result.applied, err = s.enqueueRestart(ctx, q, task.ID, pinned, request, source)
 			return err
 		default:
 			return reject(errInvalidRequest, "unsupported task interruption command")
@@ -247,7 +245,30 @@ func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun
 	return result, nil
 }
 
-func (s *Service) enqueueRestart(ctx context.Context, q *db.Queries, taskID string, pinned *activeRun, request common.ControlRequest) (common.ExecutionReceipt, bool, error) {
+func (s *Service) verifyRestartTarget(ctx context.Context, task db.Task, request common.ControlRequest, source *common.IssueSource) error {
+	if source.Repository != "" && source.Repository != task.SourceRepository {
+		if err := s.verifyOriginIssue(ctx, task); err != nil {
+			return err
+		}
+		if _, err := s.cfg.taskTag(task.Tag, source.Repository); err != nil {
+			return err
+		}
+		return s.verifySource(ctx, source)
+	}
+	if source.Repository != "" {
+		source.BaseBranch = task.BaseBranch
+	}
+	head, err := s.verifyTaskTarget(ctx, task)
+	if err != nil {
+		return reviewAdmissionError(task, request.Target.Type, err)
+	}
+	if request.Event.Type == eventPullReview && request.Event.HeadSHA != head {
+		return errReviewHead
+	}
+	return nil
+}
+
+func (s *Service) enqueueRestart(ctx context.Context, q *db.Queries, taskID string, pinned *activeRun, request common.ControlRequest, source common.IssueSource) (common.ExecutionReceipt, bool, error) {
 	submission := common.SubmitRequest{
 		TaskID:  taskID,
 		Target:  request.Target,
@@ -266,7 +287,7 @@ func (s *Service) enqueueRestart(ctx context.Context, q *db.Queries, taskID stri
 	if err != nil {
 		return common.ExecutionReceipt{}, false, err
 	}
-	return s.enqueue(ctx, q, submission, digest)
+	return s.enqueue(ctx, q, submission, digest, source)
 }
 
 func (s *Service) restartInput(ctx context.Context, q *db.Queries, taskID string, pinned *activeRun) (string, string, error) {
@@ -288,9 +309,10 @@ func (s *Service) restartInput(ctx context.Context, q *db.Queries, taskID string
 }
 
 type verifiedControl struct {
-	body     string
-	at       time.Time
-	reviewID string
+	body              string
+	at                time.Time
+	reviewID          string
+	restartRepository string
 }
 
 func (s *Service) verifyControl(ctx context.Context, request common.ControlRequest) (verifiedControl, error) {
@@ -307,9 +329,16 @@ func (s *Service) verifyControl(ctx context.Context, request common.ControlReque
 	if err != nil {
 		return verified, err
 	}
-	command, message, _ := mention.Parse(verified.body, s.cfg.ControlBot, target.Type == targetIssue)
+	command, message, directives := mention.Parse(verified.body, s.cfg.ControlBot, target.Type == targetIssue)
 	if command != request.Command || message != request.Message {
 		return verified, errControlMismatch
+	}
+	if command == common.ControlRestart && target.Type == targetIssue {
+		repo, err := directives.Repository(s.cfg.validRepository)
+		if err != nil {
+			return verified, reject(errInvalidRequest, err.Error())
+		}
+		verified.restartRepository = strings.ToLower(repo)
 	}
 	return verified, nil
 }
