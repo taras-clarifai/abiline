@@ -111,7 +111,9 @@ func (s *Service) dispatchGitLab(ctx context.Context, g *gitLabHost, t common.Ta
 		} else if detail == "" {
 			detail = s.missingCommand()
 		}
-		s.acknowledge(ctx, t, e, "", feedbackSkipped, detail)
+		s.acknowledgeSkipped(ctx, t, e, verifiedControl{
+			body: cmd.body,
+		}, detail)
 	}
 	return receipt, err
 }
@@ -159,11 +161,15 @@ func (s *Service) runGitLabCommand(ctx context.Context, g *gitLabHost, t common.
 	if err != nil {
 		return empty, err
 	}
-	return s.queueVerified(ctx, request, digest, "")
+	return s.queueVerified(ctx, request, digest, verifiedControl{
+		body:    cmd.body,
+		initial: true,
+	})
 }
 
 type gitLabCommand struct {
 	control, message, context string
+	body                      string
 	mentioned                 bool
 	skipDetail                string
 	directives                mention.Directives
@@ -188,6 +194,7 @@ func (s *Service) resolveGitLabCommand(ctx context.Context, g *gitLabHost, t com
 			return cmd, err
 		}
 		cmd.mentioned = true
+		cmd.body = issue.body
 		body = ""
 	case e.Type == eventIssueComment:
 		comment, err := s.verifiedComment(ctx, t, e)
@@ -199,6 +206,7 @@ func (s *Service) resolveGitLabCommand(ctx context.Context, g *gitLabHost, t com
 			cmd.skipDetail = "Inline comments don't start work. Post the request in a top-level merge request comment."
 			return cmd, nil
 		}
+		cmd.body = comment.body
 		cmd.control, cmd.message, cmd.directives = mention.Parse(comment.body, s.cfg.ControlBot, t.Type == targetIssue)
 		switch cmd.control {
 		case common.ControlStatus, common.ControlStop, common.ControlFinish:

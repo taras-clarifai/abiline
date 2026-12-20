@@ -36,6 +36,8 @@ Add any of these lines to the issue description or comment that starts the task.
 
 These settings stay with the task through follow-ups and restarts unless you [switch repositories on an issue restart](#switch-repositories). In work requests on a PR or MR, the lines count as ordinary text.
 
+If you write `repo:`, `tag:` or `effort:` with a valid value but forget the `abi-` prefix, Abiline suggests the correct spelling in an issue comment. The unprefixed line stays part of the request and does not change the task settings.
+
 ## Review and follow up
 
 Post a new comment on the issue or its linked PR or MR to continue with the same conversation, workspace and branch:

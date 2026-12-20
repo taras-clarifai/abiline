@@ -309,6 +309,8 @@ Each active run logs an `OpenCode heartbeat` every 30 seconds. `elapsed_seconds`
 
 Look for `request rejected` at WARN level. The `error` field contains the reason returned to `abi-cli`. Match `request_id` to the Actions log. Repeated HTTP 429 warnings for failed authentication and unmatched routes are limited to one per second. Authenticated requests log every rejection.
 
+If a task uses the wrong repository, tag or effort, look for `ignored task directive` at WARN level. Match `event_id` to the triggering comment and check `prefix` for typos such as `repo:` instead of `abi-repo:`. Abiline logs up to three prefixes per request, each limited to 24 characters and ending at or before the colon.
+
 Look for `publication attempt failed` and `execution finished` at ERROR level. `publication_write` identifies the last authorized write (`push` or `draft`); an empty value means no write was authorized. `workflow_changes` indicates whether the outgoing history touched `.github/workflows/`. Git rejection reasons are classified without logging raw hook output. For API failures, check `github_status` and `github_request_id`.
 
 ### OpenCode session

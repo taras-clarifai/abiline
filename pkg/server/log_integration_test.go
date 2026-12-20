@@ -21,6 +21,41 @@ import (
 	"gitlab.com/intmaker/abiline/pkg/db"
 )
 
+func TestIntegrationIgnoredDirectiveLogs(t *testing.T) {
+	const message = "repo: private/project\n> tag: quoted\n\n```\neffort: example\n```\n\nNotes: private text"
+	s := workerFixture(t, controlComment("100", "@abi Update repository\nabi-repo: owner/backend\nabi-tag: db\nabi-effort: hard\ntag: private"),
+		controlComment("103", "@abi task-restart\n"+message+"\nabi-repo: owner/backend"),
+		controlComment("104", "@abi Follow up\nabi-repository-with-a-very-long-name: private/project"))
+	var logs bytes.Buffer
+	s.logger = common.NewLoggerAtLevel(&logs, slog.LevelDebug)
+	id := queueIssueExecution(t, s)
+	request := strings.Replace(restartRequest, `"Use pagination"`, fmt.Sprintf("%q", message), 1)
+	if got := post(s.routes(), "/tasks/control", "key", request); got.Code != 204 {
+		t.Fatalf("restart: %d %s", got.Code, got.Body)
+	}
+	queueFollowup(t, s, id, "104")
+	if strings.Contains(logs.String(), "private") || strings.Contains(logs.String(), "long-name") {
+		t.Fatal("logged directive value, prompt or unbounded prefix")
+	}
+	var prefixes []string
+	decoder := json.NewDecoder(&logs)
+	for decoder.More() {
+		var event map[string]any
+		if err := decoder.Decode(&event); err != nil {
+			t.Fatal(err)
+		}
+		if event["msg"] == "ignored task directive" {
+			if event["task_id"] != id || event["event_id"] == nil || event["level"] != "WARN" {
+				t.Fatalf("missing directive context: %v", event)
+			}
+			prefixes = append(prefixes, fmt.Sprint(event["prefix"]))
+		}
+	}
+	if got := strings.Join(prefixes, ","); got != "tag:,repo:,abi-repository-with-a-ve" {
+		t.Fatalf("unexpected ignored prefixes: %q", got)
+	}
+}
+
 func TestIntegrationWorkerLogsAgentFailure(t *testing.T) {
 	service := workerFixture(t)
 	var logs bytes.Buffer

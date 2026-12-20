@@ -2,6 +2,7 @@ package mention
 
 import (
 	"errors"
+	"iter"
 	"regexp"
 	"strings"
 	"unicode"
@@ -244,6 +245,22 @@ func Parse(body, bot string, issue bool) (control, message string, directives Di
 		return "", message, Directives{}
 	}
 	return "", afterMention(plainText(body, omit), bot), directives
+}
+
+var directivePrefix = regexp.MustCompile(`(?i)^ {0,3}(?:repo(?:sitory)?|tag|effort|abi[-_][a-z0-9_-]+)[ \t]*:`)
+
+// DirectiveLines includes likely typos for diagnostics without changing the parsed request.
+func DirectiveLines(body string) iter.Seq2[string, string] {
+	return func(yield func(string, string) bool) {
+		if len(body) > MaxInputBytes || !strings.Contains(body, ":") {
+			return
+		}
+		for _, line := range plainLines(body, plainTextStarts(body)) {
+			if prefix := directivePrefix.FindString(line); prefix != "" && !yield(prefix, strings.TrimSpace(line[len(prefix):])) {
+				return
+			}
+		}
+	}
 }
 
 func omitIssueLines(body, bot string, mode issueMode, plain, omit []bool) (Directives, int) {

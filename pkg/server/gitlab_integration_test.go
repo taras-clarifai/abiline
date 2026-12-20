@@ -127,7 +127,7 @@ func TestIntegrationGitLabNoteFeedback(t *testing.T) {
 				"93":  "@abi task-stop",
 				"94":  "@abi",
 				"95":  "thanks",
-				"96":  "@abi fix it\nabi-repo: team/code",
+				"96":  "@abi fix it\nabi-repo: team/code\neffort: high",
 				"97":  "@abi fix it",
 				"98":  "@abi task-restart\nabi-effort: high",
 				"99":  "@abi task-status\n\n<!-- abiline:execution:exec_one -->",
@@ -201,7 +201,7 @@ func TestIntegrationGitLabNoteFeedback(t *testing.T) {
 	checkGeneratedComment(t, s, target, 111, reply, time.Time{})
 	closed.Store(false)
 	if got := post(s.routes(), "/events", "key", work); got.Code != 202 ||
-		!strings.Contains(reply, "#note_96") || !strings.Contains(reply, "Accepted on retry") {
+		!strings.Contains(reply, "#note_96") || !strings.Contains(reply, "Accepted on retry") || !strings.Contains(reply, "Did you mean `abi-effort:`") {
 		t.Fatalf("missing correction without delete permission: %d %q", got.Code, reply)
 	}
 	checkGeneratedComment(t, s, target, 111, reply, time.Time{})

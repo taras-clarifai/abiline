@@ -78,7 +78,7 @@ func (s *Service) applyControl(ctx context.Context, request common.ControlReques
 	if !interruption.applied && request.Command != common.ControlStatus {
 		status = interruption.ignoredReason(request.Command, task)
 	}
-	s.acknowledgeControl(ctx, request, verified.reviewID, status, interruption.applied)
+	s.acknowledgeControl(ctx, request, verified, status, interruption.applied)
 	return nil
 }
 
@@ -313,6 +313,7 @@ type verifiedControl struct {
 	at                time.Time
 	reviewID          string
 	restartRepository string
+	initial           bool
 }
 
 func (s *Service) verifyControl(ctx context.Context, request common.ControlRequest) (verifiedControl, error) {

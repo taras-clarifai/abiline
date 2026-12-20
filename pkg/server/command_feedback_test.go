@@ -12,6 +12,56 @@ import (
 	"time"
 )
 
+func TestIntegrationDirectiveSuggestions(t *testing.T) {
+	const restart = "repo: private/project"
+	var replies []string
+	s := workerFixture(t,
+		controlComment("100", "@abi Update repository\nrepo: private/project\ntag: postgres\neffort: high\ntag: cache"),
+		controlComment("103", "@abi task-restart\n"+restart),
+		controlComment("104", "@abi Follow up\nrepo: not a path\ntag: two words\neffort: someday\n> repo: private/quoted\n\n```\ntag: example\n```"),
+		func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != "/repos/owner/tracker/issues/42/comments" || r.Method != http.MethodPost {
+				return false
+			}
+			var note struct{ Body string }
+			if err := json.NewDecoder(r.Body).Decode(&note); err != nil {
+				t.Error(err)
+			}
+			replies = append(replies, note.Body)
+			fmt.Fprintf(w, `{"id":%d}`, 200+len(replies))
+			return true
+		})
+	id := queueIssueExecution(t, s)
+	request := strings.Replace(restartRequest, "Use pagination", restart, 1)
+	for range 2 {
+		if got := post(s.routes(), "/tasks/control", "key", request); got.Code != 204 {
+			t.Fatalf("restart: %d %s", got.Code, got.Body)
+		}
+	}
+	queueFollowup(t, s, id, "104")
+	if len(replies) != 2 || !strings.Contains(replies[0], "Did you mean") ||
+		strings.Count(replies[0], "abi-tag:") != 1 || !strings.Contains(replies[0], "abi-effort:") ||
+		!strings.Contains(replies[0], "abi-repo:") || !strings.Contains(replies[1], "Did you mean `abi-repo:`") {
+		t.Fatalf("unexpected suggestions: %q", replies)
+	}
+	for _, reply := range replies {
+		if strings.Contains(reply, "private") || strings.Contains(reply, "postgres") || strings.Contains(reply, ":zzz:") {
+			t.Fatalf("unexpected reply content: %q", reply)
+		}
+	}
+}
+
+func TestIntegrationFailedReservationSuggestsRepository(t *testing.T) {
+	var reply atomic.Value
+	s := workerFixture(t, controlComment("100", "@abi Update repository\nrepo: owner/backend"), captureControlReply(t, &reply))
+	init := strings.Replace(initIssue, "owner/backend", "owner/missing", 1)
+	got := post(s.routes(), "/tasks/init", "key", init)
+	body, _ := reply.Load().(string)
+	if got.Code != 404 || !strings.Contains(body, "Did you mean `abi-repo:`") || !strings.Contains(body, ":zzz:") {
+		t.Fatalf("rejected reservation: %d %q", got.Code, body)
+	}
+}
+
 func TestIntegrationFailedFeedbackRecovery(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, command string

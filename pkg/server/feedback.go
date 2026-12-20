@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"regexp"
@@ -31,16 +32,60 @@ const (
 var errInvalidCommentResponse = errors.New("provider did not return a result comment ID")
 var checksLine = regexp.MustCompile(`(?i)checks:[ \t]*([^\r\n]+)`)
 
-func (s *Service) acknowledgeSubmission(ctx context.Context, target common.Target, event common.TriggerEvent, reviewID string) {
-	outcome := feedbackAccepted
-	if target.Type == targetPull {
-		outcome = feedbackWorking
+func (s *Service) directiveFeedback(ctx context.Context, event common.TriggerEvent, body string, applied ...string) string {
+	const maxPrefix = 24
+	const maxWarnings = 3
+	var suggestions []string
+	warnings := 0
+	for prefix, value := range mention.DirectiveLines(body) {
+		if slices.Contains(applied, prefix) {
+			continue
+		}
+		if warnings < maxWarnings {
+			s.logger.WarnContext(ctx, "ignored task directive", "event_id", event.ID, "prefix", fmt.Sprintf("%.*s", maxPrefix, prefix))
+			warnings++
+		}
+		name := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(prefix, ":")))
+		var valid bool
+		switch name {
+		case "repo":
+			valid = s.cfg.validRepository(value)
+		case "tag":
+			valid = common.ValidateTaskTag(value)
+		case "effort":
+			_, valid = common.ParseEffort(value)
+		}
+		if valid {
+			hint := "Did you mean `abi-" + name + ":` instead of `" + name + ":`?"
+			if !slices.Contains(suggestions, hint) {
+				suggestions = append(suggestions, hint)
+			}
+		}
 	}
-	s.acknowledge(ctx, target, event, reviewID, outcome, "")
+	return strings.Join(suggestions, "\n\n")
 }
 
-func (s *Service) acknowledgeControl(ctx context.Context, request common.ControlRequest, reviewID, status string, applied bool) {
+func (s *Service) acknowledgeSubmission(ctx context.Context, target common.Target, event common.TriggerEvent, verified verifiedControl) {
+	outcome := feedbackAccepted
+	var detail string
+	if target.Type == targetPull {
+		outcome = feedbackWorking
+	} else if verified.initial {
+		detail = s.directiveFeedback(ctx, event, verified.body, "abi-repo:", "abi-tag:", "abi-effort:")
+	} else {
+		detail = s.directiveFeedback(ctx, event, verified.body)
+	}
+	s.acknowledge(ctx, target, event, verified.reviewID, outcome, detail)
+}
+
+func (s *Service) acknowledgeControl(ctx context.Context, request common.ControlRequest, verified verifiedControl, status string, applied bool) {
 	s.logger.InfoContext(ctx, "task control acknowledged", "command", request.Command, "event_id", request.Event.ID)
+	if request.Command == common.ControlRestart && request.Target.Type == targetIssue {
+		hint := s.directiveFeedback(ctx, request.Event, verified.body, "abi-repo:")
+		status = strings.TrimSpace(status + "\n\n" + hint)
+	} else {
+		s.directiveFeedback(ctx, request.Event, verified.body)
+	}
 	outcome := feedbackAccepted
 	switch {
 	case request.Command == common.ControlStatus:
@@ -57,7 +102,7 @@ func (s *Service) acknowledgeControl(ctx context.Context, request common.Control
 	case request.Command == common.ControlRestart && request.Target.Type == targetPull:
 		outcome = feedbackWorking
 	}
-	s.acknowledge(ctx, request.Target, request.Event, reviewID, outcome, status)
+	s.acknowledge(ctx, request.Target, request.Event, verified.reviewID, outcome, status)
 }
 
 func rejectionDetail(ctx context.Context, err error) string {
@@ -106,8 +151,16 @@ func (s *Service) skippedMention(ctx context.Context, t common.Target, e common.
 	if !mention.Contains(verified.body, s.cfg.ControlBot) {
 		return reject(errInvalidRequest, "triggering comment does not mention the bot")
 	}
-	s.acknowledge(ctx, t, e, verified.reviewID, feedbackSkipped, detail)
+	s.acknowledgeSkipped(ctx, t, e, verified, detail)
 	return nil
+}
+
+func (s *Service) acknowledgeSkipped(ctx context.Context, t common.Target, e common.TriggerEvent, verified verifiedControl, detail string) {
+	if t.Type == targetIssue {
+		hint := s.directiveFeedback(ctx, e, verified.body, "abi-repo:", "abi-tag:", "abi-effort:")
+		detail = strings.TrimSpace(detail + "\n\n" + hint)
+	}
+	s.acknowledge(ctx, t, e, verified.reviewID, feedbackSkipped, detail)
 }
 
 // Skipped mentions can include inline comments and reviews that are no longer current.

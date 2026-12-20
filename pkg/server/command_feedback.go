@@ -102,7 +102,7 @@ func (s *Service) feedbackReactions(ctx context.Context, t common.Target, e comm
 		f.Eyes = err == nil
 		if err != nil {
 			s.logError(ctx, "could not react to triggering event", err, "event_id", e.ID, "emoji", "eyes")
-			if e.Type == common.EventIssueOpened && f.Outcome != feedbackSkipped && f.ReplyOutcome == "" {
+			if e.Type == common.EventIssueOpened && f.Outcome != feedbackSkipped && f.ReplyOutcome == "" && f.Detail == "" {
 				return err
 			}
 		}
@@ -182,7 +182,7 @@ func (s *Service) feedbackReply(e common.TriggerEvent, f *db.CommandFeedback) st
 	}
 	reply := f.Detail
 	if correctSleep || f.ReplyID > 0 && f.Outcome == feedbackAccepted {
-		reply = "Accepted on retry."
+		reply = strings.TrimSpace("Accepted on retry.\n\n" + reply)
 	} else if f.Outcome == feedbackWorking {
 		reply = workingReply
 	} else if f.Outcome == feedbackSkipped && reply == "" {

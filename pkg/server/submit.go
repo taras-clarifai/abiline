@@ -76,10 +76,10 @@ func (s *Service) submit(ctx context.Context, request common.SubmitRequest, veri
 		}
 		return reply, err
 	}
-	return s.queueVerified(ctx, request, digest, verified.reviewID)
+	return s.queueVerified(ctx, request, digest, *verified)
 }
 
-func (s *Service) queueVerified(ctx context.Context, request common.SubmitRequest, digest []byte, reviewID string) (common.ExecutionReceipt, error) {
+func (s *Service) queueVerified(ctx context.Context, request common.SubmitRequest, digest []byte, verified verifiedControl) (common.ExecutionReceipt, error) {
 	var reply common.ExecutionReceipt
 	var queued bool
 	err := s.queueTransaction(ctx, func(q *db.Queries) error {
@@ -92,7 +92,7 @@ func (s *Service) queueVerified(ctx context.Context, request common.SubmitReques
 		s.logger.DebugContext(ctx, "execution queued")
 		s.notifyWorker()
 		s.notify()
-		s.acknowledgeSubmission(ctx, request.Target, request.Event, reviewID)
+		s.acknowledgeSubmission(ctx, request.Target, request.Event, verified)
 	}
 	return reply, err
 }
@@ -102,6 +102,7 @@ func (s *Service) verifySubmission(ctx context.Context, task db.Task, request co
 		if err := s.verifyIssueTrigger(ctx, request.Target, request.Event, request.Message, verified); err != nil {
 			return err
 		}
+		verified.initial = !task.InitializedAt.Valid
 		_, err := s.verifyTaskPull(ctx, task)
 		return reviewAdmissionError(task, request.Target.Type, err)
 	}
