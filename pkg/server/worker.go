@@ -518,6 +518,10 @@ func (s *Service) loadOpenTask(ctx context.Context, id string) (db.Task, error) 
 	return task, err
 }
 
+func newIssueBranch(taskID string) string {
+	return "agent/" + taskID + "-" + uuid.NewString()
+}
+
 func (s *Service) replaceClosedIssueBranch(ctx context.Context, task db.Task) error {
 	if err := s.verifyOriginIssue(ctx, task); err != nil {
 		return err
@@ -531,7 +535,7 @@ func (s *Service) replaceClosedIssueBranch(ctx context.Context, task db.Task) er
 	rows, err := s.store.ReplaceClosedIssueBranch(ctx, db.ReplaceClosedIssueBranchParams{
 		ID:         task.ID,
 		PullNumber: task.PullNumber,
-		Branch:     "agent/" + task.ID + "-" + uuid.NewString(),
+		Branch:     newIssueBranch(task.ID),
 	})
 	return s.checkExecutionUpdate(ctx, "replace closed issue branch", rows, err)
 }

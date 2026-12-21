@@ -46,23 +46,29 @@ func (s *Service) directiveFeedback(ctx context.Context, event common.TriggerEve
 			warnings++
 		}
 		name := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(prefix, ":")))
-		var valid bool
-		switch name {
-		case "repo":
-			valid = s.cfg.validRepository(value)
-		case "tag":
-			valid = common.ValidateTaskTag(value)
-		case "effort":
-			_, valid = common.ParseEffort(value)
+		if !s.cfg.validDirectiveValue(name, value) {
+			continue
 		}
-		if valid {
-			hint := "Did you mean `abi-" + name + ":` instead of `" + name + ":`?"
-			if !slices.Contains(suggestions, hint) {
-				suggestions = append(suggestions, hint)
-			}
+		hint := "Did you mean `abi-" + name + ":` instead of `" + name + ":`?"
+		if !slices.Contains(suggestions, hint) {
+			suggestions = append(suggestions, hint)
 		}
 	}
 	return strings.Join(suggestions, "\n\n")
+}
+
+func (c *Config) validDirectiveValue(name, value string) bool {
+	switch name {
+	case "repo":
+		return c.validRepository(value)
+	case "tag":
+		return common.ValidateTaskTag(value)
+	case "effort":
+		_, valid := common.ParseEffort(value)
+		return valid
+	default:
+		return false
+	}
 }
 
 func (s *Service) acknowledgeSubmission(ctx context.Context, target common.Target, event common.TriggerEvent, verified verifiedControl) {

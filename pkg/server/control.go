@@ -63,7 +63,7 @@ func (s *Service) applyControl(ctx context.Context, request common.ControlReques
 		if pinned != nil && verified.at.Unix() < pinned.started.Unix() {
 			pinned = nil
 		}
-		interruption, err = s.interrupt(ctx, task, pinned, request, verified.restartRepository)
+		interruption, err = s.interrupt(ctx, task, pinned, request, verified.restartSource)
 	}
 	if err != nil {
 		if s.cfg.GitLab == nil {
@@ -163,12 +163,21 @@ type interruptResult struct {
 	detached   bool
 }
 
-func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun, request common.ControlRequest, repository string) (interruptResult, error) {
+// The worker may have replaced the linked review during remote verification.
+func controlDetached(ctx context.Context, q *db.Queries, task db.Task, target common.Target) (bool, error) {
+	if target.Type != targetPull || task.OriginType != targetIssue {
+		return false, nil
+	}
+	current, err := taskForTarget(ctx, q, target)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	return current.ID != task.ID, nil
+}
+
+func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun, request common.ControlRequest, source common.IssueSource) (interruptResult, error) {
 	var result interruptResult
 	var targetErr error
-	source := common.IssueSource{
-		Repository: repository,
-	}
 	canRestart := task.InitializedAt.Valid
 	if canRestart && request.Command == common.ControlRestart {
 		targetErr = s.verifyRestartTarget(ctx, task, request, &source)
@@ -185,16 +194,9 @@ func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun
 		if err != nil || result.duplicate || task.ID == "" {
 			return err
 		}
-		// The worker may have replaced the linked review during remote verification.
-		if request.Target.Type == targetPull && task.OriginType == targetIssue {
-			current, err := taskForTarget(ctx, q, request.Target)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			if current.ID != task.ID {
-				result.detached = true
-				return nil
-			}
+		result.detached, err = controlDetached(ctx, q, task, request.Target)
+		if err != nil || result.detached {
+			return err
 		}
 		// Finish applies to the whole task, including a run started during verification.
 		if request.Command == common.ControlFinish {
@@ -254,8 +256,11 @@ func (s *Service) verifyRestartTarget(ctx context.Context, task db.Task, request
 			return err
 		}
 		// An earlier queued restart can switch away before this one runs.
-		if err := s.verifySource(ctx, source); err != nil || source.Repository != task.SourceRepository {
+		if err := s.verifySource(ctx, source); err != nil {
 			return err
+		}
+		if source.Repository != task.SourceRepository {
+			return nil
 		}
 	}
 	head, err := s.verifyTaskPull(ctx, task)
@@ -309,11 +314,11 @@ func (s *Service) restartInput(ctx context.Context, q *db.Queries, taskID string
 }
 
 type verifiedControl struct {
-	body              string
-	at                time.Time
-	reviewID          string
-	restartRepository string
-	initial           bool
+	body          string
+	at            time.Time
+	reviewID      string
+	restartSource common.IssueSource
+	initial       bool
 }
 
 func (s *Service) verifyControl(ctx context.Context, request common.ControlRequest) (verifiedControl, error) {
@@ -339,7 +344,7 @@ func (s *Service) verifyControl(ctx context.Context, request common.ControlReque
 		if err != nil {
 			return verified, reject(errInvalidRequest, err.Error())
 		}
-		verified.restartRepository = strings.ToLower(repo)
+		verified.restartSource.Repository = strings.ToLower(repo)
 	}
 	return verified, nil
 }

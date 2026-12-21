@@ -239,7 +239,7 @@ func resumeAfterCleanup(ctx context.Context, q *db.Queries, params db.ResumeQueu
 			ID:               params.ID,
 			SourceRepository: source.RestartRepository,
 			BaseBranch:       source.RestartBaseBranch,
-			Branch:           "agent/" + params.ID + "-" + uuid.NewString(),
+			Branch:           newIssueBranch(params.ID),
 		}); err != nil {
 			return 0, err
 		}
