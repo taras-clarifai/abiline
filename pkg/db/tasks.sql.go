@@ -330,6 +330,33 @@ func (q *Queries) GetTaskByPull(ctx context.Context, arg GetTaskByPullParams) (T
 	return i, err
 }
 
+const getTaskSession = `-- name: GetTaskSession :one
+SELECT session_id, lifecycle, expires_at, EXISTS (
+    SELECT 1 FROM executions WHERE task_id = tasks.id
+    AND status IN ('queued', 'preparing', 'running', 'publishing', 'reconciling')
+) AS busy
+FROM tasks WHERE tasks.id = ?
+`
+
+type GetTaskSessionRow struct {
+	SessionID string
+	Lifecycle string
+	ExpiresAt sql.NullInt64
+	Busy      bool
+}
+
+func (q *Queries) GetTaskSession(ctx context.Context, id string) (GetTaskSessionRow, error) {
+	row := q.db.QueryRowContext(ctx, getTaskSession, id)
+	var i GetTaskSessionRow
+	err := row.Scan(
+		&i.SessionID,
+		&i.Lifecycle,
+		&i.ExpiresAt,
+		&i.Busy,
+	)
+	return i, err
+}
+
 const listExpiredTasks = `-- name: ListExpiredTasks :many
 SELECT id, origin_repository, origin_type, origin_number, source_repository, pull_number
 FROM tasks WHERE lifecycle = 'open' AND expires_at <= ?

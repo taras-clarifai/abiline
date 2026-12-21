@@ -59,6 +59,21 @@ func (s *Store) OpenSibling(ctx context.Context, path string) (*Store, error) {
 	return open(ctx, path)
 }
 
+// RetrieveTaskSession reads live controller state without taking its lock or running migrations.
+func RetrieveTaskSession(ctx context.Context, path, id string) (_ GetTaskSessionRow, returnErr error) {
+	dsn := url.URL{
+		Scheme:   "file",
+		Path:     path,
+		RawQuery: "mode=ro&_pragma=busy_timeout(5000)",
+	}
+	conn, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return GetTaskSessionRow{}, err
+	}
+	defer func() { returnErr = errors.Join(returnErr, conn.Close()) }()
+	return New(conn).GetTaskSession(ctx, id)
+}
+
 func open(ctx context.Context, path string) (_ *Store, returnErr error) {
 	dsn := url.URL{
 		Scheme:   "file",

@@ -61,6 +61,9 @@ case "$role" in
         [[ ! -L $ready ]] || exit 1
         if [[ -f $ready ]]; then
             [[ -d $home ]] || exit 1
+        elif [[ ${ABILINE_RESUME_ONLY:-} == 1 ]]; then
+            echo "No initialized OpenCode home for $task" >&2
+            exit 1
         else
             [[ ! -L $dir/abiline-login.home ]] || exit 1
             import_credentials "$jail"

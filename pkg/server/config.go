@@ -549,10 +549,14 @@ func (c *Config) loadSecrets() error {
 }
 
 func (c *Config) prepareState() error {
-	root := filepath.Clean(c.RootDirectory)
-	if err := os.MkdirAll(root, 0700); err != nil {
+	if err := os.MkdirAll(filepath.Clean(c.RootDirectory), 0700); err != nil {
 		return err
 	}
+	return c.resolveState()
+}
+
+func (c *Config) resolveState() error {
+	root := filepath.Clean(c.RootDirectory)
 	info, err := os.Lstat(root)
 	if err != nil {
 		return err

@@ -81,6 +81,14 @@ func TestIntegrationJaiLauncher(t *testing.T) {
 		}
 	}
 	a, b := "task_"+uuid.NewString(), "task_"+uuid.NewString()
+	resume := command("agent", a, "")
+	resume.Env = append(resume.Env, "ABILINE_RESUME_ONLY=1")
+	if err := resume.Run(); err == nil {
+		t.Fatal("manual session initialized a new task home")
+	}
+	if entries, err := os.ReadDir(state); err != nil || len(entries) != 0 {
+		t.Fatalf("manual session changed jail state: %v (%v)", entries, err)
+	}
 	run("agent", a, "A", "")
 	run("agent", b, "B", "")
 	run("git", a, "Git", "")

@@ -25,6 +25,13 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup
 FROM tasks WHERE id = ?;
 
+-- name: GetTaskSession :one
+SELECT session_id, lifecycle, expires_at, EXISTS (
+    SELECT 1 FROM executions WHERE task_id = tasks.id
+    AND status IN ('queued', 'preparing', 'running', 'publishing', 'reconciling')
+) AS busy
+FROM tasks WHERE tasks.id = ?;
+
 -- name: GetTaskByPull :one
 SELECT id, origin_type, origin_repository, origin_number, source_repository,
        base_branch, initial_event_type, initial_event_id, created_at, initialized_at,

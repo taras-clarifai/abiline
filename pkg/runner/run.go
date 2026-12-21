@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -20,6 +21,7 @@ var (
 	ErrAgentFailed    = errors.New("OpenCode execution failed")
 	ErrAgentLimit     = errors.New("OpenCode provider free usage limit reached")
 	ErrAgentSession   = errors.New("OpenCode returned an invalid session stream")
+	errSessionCheck   = errors.New("could not verify OpenCode session in the task workspace")
 	errMissingCommand = errors.New("no command configured")
 )
 
@@ -68,6 +70,33 @@ func (w Workspace) command(ctx context.Context, variables map[string]string, pre
 		}
 	}
 	return command(ctx, w.Path, variables, prefix, args...)
+}
+
+func (w Workspace) OpenCodeSession(ctx context.Context, prefix []string, session string) (*exec.Cmd, error) {
+	path, err := filepath.EvalSymlinks(w.Path)
+	if err != nil || path != w.Path {
+		return nil, ErrWorkspaceIdentity
+	}
+	env := map[string]string{"ABILINE_RESUME_ONLY": "1"}
+	// --session would silently create a new conversation if the saved ID is missing.
+	probe, err := w.command(ctx, env, prefix, "api", "--standalone", "get", "/api/session/"+session)
+	if err != nil {
+		return nil, err
+	}
+	probe.Stderr = os.Stderr
+	if err := probe.Run(); err != nil {
+		return nil, errors.Join(errSessionCheck, err)
+	}
+	cmd, err := w.command(ctx, env, prefix, "--standalone", "--session", session)
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range []string{"TERM", "COLORTERM"} {
+		if value := os.Getenv(key); value != "" {
+			cmd.Env = append(cmd.Env, key+"="+value)
+		}
+	}
+	return cmd, nil
 }
 
 func (w Workspace) RunOpenCode(runCtx context.Context, prefix []string, model, session, prompt string, variables map[string]string) (string, error) {

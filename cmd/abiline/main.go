@@ -23,6 +23,13 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "session" {
+		if err := runSession(context.Background(), os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1:], os.Stdout); err != nil {
@@ -32,6 +39,28 @@ func main() {
 		common.NewLogger(os.Stdout).ErrorContext(ctx, "controller stopped", "error", err)
 		os.Exit(1)
 	}
+}
+
+var errSessionUsage = errors.New("usage: abiline session [-config path] task_<uuid>")
+
+func runSession(ctx context.Context, args []string, output io.Writer) error {
+	flags := flag.NewFlagSet("abiline session", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	path := flags.String("config", "/etc/abiline/abiline.yaml", "YAML configuration file")
+	if err := flags.Parse(args); err != nil || flags.NArg() != 1 || !common.ValidateTaskID(flags.Arg(0)) {
+		return errSessionUsage
+	}
+	file, err := os.Open(*path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	cmd, err := server.SessionCommand(ctx, file, flags.Arg(0))
+	if err != nil {
+		return err
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, output, os.Stderr
+	return cmd.Run()
 }
 
 func run(ctx context.Context, args []string, output io.Writer) (returnErr error) {

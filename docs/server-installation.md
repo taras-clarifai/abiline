@@ -315,7 +315,31 @@ Look for `publication attempt failed` and `execution finished` at ERROR level. `
 
 ### OpenCode session
 
-Get session ID from logs or from SQLite:
+To read or continue a conversation over SSH, get the full task ID from `@abi task-status` or the journal. Run this on the server as the service account:
+
+```bash
+sudo -u abiline -H /usr/local/bin/abiline session task_REPLACE_ME
+```
+
+For a shortcut, add this alias to your SSH user's `~/.bashrc`:
+
+```bash
+alias abi-session='sudo -u abiline -H /usr/local/bin/abiline session'
+```
+
+In a new shell, run `abi-session task_REPLACE_ME`. OpenCode opens in the task checkout using the configured launcher and the saved conversation. Type `/exit` to return to the shell.
+
+The command reads `/etc/abiline/abiline.yaml` and opens the configured GitHub and GitLab databases in read-only mode. For a different configuration, use `abiline session -config /path/to/abiline.yaml task_REPLACE_ME`. The state directory defaults to `/var/lib/abiline` unless `root_directory` or `STATE_DIRECTORY` is set. You do not need `credentials.env`.
+
+When upgrading, install both `bin/abiline` and the [current launcher](abiline-jai) as in steps 1 and 2. The launcher checks `ABILINE_RESUME_ONLY=1` to avoid initializing a new task home for a manual session.
+
+Use an idle task before cleanup. The command rejects queued or active work at startup, but it does not lock the task or extend its expiry. Avoid new requests, `task-finish` and closing the original thread while the session is open.
+
+Manual prompts become part of the same conversation. They run without task tag variables, service passthrough variables, hooks or automatic publication. Save any edits you want to keep elsewhere and leave the checkout clean on the original branch and commit before the next `@abi` request.
+
+#### Inspect messages and logs without the TUI
+
+Get the session ID from the journal or SQLite. This example uses the GitHub database. For GitLab, substitute the server's `gitlab-<hash>.sqlite` file.
 
 ```bash
 sudo -u abiline sqlite3 -readonly -header -column /var/lib/abiline/abiline.sqlite '
