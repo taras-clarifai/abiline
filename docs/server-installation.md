@@ -67,35 +67,44 @@ The new server rejects direct `jai` commands for OpenCode, Git and hooks that la
 
 ### Optional: Add shared OpenCode skills
 
-Clone [agent-skills](https://github.com/addyosmani/agent-skills) on the host:
+Clone [agent-skills](https://github.com/addyosmani/agent-skills) once on the host. Run the following commands in the same Bash shell as the `as_abiline` and `agent` helpers from step 2.
 
 ```sh
 git clone https://github.com/addyosmani/agent-skills.git "$HOME/agent-skills"
 ```
 
-Choose [skill directories](https://github.com/addyosmani/agent-skills/tree/0.6.19/skills) after `--` or use `skills/` for all. Each install replaces the service account's `~/.config/opencode/skills/addyosmani/` on the host. Keep local skills outside that directory.
+The archive already contains `skills/`. Extract it into `/home/abiline/.config/opencode` on the host to install all 26 skills as `skills/<id>/SKILL.md`. To install only selected [skill directories](https://github.com/addyosmani/agent-skills/tree/0.6.19/skills), replace `skills/` after `--` with, for example, `skills/code-review-and-quality skills/test-driven-development`. Extraction overwrites matching files, so keep local skills under different IDs.
+
+If you used the previous instructions, move the old `skills/addyosmani/` group outside the discovery path first to avoid duplicate IDs:
+
+```bash
+as_abiline bash -ec '
+  old="$HOME/.config/opencode/skills/addyosmani"
+  if [ -d "$old" ]; then
+    backup=$(mktemp -d "$HOME/agent-skills-backup.XXXXXXXX")
+    mv "$old" "$backup/"
+  fi
+'
+```
+
+Install the skills, then check the files on the host and in the login jail:
 
 ```bash
 (
   set -eo pipefail
-  git -C "$HOME/agent-skills" archive 0.6.19 -- skills/code-review-and-quality skills/test-driven-development |
-    as_abiline bash -ec '
-      mkdir -p "$HOME/.config/opencode/skills"
-      cd "$HOME/.config/opencode/skills"
-      stage=$(mktemp -d .agent-skills.XXXXXXXX)
-      trap "rm -rf -- $stage" EXIT
-      tar -xf - -C "$stage" skills
-      if [ -d addyosmani ]; then mv addyosmani "$stage/old"; fi
-      mv "$stage/skills" addyosmani
-    '
+  config=/home/abiline/.config/opencode
+  git -C "$HOME/agent-skills" archive 0.6.19 -- skills/ |
+    as_abiline tar -xf - -C "$config"
+  as_abiline ls -1 "$config/skills"
+  agent ls -1 "$config/skills"
   agent env OPENCODE_LOG_LEVEL=DEBUG opencode models --standalone --print-logs 2>&1 |
     grep "skill source loaded.*/opencode/skills"
 )
 ```
 
-Look for `code-review-and-quality` and `test-driven-development` in the log. Request a [skill](https://opencode.ai/docs/skills) by name in a comment or in the repository's `AGENTS.md`.
+Both listings should show the same skill directories. If only the host shows them, check for `rdir .config/opencode` in `/home/abiline/.jai/opencode.conf`. Look for the installed IDs in the `skills` list in the log. Request a [skill](https://opencode.ai/docs/skills) by ID in a comment or in the repository's `AGENTS.md`.
 
-To update, run `git -C "$HOME/agent-skills" fetch --tags origin`, review the [new tag](https://github.com/addyosmani/agent-skills/tags) and rerun the install block with that tag.
+To update, run `git -C "$HOME/agent-skills" fetch --tags origin`, review the [new tag](https://github.com/addyosmani/agent-skills/tags) and rerun the install block with that tag. Remove obsolete files or skills separately.
 
 ### Optional: Install RTK
 
