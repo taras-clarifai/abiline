@@ -73,7 +73,8 @@ func testLifecycle(t *testing.T, socketOptions string, dirMode, socketMode os.Fi
 	transport := http.DefaultTransport
 	http.DefaultTransport = stopDuringValidation(cancel)
 	defer func() { http.DefaultTransport = transport }()
-	t.Setenv("STATE_DIRECTORY", filepath.Join(t.TempDir(), "state"))
+	// A valid state directory can exceed the Linux Unix socket path limit.
+	t.Setenv("STATE_DIRECTORY", filepath.Join(t.TempDir(), strings.Repeat("state", 22)))
 	t.Setenv("ABI_AGENT_API_KEY", "dummy-api-key")
 	t.Setenv("GITHUB_PAT", "dummy-github-pat")
 	t.Setenv("GITLAB_TOKEN", "dummy-gitlab-token")
@@ -156,6 +157,23 @@ gitlab: {allowed_usernames: [alice], allowed_groups: [owner]}
 	if err != nil || info.Mode() != os.ModeSocket|socketMode {
 		t.Fatalf("expected socket with mode %04o: %v, %v", socketMode, info, err)
 	}
+	private := filepath.Join(os.Getenv("STATE_DIRECTORY"), "publish.sock")
+	if info, err := os.Stat(private); err != nil || info.Mode() != os.ModeSocket|0600 {
+		t.Fatalf("expected an owner-only publish socket: %v, %v", info, err)
+	}
+	const taskID = "task_410ad78f-10db-4158-af7b-f4fc7c64b0c1"
+	t.Run("publish", func(t *testing.T) {
+		t.Setenv("ABI_AGENT_API_KEY", "")
+		t.Setenv("TASK_ENCRYPTION_KEY", "")
+		t.Setenv("GITHUB_PAT", "")
+		t.Setenv("GITLAB_TOKEN", "")
+		for id, want := range map[string]string{"../" + taskID: "usage: abiline publish", taskID: "task not found"} {
+			err := runLocal(ctx, "publish", []string{"-config", config, id}, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("publish %s: got %v, want %q", id, err, want)
+			}
+		}
+	})
 	payload := filepath.Join(t.TempDir(), "event.json")
 	const closed = `{"object_kind":"issue","project":{"id":7},"object_attributes":{"iid":42,"action":"close"}}`
 	if err := os.WriteFile(payload, []byte(closed), 0600); err != nil {
@@ -204,6 +222,9 @@ gitlab: {allowed_usernames: [alice], allowed_groups: [owner]}
 	}
 	if _, err := os.Lstat(socket); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("socket not removed at shutdown: %v", err)
+	}
+	if _, err := os.Lstat(private); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("publish socket not removed at shutdown: %v", err)
 	}
 	restart, stopRestart := context.WithTimeout(context.Background(), time.Second)
 	defer stopRestart()

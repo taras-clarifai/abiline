@@ -63,7 +63,8 @@ func (q *Queries) BeginPublicationAttempt(ctx context.Context, arg BeginPublicat
 }
 
 const cancelQueuedExecutions = `-- name: CancelQueuedExecutions :exec
-UPDATE executions SET status = 'cancelled', finished_at = unixepoch(), comment_state = 'pending'
+UPDATE executions SET status = 'cancelled', finished_at = unixepoch(),
+    comment_state = CASE WHEN event_type = 'manual_publish' THEN 'none' ELSE 'pending' END
 WHERE task_id = ? AND status = 'queued'
 `
 
@@ -214,7 +215,7 @@ func (q *Queries) FailResultComment(ctx context.Context, id string) error {
 
 const finishExecution = `-- name: FinishExecution :exec
 UPDATE executions SET status = ?1, result = coalesce(?2, result), error = ?3,
-    comment_state = 'pending', finished_at = unixepoch(),
+    comment_state = CASE WHEN event_type = 'manual_publish' THEN 'none' ELSE 'pending' END, finished_at = unixepoch(),
      publish_boot_id = NULL, systemd_invocation = ''
 WHERE id = ?4 AND status IN ('preparing', 'running', 'publishing', 'reconciling')
 `
@@ -371,16 +372,41 @@ func (q *Queries) GetLatestEncryptedMessage(ctx context.Context) (GetLatestEncry
 	return i, err
 }
 
+const getPublicationResult = `-- name: GetPublicationResult :one
+SELECT status, candidate_sha, error FROM executions WHERE id = ?
+`
+
+type GetPublicationResultRow struct {
+	Status       string
+	CandidateSha string
+	Error        []byte
+}
+
+func (q *Queries) GetPublicationResult(ctx context.Context, id string) (GetPublicationResultRow, error) {
+	row := q.db.QueryRowContext(ctx, getPublicationResult, id)
+	var i GetPublicationResultRow
+	err := row.Scan(&i.Status, &i.CandidateSha, &i.Error)
+	return i, err
+}
+
 const getTaskExecutionStatus = `-- name: GetTaskExecutionStatus :one
 SELECT id, status, created_at, finished_at
 FROM executions WHERE sequence = coalesce(
     (SELECT active.sequence FROM executions AS active
      WHERE active.task_id = ?1 AND active.status IN ('preparing', 'running', 'publishing', 'reconciling')
+       AND (active.event_type <> ?2 OR ?2 = '')
      ORDER BY active.sequence DESC LIMIT 1),
     (SELECT latest.sequence FROM executions AS latest
-     WHERE latest.task_id = ?1 ORDER BY latest.sequence DESC LIMIT 1)
+     WHERE latest.task_id = ?1
+       AND (latest.event_type <> ?2 OR ?2 = '')
+     ORDER BY latest.sequence DESC LIMIT 1)
 )
 `
+
+type GetTaskExecutionStatusParams struct {
+	TaskID       string
+	ExcludeEvent string
+}
 
 type GetTaskExecutionStatusRow struct {
 	ID         string
@@ -389,8 +415,8 @@ type GetTaskExecutionStatusRow struct {
 	FinishedAt sql.NullInt64
 }
 
-func (q *Queries) GetTaskExecutionStatus(ctx context.Context, taskID string) (GetTaskExecutionStatusRow, error) {
-	row := q.db.QueryRowContext(ctx, getTaskExecutionStatus, taskID)
+func (q *Queries) GetTaskExecutionStatus(ctx context.Context, arg GetTaskExecutionStatusParams) (GetTaskExecutionStatusRow, error) {
+	row := q.db.QueryRowContext(ctx, getTaskExecutionStatus, arg.TaskID, arg.ExcludeEvent)
 	var i GetTaskExecutionStatusRow
 	err := row.Scan(
 		&i.ID,

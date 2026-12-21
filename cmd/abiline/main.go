@@ -23,8 +23,8 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "session" {
-		if err := runSession(context.Background(), os.Args[2:], os.Stdout); err != nil {
+	if len(os.Args) > 1 && (os.Args[1] == "session" || os.Args[1] == "publish") {
+		if err := runLocal(context.Background(), os.Args[1], os.Args[2:], os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -41,20 +41,25 @@ func main() {
 	}
 }
 
-var errSessionUsage = errors.New("usage: abiline session [-config path] task_<uuid>")
-
-func runSession(ctx context.Context, args []string, output io.Writer) error {
-	flags := flag.NewFlagSet("abiline session", flag.ContinueOnError)
+func runLocal(ctx context.Context, command string, args []string, output io.Writer) error {
+	flags := flag.NewFlagSet("abiline "+command, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	path := flags.String("config", "/etc/abiline/abiline.yaml", "YAML configuration file")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 1 || !common.ValidateTaskID(flags.Arg(0)) {
-		return errSessionUsage
+		return fmt.Errorf("usage: abiline %s [-config path] task_<uuid>", command)
 	}
 	file, err := os.Open(*path)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
+	if command == "publish" {
+		root, err := server.LocalStateDirectory(file)
+		if err != nil {
+			return err
+		}
+		return requestPublish(ctx, root, flags.Arg(0), output)
+	}
 	cmd, err := server.SessionCommand(ctx, file, flags.Arg(0))
 	if err != nil {
 		return err
@@ -135,6 +140,10 @@ func listenUnix(ctx context.Context, cfg server.NetworkConfig) (net.Listener, er
 		// Linux requires write permission on the socket to connect.
 		mode |= 0002
 	}
+	return listenSocket(ctx, path, mode)
+}
+
+func listenSocket(ctx context.Context, path string, mode os.FileMode) (net.Listener, error) {
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "unix", path)
 	if err != nil {
 		return nil, err
@@ -152,15 +161,24 @@ func serve(ctx context.Context, cfg *server.Config, services []*server.Service, 
 			return err
 		}
 	}
+	state, err := os.Open(cfg.RootDirectory)
+	if err != nil {
+		return err
+	}
+	defer state.Close()
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.Address())
 	if err != nil {
 		return err
+	}
+	private, err := listenPublish(ctx, state)
+	if err != nil {
+		return errors.Join(err, listener.Close())
 	}
 	listeners := []net.Listener{listener}
 	if cfg.Network.UnixSocket != "" {
 		socket, err := listenUnix(ctx, cfg.Network)
 		if err != nil {
-			return errors.Join(err, listener.Close())
+			return errors.Join(err, private.Close(), listener.Close())
 		}
 		listeners = append(listeners, socket)
 	}
@@ -176,17 +194,29 @@ func serve(ctx context.Context, cfg *server.Config, services []*server.Service, 
 		IdleTimeout:       time.Minute,
 		MaxHeaderBytes:    16 << 10,
 	}
+	operator := &http.Server{
+		Handler:           publishHandler(controller),
+		ErrorLog:          httpServer.ErrorLog,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ReadHeaderTimeout: httpServer.ReadHeaderTimeout,
+		ReadTimeout:       httpServer.ReadTimeout,
+		MaxHeaderBytes:    httpServer.MaxHeaderBytes,
+	}
 	var activities sync.WaitGroup
 	for _, service := range services {
 		activities.Go(func() { service.Maintain(ctx) })
 	}
 	activities.Go(func() { controller.RunWorkers(ctx) })
-	exited := make(chan error, len(listeners))
-	for _, l := range listeners {
+	exited := make(chan error, len(listeners)+1)
+	start := func(srv *http.Server, l net.Listener) {
 		activities.Go(func() {
-			exited <- httpServer.Serve(l)
+			exited <- srv.Serve(l)
 			cancel()
 		})
+	}
+	start(operator, private)
+	for _, l := range listeners {
+		start(httpServer, l)
 	}
 	go func() {
 		activities.Wait()
@@ -198,8 +228,8 @@ func serve(ctx context.Context, cfg *server.Config, services []*server.Service, 
 	logger.DebugContext(ctx, "stopping HTTP server and workers")
 	shutdown, stop := context.WithTimeout(context.Background(), 10*time.Second)
 	defer stop()
-	if err := httpServer.Shutdown(shutdown); err != nil {
-		return errors.Join(err, httpServer.Close())
+	if err := errors.Join(httpServer.Shutdown(shutdown), operator.Shutdown(shutdown)); err != nil {
+		return errors.Join(err, httpServer.Close(), operator.Close())
 	}
 	var serveErr error
 	for {

@@ -300,7 +300,10 @@ func (s *Service) restartInput(ctx context.Context, q *db.Queries, taskID string
 	if pinned != nil {
 		executionID = pinned.executionID
 	} else {
-		latest, err := q.GetTaskExecutionStatus(ctx, taskID)
+		latest, err := q.GetTaskExecutionStatus(ctx, db.GetTaskExecutionStatusParams{
+			TaskID:       taskID,
+			ExcludeEvent: eventManualPublish,
+		})
 		if err != nil {
 			return "", "", err
 		}
@@ -359,7 +362,9 @@ func (s *Service) taskStatus(ctx context.Context, target common.Target) (string,
 		if err != nil {
 			return err
 		}
-		execution, err = q.GetTaskExecutionStatus(ctx, task.ID)
+		execution, err = q.GetTaskExecutionStatus(ctx, db.GetTaskExecutionStatusParams{
+			TaskID: task.ID,
+		})
 		return err
 	})
 	run := s.runs[task.ID]

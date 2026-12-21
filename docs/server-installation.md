@@ -315,27 +315,30 @@ Look for `publication attempt failed` and `execution finished` at ERROR level. `
 
 ### OpenCode session
 
-To read or continue a conversation over SSH, get the full task ID from `@abi task-status` or the journal. Run this on the server as the service account:
+To continue a task over SSH, get the full task ID from `@abi task-status` or the journal. Run these commands on the server as the service account. Exit OpenCode with `/exit` before running the second command.
 
 ```bash
 sudo -u abiline -H /usr/local/bin/abiline session task_REPLACE_ME
+sudo -u abiline -H /usr/local/bin/abiline publish task_REPLACE_ME
 ```
 
-For a shortcut, add this alias to your SSH user's `~/.bashrc`:
+For shortcuts, add these aliases to your SSH user's `~/.bashrc`:
 
 ```bash
 alias abi-session='sudo -u abiline -H /usr/local/bin/abiline session'
+alias abi-publish='sudo -u abiline -H /usr/local/bin/abiline publish'
 ```
 
-In a new shell, run `abi-session task_REPLACE_ME`. OpenCode opens in the task checkout using the configured launcher and the saved conversation. Type `/exit` to return to the shell.
+1. Run `abi-session task_REPLACE_ME` to open the saved conversation in the task checkout. Manual prompts join the same conversation and run without task tag variables, service passthrough variables or hooks. Exit with `/exit`. Nothing is pushed automatically.
+2. Run `abi-publish task_REPLACE_ME` to publish the outstanding work. Abiline runs `before_publish` and its normal safety checks, commits pending files and pushes the task branch, including any local commits. It updates the linked PR or MR or opens the first draft for an issue. The command waits for confirmation and prints the published commit SHA. A clean checkout prints `No changes to publish.` and exits successfully without queuing work or extending expiry.
 
-The command reads `/etc/abiline/abiline.yaml` and opens the configured GitHub and GitLab databases in read-only mode. For a different configuration, use `abiline session -config /path/to/abiline.yaml task_REPLACE_ME`. The state directory defaults to `/var/lib/abiline` unless `root_directory` or `STATE_DIRECTORY` is set. You do not need `credentials.env`.
+Publication uses the existing task and session without running OpenCode again. The result goes to your terminal. If you disconnect after the request is queued, the controller continues processing it. Check `@abi task-status` or the journal before retrying.
 
-When upgrading, install both `bin/abiline` and the [current launcher](abiline-jai) as in steps 1 and 2. The launcher checks `ABILINE_RESUME_ONLY=1` to avoid initializing a new task home for a manual session.
+Use an idle task before cleanup. The session command checks for queued or active work at startup, but it does not lock the task or extend its expiry. Stay on the task branch. Publish or set aside your edits before sending another `@abi` request, finishing the task or closing the original thread.
 
-Use an idle task before cleanup. The command rejects queued or active work at startup, but it does not lock the task or extend its expiry. Avoid new requests, `task-finish` and closing the original thread while the session is open.
+Both commands read `/etc/abiline/abiline.yaml` by default. To override it, put `-config /path/to/abiline.yaml` before the task ID. The state directory defaults to `/var/lib/abiline` unless `root_directory` or `STATE_DIRECTORY` is set. `session` reads the configured GitHub and GitLab databases in read-only mode. `publish` contacts the running controller through the owner-only `publish.sock` in the state directory. You do not need `credentials.env` or a configured runner socket.
 
-Manual prompts become part of the same conversation. They run without task tag variables, service passthrough variables, hooks or automatic publication. Save any edits you want to keep elsewhere and leave the checkout clean on the original branch and commit before the next `@abi` request.
+When upgrading, install both `bin/abiline` and the [current launcher](abiline-jai) as in steps 1 and 2, then restart `abiline.service`. The launcher checks `ABILINE_RESUME_ONLY=1` to avoid initializing a new task home for a manual session.
 
 #### Inspect messages and logs without the TUI
 

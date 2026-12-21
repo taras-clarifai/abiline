@@ -31,17 +31,24 @@ SELECT id, status, created_at, finished_at
 FROM executions WHERE sequence = coalesce(
     (SELECT active.sequence FROM executions AS active
      WHERE active.task_id = sqlc.arg(task_id) AND active.status IN ('preparing', 'running', 'publishing', 'reconciling')
+       AND (active.event_type <> sqlc.arg(exclude_event) OR sqlc.arg(exclude_event) = '')
      ORDER BY active.sequence DESC LIMIT 1),
     (SELECT latest.sequence FROM executions AS latest
-     WHERE latest.task_id = sqlc.arg(task_id) ORDER BY latest.sequence DESC LIMIT 1)
+     WHERE latest.task_id = sqlc.arg(task_id)
+       AND (latest.event_type <> sqlc.arg(exclude_event) OR sqlc.arg(exclude_event) = '')
+     ORDER BY latest.sequence DESC LIMIT 1)
 );
+
+-- name: GetPublicationResult :one
+SELECT status, candidate_sha, error FROM executions WHERE id = ?;
 
 -- name: RecordControlEvent :execrows
 INSERT INTO control_events (target_repository, event_type, event_id)
 VALUES (?, ?, ?) ON CONFLICT DO NOTHING;
 
 -- name: CancelQueuedExecutions :exec
-UPDATE executions SET status = 'cancelled', finished_at = unixepoch(), comment_state = 'pending'
+UPDATE executions SET status = 'cancelled', finished_at = unixepoch(),
+    comment_state = CASE WHEN event_type = 'manual_publish' THEN 'none' ELSE 'pending' END
 WHERE task_id = ? AND status = 'queued';
 
 -- name: CancelQueuedRestart :exec
@@ -103,7 +110,7 @@ AND EXISTS (SELECT 1 FROM tasks WHERE id = executions.task_id AND lifecycle = 'o
 
 -- name: FinishExecution :exec
 UPDATE executions SET status = sqlc.arg(status), result = coalesce(sqlc.narg(result), result), error = sqlc.narg(error),
-    comment_state = 'pending', finished_at = unixepoch(),
+    comment_state = CASE WHEN event_type = 'manual_publish' THEN 'none' ELSE 'pending' END, finished_at = unixepoch(),
      publish_boot_id = NULL, systemd_invocation = ''
 WHERE id = sqlc.arg(id) AND status IN ('preparing', 'running', 'publishing', 'reconciling');
 

@@ -34,7 +34,7 @@ GitLab pipeline --+
 
 - Start work from an issue or an existing PR or MR, including one you opened yourself.
 - Ask OpenCode to address inline feedback in a [GitHub review](docs/github.md#request-changes-in-a-review) or a [GitLab MR comment](docs/gitlab.md#try-it).
-- [Open an idle task's OpenCode session over SSH](docs/server-installation.md#opencode-session) with `abiline session` and the task ID.
+- [Continue a task over SSH](docs/server-installation.md#opencode-session) with `abiline session TASK_ID`, then publish your edits with `abiline publish TASK_ID`.
 - Choose who can request work separately on GitHub and GitLab, and limit how many tasks can run at once.
 - Use a [task tag](docs/server-installation.md#task-tags) to provision a test database or other resources on the server and clean up on `@abi task-finish`, inactivity or closure of the issue, PR or MR where the task started.
 - Run hooks when a workspace is created, before and after OpenCode runs, and before publishing changes.

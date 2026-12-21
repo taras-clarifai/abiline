@@ -75,7 +75,7 @@ workspace:
 	check := func(task, wantError string) {
 		t.Helper()
 		var output strings.Builder
-		err := runSession(ctx, []string{"-config", config, task}, &output)
+		err := runLocal(ctx, "session", []string{"-config", config, task}, &output)
 		if wantError != "" {
 			if err == nil || !strings.Contains(err.Error(), wantError) || output.Len() != 0 {
 				t.Fatalf("want %q without launching the TUI, got %q (%v)", wantError, &output, err)

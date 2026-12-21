@@ -99,7 +99,12 @@ func (s *Service) execute(ctx context.Context, id string) error {
 	s.setTaskLogAttrs(ctx, execution.TaskID, execution.OriginRepository, execution.OriginType, execution.OriginNumber,
 		execution.SourceRepository, execution.PullNumber)
 	s.logger.InfoContext(ctx, "execution claimed", "event_type", execution.EventType, "event_id", execution.EventID)
-	outcome, err := s.executeAgent(ctx, execution)
+	var outcome agentOutcome
+	if execution.EventType == eventManualPublish {
+		outcome.publicationPending, err = s.executeManualPublish(ctx, execution)
+	} else {
+		outcome, err = s.executeAgent(ctx, execution)
+	}
 	switch {
 	case outcome.publicationPending:
 		s.logger.DebugContext(ctx, "execution handed off for publication")
@@ -267,24 +272,26 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 		}
 		return outcome, safePhaseError(err, runner.ErrAgentFailed)
 	}
-	s.logger.DebugContext(ctx, "verifying workspace after OpenCode")
+	outcome.publicationPending, err = s.preparePublication(ctx, execution, space, environment, agentEnvironment, outcome.summary)
+	return outcome, err
+}
+
+func (s *Service) preparePublication(ctx context.Context, execution db.GetExecutionByIDRow, space runner.Workspace,
+	environment, agentEnvironment map[string]string, summary string) (bool, error) {
 	changed, err := space.HasChanges(ctx)
 	if err != nil {
 		s.logError(ctx, "workspace verification failed", err)
-		return outcome, safePhaseError(err, errWorkspace)
+		return false, safePhaseError(err, errWorkspace)
 	}
 	s.logger.DebugContext(ctx, "workspace checked for changes", "changed", changed)
 	if !changed {
-		return outcome, nil
+		return false, nil
 	}
 	if err := s.hook(ctx, space, "before_publish", s.cfg.Hooks.BeforePublish, environment); err != nil {
-		return outcome, err
+		return false, err
 	}
-	if names := s.cfg.Environment.PublishableNames; len(names) != 0 {
-		secrets = s.secretValues(agentEnvironment, names...)
-	}
-	outcome.publicationPending, err = s.stagePublication(ctx, execution, space, secrets, outcome.summary)
-	return outcome, err
+	secrets := s.secretValues(agentEnvironment, s.cfg.Environment.PublishableNames...)
+	return s.stagePublication(ctx, execution, space, secrets, summary)
 }
 
 func (s *Service) checkExecutionUpdate(ctx context.Context, step string, rows int64, err error) error {
@@ -540,24 +547,32 @@ func (s *Service) replaceClosedIssueBranch(ctx context.Context, task db.Task) er
 	return s.checkExecutionUpdate(ctx, "replace closed issue branch", rows, err)
 }
 
-func (s *Service) prepare(ctx context.Context, id string) (created bool, task db.Task, err error) {
-	task, err = s.loadOpenTask(ctx, id)
+func (s *Service) loadWorkspaceTask(ctx context.Context, id string) (db.Task, error) {
+	task, err := s.loadOpenTask(ctx, id)
 	if err != nil {
-		return false, task, err
+		return task, err
 	}
 	if task.HookInProgress != 0 {
-		return false, task, errHookUnresolved
+		return task, errHookUnresolved
 	}
 	cleanupConfigured := len(s.cfg.Workspace.CleanupCommand) != 0
 	if task.WorkspaceCleanup && !cleanupConfigured {
-		return false, task, errCleanupCommand
+		return task, errCleanupCommand
 	}
 	// Even a failed checkout can leave a workspace Git jail behind.
 	if cleanupConfigured && !task.WorkspaceCleanup {
 		if err := s.store.RequireWorkspaceCleanup(ctx, task.ID); err != nil {
-			return false, task, err
+			return task, err
 		}
 		task.WorkspaceCleanup = true
+	}
+	return task, nil
+}
+
+func (s *Service) prepare(ctx context.Context, id string) (created bool, task db.Task, err error) {
+	task, err = s.loadWorkspaceTask(ctx, id)
+	if err != nil {
+		return false, task, err
 	}
 	if task.Branch == "" {
 		task.Branch = "agent/" + task.ID

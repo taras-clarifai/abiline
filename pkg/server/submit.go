@@ -128,6 +128,9 @@ func (s *Service) taskForEnqueue(ctx context.Context, q *db.Queries, request com
 	if err != nil || !pastExpiry(task) {
 		return task, err
 	}
+	if request.Event.Type == eventManualPublish {
+		return task, errSessionClosed
+	}
 	applied, err := markFinalizing(ctx, q, task.ID, expired, task.ExpiresAt)
 	if err != nil || !applied {
 		return task, err

@@ -331,7 +331,7 @@ func (q *Queries) GetTaskByPull(ctx context.Context, arg GetTaskByPullParams) (T
 }
 
 const getTaskSession = `-- name: GetTaskSession :one
-SELECT session_id, lifecycle, expires_at, EXISTS (
+SELECT session_id, lifecycle, expires_at, label_revision, EXISTS (
     SELECT 1 FROM executions WHERE task_id = tasks.id
     AND status IN ('queued', 'preparing', 'running', 'publishing', 'reconciling')
 ) AS busy
@@ -339,10 +339,11 @@ FROM tasks WHERE tasks.id = ?
 `
 
 type GetTaskSessionRow struct {
-	SessionID string
-	Lifecycle string
-	ExpiresAt sql.NullInt64
-	Busy      bool
+	SessionID     string
+	Lifecycle     string
+	ExpiresAt     sql.NullInt64
+	LabelRevision int64
+	Busy          bool
 }
 
 func (q *Queries) GetTaskSession(ctx context.Context, id string) (GetTaskSessionRow, error) {
@@ -352,6 +353,7 @@ func (q *Queries) GetTaskSession(ctx context.Context, id string) (GetTaskSession
 		&i.SessionID,
 		&i.Lifecycle,
 		&i.ExpiresAt,
+		&i.LabelRevision,
 		&i.Busy,
 	)
 	return i, err
