@@ -899,7 +899,6 @@ func workerFixture(t *testing.T, extraHandlers ...func(http.ResponseWriter, *htt
 	t.Helper()
 	service, _, _ := newIssueFixture(t, nil, extraHandlers...)
 	service.cfg.MaxConcurrent = 2
-	service.cfg.RootDirectory = t.TempDir()
 	service.cfg.WorktreesPath = filepath.Join(service.cfg.RootDirectory, "worktrees")
 	service.cfg.RepositoriesPath = filepath.Join(service.cfg.RootDirectory, "repositories")
 	service.cfg.Workspace.GitCommand = []string{"/usr/bin/git"}
@@ -1475,7 +1474,7 @@ func newIssueFixture(t *testing.T, allowed []string, extraHandlers ...func(http.
 	}))
 	t.Cleanup(api.Close)
 	baseURL := api.URL + "/"
-	path := filepath.Join(t.TempDir(), "tasks.sqlite")
+	path := filepath.Join(t.TempDir(), "abiline.sqlite")
 	store, err := db.Open(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
@@ -1484,6 +1483,7 @@ func newIssueFixture(t *testing.T, allowed []string, extraHandlers ...func(http.
 		APIKey:        "key",
 		ControlBot:    "abi",
 		EncryptionKey: make([]byte, 32),
+		RootDirectory: filepath.Dir(path),
 		DatabasePath:  path,
 		Environment: EnvironmentConfig{
 			TTLSeconds: 172800,

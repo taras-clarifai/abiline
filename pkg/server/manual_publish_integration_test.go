@@ -75,6 +75,12 @@ func TestIntegrationManualPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixtureGit(t, space.Path, "add", "README")
+	if _, err := publishWithWorkers(t, s, id); err == nil || !strings.Contains(err.Error(), runner.ErrHookFailed.Error()) {
+		t.Fatalf("before_publish should reject a missing new-file: %v", err)
+	}
+	if remote, err := space.RemoteHead(ctx, ""); err != nil || remote != task.PublishedSha {
+		t.Fatalf("failed hook changed remote head: %q, %v", remote, err)
+	}
 	if err := os.WriteFile(filepath.Join(space.Path, "new-file"), []byte("new\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -96,13 +102,26 @@ func TestIntegrationManualPublish(t *testing.T) {
 	if result, err := s.controller.PublishWorkspace(ctx, id); err != nil || result != "" {
 		t.Fatalf("repeat publish: %q, %v", result, err)
 	}
+	draft.Store(&after)
+	fixtureGit(t, space.Path, "-c", "user.name=Author", "-c", "user.email=author@example.org", "commit", "--allow-empty", "-m", "Rerun CI")
+	empty := gitCommit(t, space.Path, "HEAD")
+	if result, err := publishWithWorkers(t, s, id); err != nil || result != empty {
+		t.Fatalf("publish empty commit: %q, want %q (%v)", result, empty, err)
+	}
+	if remote, err := space.RemoteHead(ctx, ""); err != nil || remote != empty || gitCommit(t, space.Path, "HEAD") != empty {
+		t.Fatalf("empty commit not preserved: %q, %v", remote, err)
+	}
+	updated, err := s.store.GetTaskByID(ctx, id)
+	if err != nil || updated.ExpectedSha != empty || updated.PublishedSha != empty {
+		t.Fatalf("empty commit not recorded: %q %q %v", updated.ExpectedSha, updated.PublishedSha, err)
+	}
 	if message, _, err := s.restartInput(ctx, s.store.Queries, id, nil); err != nil || message != "Update repository" {
 		t.Fatalf("lost previous restart request: %q (%v)", message, err)
 	}
 	if pending, err := s.store.ListPendingComments(ctx, time.Now().Unix()); err != nil || len(pending) != 1 {
 		t.Fatalf("expected only the original result comment, got %d: %v", len(pending), err)
 	}
-	draft.Store(&after)
+	draft.Store(&updated)
 	s.cfg.Hooks.BeforeRun, s.cfg.Hooks.AfterRun = "", ""
 	setAgentScript(t, s, `test "$4" = "`+task.SessionID+`"
 test "$(cat README)" = manual
@@ -140,6 +159,7 @@ func TestIntegrationManualPublishFirstDraft(t *testing.T) {
 	fixtureGit(t, space.Path, "-c", "user.name=Author", "-c", "user.email=author@example.org", "commit", "-am", "Manual edit")
 	task.ExpectedSha = gitLabFixtureHead(t, space.Path)
 	draft.Store(&task)
+	advanceBase(t, space.Remote)
 	sha, err := publishWithWorkers(t, s, task.ID)
 	if err != nil || sha != task.ExpectedSha {
 		t.Fatalf("publish existing commit: %q, want %q (%v)", sha, task.ExpectedSha, err)
@@ -147,6 +167,38 @@ func TestIntegrationManualPublishFirstDraft(t *testing.T) {
 	after, err := s.store.GetTaskByID(ctx, task.ID)
 	if err != nil || after.PullNumber.Int64 != 12 || after.PublishedSha != sha || after.SessionID != task.SessionID {
 		t.Fatalf("draft not linked: %v, %v", after.PullNumber, err)
+	}
+}
+
+func TestIntegrationManualPublishReplacedBase(t *testing.T) {
+	ctx := t.Context()
+	s := workerFixture(t, emptyPullList)
+	setAgentScript(t, s, ":")
+	first := executeIssueFixture(t, s)
+	task, err := s.store.GetTaskByID(ctx, first.TaskID)
+	if err != nil || first.Status != "succeeded" {
+		t.Fatalf("initial execution: %q, %v", first.Status, err)
+	}
+	space := s.workspace(task)
+	name := filepath.Join(space.Path, "README")
+	if err := os.WriteFile(name, []byte("manual\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, space.Remote, "checkout", "--orphan", "replacement")
+	fixtureGit(t, space.Remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "New history")
+	fixtureGit(t, space.Remote, "branch", "-f", "main", "HEAD")
+	if _, err := publishWithWorkers(t, s, task.ID); err == nil || !strings.Contains(err.Error(), runner.ErrBranchReplaced.Error()) {
+		t.Fatalf("expected divergent history rejection, got %v", err)
+	}
+	fixtureGit(t, space.Remote, "branch", "-D", "main")
+	if _, err := publishWithWorkers(t, s, task.ID); err == nil || !strings.Contains(err.Error(), errBranchCheck.Error()) {
+		t.Fatalf("expected missing base rejection, got %v", err)
+	}
+	if head, err := space.RemoteHead(ctx, ""); err != nil || head != "" {
+		t.Fatalf("pushed a branch from replaced history: %q, %v", head, err)
+	}
+	if content, err := os.ReadFile(name); err != nil || string(content) != "manual\n" || gitCommit(t, space.Path, "HEAD") != task.ExpectedSha {
+		t.Fatalf("checkout was modified: %q, %v", content, err)
 	}
 }
 
@@ -173,6 +225,11 @@ func TestIntegrationManualPublishGuards(t *testing.T) {
 	}
 	if _, err := s.queueManualPublish(ctx, id); !errors.Is(err, errSessionBusy) {
 		t.Fatalf("second publish: %v", err)
+	}
+	wait, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if _, err := s.waitPublication(wait, execution); !errors.Is(err, ErrPublishPending) || !strings.Contains(err.Error(), execution) {
+		t.Fatalf("timeout should identify the pending execution: %v", err)
 	}
 	executeNext(t, s, "failed")
 	if _, err := s.waitPublication(ctx, execution); err == nil || !strings.Contains(err.Error(), runner.ErrUnsafeChanges.Error()) {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"syscall"
 
 	"github.com/google/uuid"
 	"gitlab.com/intmaker/abiline/pkg/common"
@@ -82,7 +83,7 @@ func (s *Service) submit(ctx context.Context, request common.SubmitRequest, veri
 func (s *Service) queueVerified(ctx context.Context, request common.SubmitRequest, digest []byte, verified verifiedControl) (common.ExecutionReceipt, error) {
 	var reply common.ExecutionReceipt
 	var queued bool
-	err := s.queueTransaction(ctx, func(q *db.Queries) error {
+	err := s.taskQueueTransaction(ctx, request.TaskID, func(q *db.Queries) error {
 		var err error
 		reply, queued, err = s.enqueue(ctx, q, request, digest, common.IssueSource{})
 		return err
@@ -248,6 +249,18 @@ func resumeAfterCleanup(ctx context.Context, q *db.Queries, params db.ResumeQueu
 		}
 	}
 	return q.ResumeQueuedTask(ctx, params)
+}
+
+// Hold the shared lock through commit so a session cannot start before the queue entry is visible.
+func (s *Service) taskQueueTransaction(ctx context.Context, taskID string, apply func(*db.Queries) error) error {
+	if taskID != "" {
+		lock, err := s.cfg.lockTask(taskID, syscall.LOCK_SH)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+	}
+	return s.queueTransaction(ctx, apply)
 }
 
 // Serialize admission across databases before taking either store's single connection.

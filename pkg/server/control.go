@@ -187,7 +187,7 @@ func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun
 	defer s.runsMu.Unlock()
 	run := s.runs[task.ID]
 	var replacement common.ExecutionReceipt
-	err := s.queueTransaction(ctx, func(q *db.Queries) error {
+	err := s.taskQueueTransaction(ctx, task.ID, func(q *db.Queries) error {
 		key := eventKey(request.Target, request.Event)
 		rows, err := q.RecordControlEvent(ctx, db.RecordControlEventParams(key))
 		result.duplicate = rows == 0

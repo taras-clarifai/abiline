@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -60,12 +61,7 @@ func runLocal(ctx context.Context, command string, args []string, output io.Writ
 		}
 		return requestPublish(ctx, root, flags.Arg(0), output)
 	}
-	cmd, err := server.SessionCommand(ctx, file, flags.Arg(0))
-	if err != nil {
-		return err
-	}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, output, os.Stderr
-	return cmd.Run()
+	return server.RunSession(ctx, file, flags.Arg(0), os.Stdin, output)
 }
 
 func run(ctx context.Context, args []string, output io.Writer) (returnErr error) {
@@ -154,6 +150,19 @@ func listenSocket(ctx context.Context, path string, mode os.FileMode) (net.Liste
 	return listener, nil
 }
 
+func newHTTPServer(ctx context.Context, handler http.Handler, errorLog *log.Logger, writeTimeout time.Duration) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ErrorLog:          errorLog,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ReadHeaderTimeout: 3 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       time.Minute,
+		MaxHeaderBytes:    16 << 10,
+	}
+}
+
 func serve(ctx context.Context, cfg *server.Config, services []*server.Service, logger *slog.Logger) error {
 	controller := server.NewController(services...)
 	for _, service := range services {
@@ -184,24 +193,10 @@ func serve(ctx context.Context, cfg *server.Config, services []*server.Service, 
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	httpServer := &http.Server{
-		Handler:           controller.Handler(),
-		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
-		BaseContext:       func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
-		ReadHeaderTimeout: 3 * time.Second,
-		ReadTimeout:       5 * time.Second,
-		WriteTimeout:      20 * time.Second,
-		IdleTimeout:       time.Minute,
-		MaxHeaderBytes:    16 << 10,
-	}
-	operator := &http.Server{
-		Handler:           publishHandler(controller),
-		ErrorLog:          httpServer.ErrorLog,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
-		ReadHeaderTimeout: httpServer.ReadHeaderTimeout,
-		ReadTimeout:       httpServer.ReadTimeout,
-		MaxHeaderBytes:    httpServer.MaxHeaderBytes,
-	}
+	errorLog := slog.NewLogLogger(logger.Handler(), slog.LevelError)
+	// Drain in-flight API requests on shutdown, but stop waiting for manual publications.
+	api := newHTTPServer(context.WithoutCancel(ctx), controller.Handler(), errorLog, 20*time.Second)
+	operator := newHTTPServer(ctx, publishHandler(controller), errorLog, server.ManualPublishTimeout+10*time.Second)
 	var activities sync.WaitGroup
 	for _, service := range services {
 		activities.Go(func() { service.Maintain(ctx) })
@@ -216,7 +211,7 @@ func serve(ctx context.Context, cfg *server.Config, services []*server.Service, 
 	}
 	start(operator, private)
 	for _, l := range listeners {
-		start(httpServer, l)
+		start(api, l)
 	}
 	go func() {
 		activities.Wait()
@@ -228,8 +223,8 @@ func serve(ctx context.Context, cfg *server.Config, services []*server.Service, 
 	logger.DebugContext(ctx, "stopping HTTP server and workers")
 	shutdown, stop := context.WithTimeout(context.Background(), 10*time.Second)
 	defer stop()
-	if err := errors.Join(httpServer.Shutdown(shutdown), operator.Shutdown(shutdown)); err != nil {
-		return errors.Join(err, httpServer.Close(), operator.Close())
+	if err := errors.Join(api.Shutdown(shutdown), operator.Shutdown(shutdown)); err != nil {
+		return errors.Join(err, api.Close(), operator.Close())
 	}
 	var serveErr error
 	for {

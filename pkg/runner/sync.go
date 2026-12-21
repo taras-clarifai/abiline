@@ -33,6 +33,9 @@ func (w Workspace) PendingBaseUpdate(ctx context.Context, pat string) (string, e
 		}
 		head = sha
 	}
+	if head == "" {
+		return "", ErrRemoteChanged
+	}
 	if head == w.Expected {
 		return "", nil
 	}
@@ -115,21 +118,12 @@ type SyncTarget struct {
 
 // SyncHead imports a verified branch tip without giving workspace Git the PAT or access to controller Git.
 func (w Workspace) SyncHead(ctx context.Context, pat string, target SyncTarget) (returnErr error) {
-	if target.Branch == "" || !shaPattern.MatchString(target.SHA) || !shaPattern.MatchString(w.Expected) {
-		return ErrWorkspaceIdentity
-	}
-	if w.Published != "" && w.Published != w.Expected {
-		same, err := w.sameTree(ctx, w.Expected, w.Published)
-		if err != nil {
-			return err
-		}
-		if !same {
-			return ErrUnpublishedWorkspace
-		}
-	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	if err := w.fetchSyncTarget(ctx, pat, target); err != nil {
+	if err := w.VerifySyncTarget(ctx, pat, target); err != nil {
+		return err
+	}
+	if err := w.importHead(ctx, w.Repository, ".", target.SHA+"\n^"+w.Expected); err != nil {
 		return err
 	}
 
@@ -161,7 +155,20 @@ func (w Workspace) SyncHead(ctx context.Context, pat string, target SyncTarget) 
 	return w.requireCleanCheckout(ctx)
 }
 
-func (w Workspace) fetchSyncTarget(ctx context.Context, pat string, target SyncTarget) error {
+// VerifySyncTarget fetches and checks the remote history in controller Git without touching the checkout.
+func (w Workspace) VerifySyncTarget(ctx context.Context, pat string, target SyncTarget) error {
+	if target.Branch == "" || !shaPattern.MatchString(target.SHA) || !shaPattern.MatchString(w.Expected) {
+		return ErrWorkspaceIdentity
+	}
+	if w.Published != "" && w.Published != w.Expected {
+		same, err := w.sameTree(ctx, w.Expected, w.Published)
+		if err != nil {
+			return err
+		}
+		if !same {
+			return ErrUnpublishedWorkspace
+		}
+	}
 	const incoming = "refs/abiline/incoming"
 	if _, err := controllerGit(ctx, w.Repository, w.auth(pat), "fetch", "--no-tags", "--no-recurse-submodules",
 		w.Remote, "+refs/heads/"+target.Branch+":"+incoming); err != nil {
@@ -176,7 +183,7 @@ func (w Workspace) fetchSyncTarget(ctx context.Context, pat string, target SyncT
 			return errors.Join(ErrBranchReplaced, err)
 		}
 	}
-	return w.importHead(ctx, w.Repository, ".", target.SHA+"\n^"+w.Expected)
+	return nil
 }
 
 func (w Workspace) requireCleanCheckout(ctx context.Context) error {

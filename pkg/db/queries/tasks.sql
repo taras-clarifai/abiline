@@ -26,7 +26,7 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
 FROM tasks WHERE id = ?;
 
 -- name: GetTaskSession :one
-SELECT session_id, lifecycle, expires_at, label_revision, EXISTS (
+SELECT session_id, lifecycle, expires_at, EXISTS (
     SELECT 1 FROM executions WHERE task_id = tasks.id
     AND status IN ('queued', 'preparing', 'running', 'publishing', 'reconciling')
 ) AS busy

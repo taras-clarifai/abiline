@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"gitlab.com/intmaker/abiline/pkg/server"
 )
@@ -37,20 +38,24 @@ func publishHandler(controller *server.Controller) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /publish/{task}", func(w http.ResponseWriter, r *http.Request) {
 		sha, err := controller.PublishWorkspace(r.Context(), r.PathValue("task"))
-		if err != nil {
+		switch {
+		case errors.Is(err, server.ErrPublishPending):
+			w.WriteHeader(http.StatusAccepted)
+			fmt.Fprintln(w, err)
+		case err != nil:
 			http.Error(w, err.Error(), http.StatusConflict)
-			return
-		}
-		if sha == "" {
+		case sha == "":
 			fmt.Fprintln(w, "No changes to publish.")
-			return
+		default:
+			fmt.Fprintln(w, "Published", sha)
 		}
-		fmt.Fprintln(w, "Published", sha)
 	})
 	return mux
 }
 
 func requestPublish(ctx context.Context, root, taskID string, output io.Writer) error {
+	ctx, cancel := context.WithTimeout(ctx, server.ManualPublishTimeout+15*time.Second)
+	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/publish/"+taskID, nil)
 	if err != nil {
 		return err

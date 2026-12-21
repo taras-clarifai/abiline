@@ -230,13 +230,11 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 	if err != nil {
 		return outcome, err
 	}
-	environment, err := s.prepareTaskEnvironment(ctx, space, task)
+	env, err := s.prepareExecutionEnvironment(ctx, space, task)
 	if err != nil {
 		return outcome, err
 	}
-	agentEnvironment := s.passthroughEnvironment()
-	maps.Copy(agentEnvironment, environment)
-	if err := s.hook(ctx, space, "before_run", s.cfg.Hooks.BeforeRun, environment); err != nil {
+	if err := s.hook(ctx, space, "before_run", s.cfg.Hooks.BeforeRun, env.hooks); err != nil {
 		return outcome, err
 	}
 	model := s.cfg.Agent.modelForEffort(task.Effort)
@@ -245,7 +243,7 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 		return outcome, err
 	}
 	s.logger.DebugContext(ctx, "starting OpenCode", "session_id", task.SessionID, "model", model, "timeout_seconds", s.cfg.Agent.TimeoutSeconds)
-	summary, err := space.RunOpenCode(run.ctx, s.cfg.Agent.OpenCodeCommand, model, task.SessionID, prompt, agentEnvironment)
+	summary, err := space.RunOpenCode(run.ctx, s.cfg.Agent.OpenCodeCommand, model, task.SessionID, prompt, env.agent)
 	stopped := s.endRun(ctx, task, run, summary, err)
 	if errors.Is(err, runner.ErrProcessActive) {
 		return outcome, err
@@ -261,9 +259,9 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 		}
 		return outcome, errConflict
 	}
-	secrets := s.secretValues(agentEnvironment)
+	secrets := s.secretValues(env.agent)
 	outcome.summary = strings.TrimSpace(redactValues(summary, secrets))
-	if hookErr := s.hook(ctx, space, "after_run", s.cfg.Hooks.AfterRun, environment); hookErr != nil {
+	if hookErr := s.hook(ctx, space, "after_run", s.cfg.Hooks.AfterRun, env.hooks); hookErr != nil {
 		return outcome, hookErr
 	}
 	if err != nil {
@@ -272,12 +270,12 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 		}
 		return outcome, safePhaseError(err, runner.ErrAgentFailed)
 	}
-	outcome.publicationPending, err = s.preparePublication(ctx, execution, space, environment, agentEnvironment, outcome.summary)
+	outcome.publicationPending, err = s.preparePublication(ctx, execution, space, env, outcome.summary)
 	return outcome, err
 }
 
 func (s *Service) preparePublication(ctx context.Context, execution db.GetExecutionByIDRow, space runner.Workspace,
-	environment, agentEnvironment map[string]string, summary string) (bool, error) {
+	env executionEnvironment, summary string) (bool, error) {
 	changed, err := space.HasChanges(ctx)
 	if err != nil {
 		s.logError(ctx, "workspace verification failed", err)
@@ -287,10 +285,10 @@ func (s *Service) preparePublication(ctx context.Context, execution db.GetExecut
 	if !changed {
 		return false, nil
 	}
-	if err := s.hook(ctx, space, "before_publish", s.cfg.Hooks.BeforePublish, environment); err != nil {
+	if err := s.hook(ctx, space, "before_publish", s.cfg.Hooks.BeforePublish, env.hooks); err != nil {
 		return false, err
 	}
-	secrets := s.secretValues(agentEnvironment, s.cfg.Environment.PublishableNames...)
+	secrets := s.secretValues(env.agent, s.cfg.Environment.PublishableNames...)
 	return s.stagePublication(ctx, execution, space, secrets, summary)
 }
 
@@ -346,6 +344,24 @@ func (s *Service) passthroughEnvironment() map[string]string {
 		}
 	}
 	return environment
+}
+
+type executionEnvironment struct {
+	hooks map[string]string
+	agent map[string]string
+}
+
+func (s *Service) prepareExecutionEnvironment(ctx context.Context, space runner.Workspace, task db.Task) (executionEnvironment, error) {
+	hooks, err := s.prepareTaskEnvironment(ctx, space, task)
+	if err != nil {
+		return executionEnvironment{}, err
+	}
+	agent := s.passthroughEnvironment()
+	maps.Copy(agent, hooks)
+	return executionEnvironment{
+		hooks: hooks,
+		agent: agent,
+	}, nil
 }
 
 func (s *Service) prepareTaskEnvironment(ctx context.Context, space runner.Workspace, task db.Task) (map[string]string, error) {

@@ -80,6 +80,9 @@ func testLifecycle(t *testing.T, socketOptions string, dirMode, socketMode os.Fi
 	t.Setenv("GITLAB_TOKEN", "dummy-gitlab-token")
 	t.Setenv("TASK_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 	t.Setenv("PATH", t.TempDir())
+	if err := os.Symlink("/bin/false", filepath.Join(os.Getenv("PATH"), "controller-opencode")); err != nil {
+		t.Fatal(err)
+	}
 	config := filepath.Join(t.TempDir(), "abiline.yml")
 	runtimeDir := t.TempDir()
 	if err := os.Chmod(runtimeDir, dirMode); err != nil {
@@ -87,7 +90,7 @@ func testLifecycle(t *testing.T, socketOptions string, dirMode, socketMode os.Fi
 	}
 	socket := filepath.Join(runtimeDir, "abi.sock")
 	settings := `network: {port: 0, unix_socket: ` + socket + socketOptions + `}
-agent: {opencode_command: [/bin/false]}
+agent: {opencode_command: [controller-opencode]}
 github: {}
 gitlab: {allowed_usernames: [alice], allowed_groups: [owner]}
 `
@@ -163,6 +166,7 @@ gitlab: {allowed_usernames: [alice], allowed_groups: [owner]}
 	}
 	const taskID = "task_410ad78f-10db-4158-af7b-f4fc7c64b0c1"
 	t.Run("publish", func(t *testing.T) {
+		t.Setenv("PATH", "/usr/bin:/bin")
 		t.Setenv("ABI_AGENT_API_KEY", "")
 		t.Setenv("TASK_ENCRYPTION_KEY", "")
 		t.Setenv("GITHUB_PAT", "")

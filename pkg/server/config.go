@@ -458,6 +458,10 @@ func (cfg *Config) prepareShared() error {
 	if err != nil {
 		return errPRPrompt
 	}
+	return cfg.prepareRoot()
+}
+
+func (cfg *Config) prepareRoot() error {
 	if cfg.RootDirectory == "" {
 		cfg.RootDirectory = os.Getenv("STATE_DIRECTORY")
 	}
@@ -555,7 +559,7 @@ func (c *Config) prepareState() error {
 	return c.resolveState()
 }
 
-func (c *Config) resolveState() error {
+func (c *Config) resolveRoot() error {
 	root := filepath.Clean(c.RootDirectory)
 	info, err := os.Lstat(root)
 	if err != nil {
@@ -565,6 +569,14 @@ func (c *Config) resolveState() error {
 		return errUnsafeRoot
 	}
 	c.RootDirectory = root
+	return nil
+}
+
+func (c *Config) resolveState() error {
+	if err := c.resolveRoot(); err != nil {
+		return err
+	}
+	root := c.RootDirectory
 	c.DatabasePath = filepath.Join(root, "abiline.sqlite")
 	if c.GitLab != nil {
 		// Never resume queued work against a different host.

@@ -42,7 +42,7 @@ func (s *Service) stagePublication(ctx context.Context, execution db.GetExecutio
 	if candidate == workspace.Expected {
 		return false, nil
 	}
-	if !treeChanged {
+	if !treeChanged && execution.EventType != eventManualPublish {
 		if err := workspace.DiscardHead(ctx); err != nil {
 			s.logError(ctx, "cannot discard tree-unchanged candidate", err)
 			return false, safePhaseError(err, errWorkspace)

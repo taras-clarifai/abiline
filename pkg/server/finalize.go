@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"gitlab.com/intmaker/abiline/pkg/common"
@@ -176,6 +177,17 @@ func (s *Service) expireTasks(ctx context.Context, now int64) error {
 	}
 	return runBatch(ctx, now, tasks, func(ctx context.Context, task db.ListExpiredTasksRow, _ int64) error {
 		s.setTaskLogAttrs(ctx, task.ID, task.OriginRepository, task.OriginType, task.OriginNumber, task.SourceRepository, task.PullNumber)
+		lock, err := s.cfg.lockTask(task.ID, syscall.LOCK_SH)
+		if errors.Is(err, errSessionBusy) {
+			return s.store.RenewExpiry(ctx, db.RenewExpiryParams{
+				ID:        task.ID,
+				ExpiresAt: s.expiry(),
+			})
+		}
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
 		if err := s.requestFinalization(ctx, task.ID, expired, deadline); err != nil {
 			return err
 		}
@@ -275,6 +287,14 @@ func (s *Service) cleanFinalizedTasks(ctx context.Context, now int64) error {
 
 func (s *Service) cleanupAttempt(ctx context.Context, task db.ListPendingCleanupRow, now int64) error {
 	s.setTaskLogAttrs(ctx, task.ID, task.OriginRepository, task.OriginType, task.OriginNumber, task.SourceRepository, task.PullNumber)
+	lock, err := s.cfg.lockTask(task.ID, syscall.LOCK_SH)
+	if errors.Is(err, errSessionBusy) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	rows, err := s.store.BeginCleanup(ctx, db.BeginCleanupParams{
 		ID:           task.ID,
 		CleanupAfter: now + retrySeconds(task.CleanupAttempts),

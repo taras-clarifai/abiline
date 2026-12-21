@@ -78,14 +78,8 @@ func (w Workspace) OpenCodeSession(ctx context.Context, prefix []string, session
 		return nil, ErrWorkspaceIdentity
 	}
 	env := map[string]string{"ABILINE_RESUME_ONLY": "1"}
-	// --session would silently create a new conversation if the saved ID is missing.
-	probe, err := w.command(ctx, env, prefix, "api", "--standalone", "get", "/api/session/"+session)
-	if err != nil {
+	if err := w.verifyOpenCodeSession(ctx, env, prefix, session); err != nil {
 		return nil, err
-	}
-	probe.Stderr = os.Stderr
-	if err := probe.Run(); err != nil {
-		return nil, errors.Join(errSessionCheck, err)
 	}
 	cmd, err := w.command(ctx, env, prefix, "--standalone", "--session", session)
 	if err != nil {
@@ -97,6 +91,31 @@ func (w Workspace) OpenCodeSession(ctx context.Context, prefix []string, session
 		}
 	}
 	return cmd, nil
+}
+
+// --session would silently create a new conversation if the saved ID is missing.
+func (w Workspace) verifyOpenCodeSession(ctx context.Context, env map[string]string, prefix []string, session string) error {
+	probe, err := w.command(ctx, env, prefix, "api", "--standalone", "get", "/api/session/"+session)
+	if err != nil {
+		return err
+	}
+	output := boundedOutput{limit: 256 << 10}
+	probe.Stdout = &output
+	probe.Stderr = os.Stderr
+	if err := probe.Run(); err != nil {
+		return errors.Join(errSessionCheck, err)
+	}
+	var response struct {
+		Data struct {
+			ID       string
+			Location struct{ Directory string }
+		}
+	}
+	if output.truncated || json.Unmarshal(output.data, &response) != nil ||
+		response.Data.ID != session || response.Data.Location.Directory != w.Path {
+		return errSessionCheck
+	}
+	return nil
 }
 
 func (w Workspace) RunOpenCode(runCtx context.Context, prefix []string, model, session, prompt string, variables map[string]string) (string, error) {

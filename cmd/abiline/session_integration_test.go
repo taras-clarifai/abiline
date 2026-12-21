@@ -31,6 +31,7 @@ test "$ABILINE_RESUME_ONLY" = 1
 if [ "$2" = api ]; then
     test -f session
     test "$*" = "$1 api --standalone get /api/session/$(cat session)"
+    cat response
 else
     printf '%s\n' "$PWD" "$TERM" "$*"
 fi
@@ -105,6 +106,23 @@ workspace:
 	}
 	check(id, "verify OpenCode session")
 	if err := os.WriteFile(filepath.Join(checkout, "session"), []byte(sid), 0600); err != nil {
+		t.Fatal(err)
+	}
+	response := func(session, directory string) string {
+		return `{"data":{"id":"` + session + `","location":{"directory":"` + directory + `"}}}`
+	}
+	for _, invalid := range []string{
+		`{}`,
+		response(sid, root),
+		response("ses_wrong", checkout),
+		response(sid, checkout) + strings.Repeat(" ", 1<<20),
+	} {
+		if err := os.WriteFile(filepath.Join(checkout, "response"), []byte(invalid), 0600); err != nil {
+			t.Fatal(err)
+		}
+		check(id, "verify OpenCode session")
+	}
+	if err := os.WriteFile(filepath.Join(checkout, "response"), []byte(response(sid, checkout)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	check(id, "")

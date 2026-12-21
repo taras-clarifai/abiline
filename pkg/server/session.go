@@ -6,10 +6,11 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"syscall"
 	"time"
 
+	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
 	"gitlab.com/intmaker/abiline/pkg/runner"
 )
@@ -17,7 +18,7 @@ import (
 var (
 	errSessionNotFound = errors.New("task not found")
 	errSessionClosed   = errors.New("task is expired or no longer open")
-	errSessionBusy     = errors.New("task is busy; wait for queued and active work to finish")
+	errSessionBusy     = reject(errConflict, "task is busy; wait for manual sessions, queued and active work to finish")
 	errSessionMissing  = errors.New("task has no OpenCode session")
 )
 
@@ -29,9 +30,6 @@ func localConfig(input io.Reader) (*Config, error) {
 	if cfg.RootDirectory == "" && os.Getenv("STATE_DIRECTORY") == "" {
 		cfg.RootDirectory = "/var/lib/abiline"
 	}
-	if err := cfg.prepareShared(); err != nil {
-		return nil, err
-	}
 	return cfg, nil
 }
 
@@ -41,50 +39,91 @@ func LocalStateDirectory(input io.Reader) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := cfg.resolveState(); err != nil {
+	if err := cfg.prepareRoot(); err != nil {
+		return "", err
+	}
+	if err := cfg.resolveRoot(); err != nil {
 		return "", err
 	}
 	return cfg.RootDirectory, nil
 }
 
-// SessionCommand looks up an idle task without loading controller credentials.
-func SessionCommand(ctx context.Context, input io.Reader, taskID string) (*exec.Cmd, error) {
-	cfg, err := localConfig(input)
+// Keep a stable inode outside the checkout across cleanup and controller restarts.
+func (cfg *Config) lockTask(taskID string, mode int) (*os.File, error) {
+	if !common.ValidateTaskID(taskID) {
+		return nil, errInvalidRequest
+	}
+	dir := filepath.Join(cfg.RootDirectory, "locks")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	file, err := os.OpenFile(filepath.Join(dir, taskID), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, err
 	}
+	if err := syscall.Flock(int(file.Fd()), mode|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			err = errSessionBusy
+		}
+		return nil, errors.Join(err, file.Close())
+	}
+	return file, nil
+}
+
+// RunSession holds the task lock from before the idle check until OpenCode exits.
+func RunSession(ctx context.Context, input io.Reader, taskID string, stdin io.Reader, stdout io.Writer) error {
+	cfg, err := localConfig(input)
+	if err != nil {
+		return err
+	}
+	if err := cfg.prepareShared(); err != nil {
+		return err
+	}
+	if err := cfg.resolveRoot(); err != nil {
+		return err
+	}
+	lock, err := cfg.lockTask(taskID, syscall.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	for _, provider := range cfg.providers() {
 		if err := provider.resolveState(); err != nil {
-			return nil, err
+			return err
 		}
-		task, err := db.RetrieveTaskSession(ctx, provider.DatabasePath, taskID)
+		sessionID, err := idleSessionID(db.RetrieveTaskSession(ctx, provider.DatabasePath, taskID))
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
-			return nil, err
-		}
-		if err := checkIdleSession(task); err != nil {
-			return nil, err
+			return err
 		}
 		space := runner.Workspace{
 			TaskID: taskID,
 			Path:   filepath.Join(provider.WorktreesPath, taskID),
 		}
-		return space.OpenCodeSession(ctx, provider.Agent.OpenCodeCommand, task.SessionID)
+		cmd, err := space.OpenCodeSession(ctx, provider.Agent.OpenCodeCommand, sessionID)
+		if err != nil {
+			return err
+		}
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, os.Stderr
+		return cmd.Run()
 	}
-	return nil, errSessionNotFound
+	return errSessionNotFound
 }
 
-func checkIdleSession(task db.GetTaskSessionRow) error {
+func idleSessionID(task db.GetTaskSessionRow, err error) (string, error) {
+	if err != nil {
+		return "", err
+	}
 	if task.Lifecycle != lifecycleOpen || task.ExpiresAt.Valid && task.ExpiresAt.Int64 <= time.Now().Unix() {
-		return errSessionClosed
+		return "", errSessionClosed
 	}
 	if task.Busy {
-		return errSessionBusy
+		return "", errSessionBusy
 	}
 	if task.SessionID == "" {
-		return errSessionMissing
+		return "", errSessionMissing
 	}
-	return nil
+	return task.SessionID, nil
 }
