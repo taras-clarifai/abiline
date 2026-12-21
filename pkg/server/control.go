@@ -246,19 +246,19 @@ func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun
 }
 
 func (s *Service) verifyRestartTarget(ctx context.Context, task db.Task, request common.ControlRequest, source *common.IssueSource) error {
-	if source.Repository != "" && source.Repository != task.SourceRepository {
-		if err := s.verifyOriginIssue(ctx, task); err != nil {
-			return err
-		}
+	if err := s.verifyOriginIssue(ctx, task); err != nil {
+		return err
+	}
+	if source.Repository != "" {
 		if _, err := s.cfg.taskTag(task.Tag, source.Repository); err != nil {
 			return err
 		}
-		return s.verifySource(ctx, source)
+		// An earlier queued restart can switch away before this one runs.
+		if err := s.verifySource(ctx, source); err != nil || source.Repository != task.SourceRepository {
+			return err
+		}
 	}
-	if source.Repository != "" {
-		source.BaseBranch = task.BaseBranch
-	}
-	head, err := s.verifyTaskTarget(ctx, task)
+	head, err := s.verifyTaskPull(ctx, task)
 	if err != nil {
 		return reviewAdmissionError(task, request.Target.Type, err)
 	}

@@ -1445,7 +1445,7 @@ func newIssueFixture(t *testing.T, allowed []string, extraHandlers ...func(http.
 			}
 			fmt.Fprintf(w, `{"number":42,"state":%q}`, state)
 		case "/repos/owner/backend":
-			fmt.Fprint(w, `{"full_name":"Owner/Backend","permissions":{"push":true}}`)
+			fmt.Fprint(w, `{"full_name":"Owner/Backend","default_branch":"main","permissions":{"push":true}}`)
 		case "/repos/owner/backend/git/ref/heads/main":
 			fmt.Fprint(w, `{"ref":"refs/heads/main","object":{"sha":"2222222222222222222222222222222222222222"}}`)
 		case "/repos/owner/tracker/issues/comments/100/reactions", "/repos/owner/tracker/issues/comments/103/reactions",

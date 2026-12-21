@@ -34,7 +34,7 @@ Add any of these lines to the issue description or comment that starts the task.
 | `abi-tag: postgres` | Run a [setup or cleanup command](server-installation.md#task-tags) configured by the server operator. |
 | `abi-effort: hard` | Choose an [effort level](server-installation.md#effort-levels): `easy` (alias: `low`), `default` (aliases: `medium`, `normal`) or `hard` (aliases: `high`, `xhigh`). Omit for `default`. |
 
-These settings stay with the task through follow-ups and restarts unless you [switch repositories on an issue restart](#switch-repositories). In work requests on a PR or MR, the lines count as ordinary text.
+Follow-ups and restarts keep these settings. You can [switch repositories on an issue restart](#switch-repositories). In work requests on a PR or MR, the lines count as ordinary text.
 
 If you write `repo:`, `tag:` or `effort:` with a valid value but forget the `abi-` prefix, Abiline suggests the correct spelling in an issue comment. The unprefixed line stays part of the request and does not change the task settings.
 
@@ -78,6 +78,8 @@ abi-repo: my-org/backend
 ```
 
 This repeats the request in the selected repository. To replace the instructions, add them after `task-restart`. If the repository changes, Abiline cleans up the old workspace, including unpublished changes, and starts a fresh OpenCode session and branch from the new repository's default branch. The old remote branch and any PR or MR stay in place, but the task no longer links to them. Follow-ups on the issue use the new repository.
+
+Switching repositories keeps the task tag, effort level and submodule setting. If the tag is not allowed in the new repository, Abiline rejects the restart before stopping the current run.
 
 ## Cleanup and resuming work
 
