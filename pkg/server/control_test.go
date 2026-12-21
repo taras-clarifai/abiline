@@ -874,18 +874,9 @@ func TestIntegrationRestartSwitchesIssueRepository(t *testing.T) {
 }
 
 func TestIntegrationRestartRepositoryWaitsForEarlierWork(t *testing.T) {
-	s, draft := publishedDraftFixture(t, controlComment("103", "@abi task-restart Use pagination\nabi-repo: owner/web"),
-		controlComment("105", "@abi Follow up"), func(w http.ResponseWriter, r *http.Request) bool {
-			switch r.URL.Path {
-			case "/repos/owner/web":
-				fmt.Fprint(w, `{"full_name":"owner/web","default_branch":"main","permissions":{"push":true}}`)
-			case "/repos/owner/web/git/ref/heads/main":
-				fmt.Fprint(w, `{"ref":"refs/heads/main","object":{"sha":"2222222222222222222222222222222222222222"}}`)
-			default:
-				return false
-			}
-			return true
-		})
+	s, draft := publishedDraftFixture(t, restartRepositoryAPI,
+		controlComment("103", "@abi task-restart Use pagination\nabi-repo: owner/web"),
+		controlComment("105", "@abi Follow up"))
 	id := draft.Load().ID
 	queueFollowup(t, s, id, "104")
 	active, done := startQueuedRun(t, s, ":")

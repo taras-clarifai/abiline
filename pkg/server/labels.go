@@ -68,7 +68,7 @@ func (s *Service) labelTask(ctx context.Context, task db.ListPendingLabelsRow) e
 			Type:       targetIssue,
 		}, label)
 	}
-	if task.PullNumber.Valid {
+	if task.PullNumber.Valid && !task.SwitchingRepository {
 		return errors.Join(issueErr, s.applyLabel(ctx, common.Target{
 			Repository: task.SourceRepository,
 			Number:     int(task.PullNumber.Int64),

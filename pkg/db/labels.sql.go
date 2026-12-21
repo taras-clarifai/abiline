@@ -13,7 +13,13 @@ import (
 const listPendingLabels = `-- name: ListPendingLabels :many
 WITH status AS (
     SELECT t.id, t.origin_type, t.origin_repository, t.origin_number,
-           t.source_repository, t.pull_number, t.label_delivered, t.label_attempted,
+           t.source_repository, t.pull_number,
+           -- While cleanup runs, the next request may belong only to the new repository.
+           CAST(CASE WHEN t.lifecycle = 'finalizing' AND (
+               SELECT restart_repository NOT IN ('', t.source_repository)
+               FROM executions WHERE task_id = t.id AND status = 'queued' ORDER BY sequence LIMIT 1
+           ) THEN 1 ELSE 0 END AS BOOLEAN) AS switching_repository,
+           t.label_delivered, t.label_attempted,
            t.label_attempts, t.label_revision,
            CAST(CASE
                WHEN EXISTS (SELECT 1 FROM executions WHERE task_id = t.id AND status IN ('preparing', 'running', 'publishing', 'reconciling'))
@@ -30,7 +36,9 @@ WITH status AS (
     ORDER BY t.label_after, t.created_at LIMIT 16
 )
 SELECT id, origin_type, origin_repository, origin_number, source_repository, pull_number,
-       progress, CAST(printf('%s:%s:%d', ?1, progress, coalesce(pull_number, 0)) AS TEXT) AS fingerprint,
+       progress, switching_repository,
+       CAST(printf('%s:%s:%s:%d', ?1, progress, source_repository,
+                   CASE WHEN switching_repository THEN 0 ELSE coalesce(pull_number, 0) END) AS TEXT) AS fingerprint,
        label_delivered, label_attempted, label_attempts, label_revision
 FROM status
 `
@@ -41,18 +49,19 @@ type ListPendingLabelsParams struct {
 }
 
 type ListPendingLabelsRow struct {
-	ID               string
-	OriginType       string
-	OriginRepository string
-	OriginNumber     int64
-	SourceRepository string
-	PullNumber       sql.NullInt64
-	Progress         string
-	Fingerprint      string
-	LabelDelivered   string
-	LabelAttempted   string
-	LabelAttempts    int64
-	LabelRevision    int64
+	ID                  string
+	OriginType          string
+	OriginRepository    string
+	OriginNumber        int64
+	SourceRepository    string
+	PullNumber          sql.NullInt64
+	Progress            string
+	SwitchingRepository bool
+	Fingerprint         string
+	LabelDelivered      string
+	LabelAttempted      string
+	LabelAttempts       int64
+	LabelRevision       int64
 }
 
 func (q *Queries) ListPendingLabels(ctx context.Context, arg ListPendingLabelsParams) ([]ListPendingLabelsRow, error) {
@@ -72,6 +81,7 @@ func (q *Queries) ListPendingLabels(ctx context.Context, arg ListPendingLabelsPa
 			&i.SourceRepository,
 			&i.PullNumber,
 			&i.Progress,
+			&i.SwitchingRepository,
 			&i.Fingerprint,
 			&i.LabelDelivered,
 			&i.LabelAttempted,

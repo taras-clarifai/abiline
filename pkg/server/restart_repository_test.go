@@ -3,12 +3,15 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
 )
 
@@ -68,4 +71,53 @@ func TestIntegrationRestartRejectsSamePullNumberInOldRepository(t *testing.T) {
 	if !errors.Is(err, errConflict) {
 		t.Fatalf("stale pull comment: got %v, want conflict", err)
 	}
+}
+
+type restartLabelRecorder struct {
+	provider
+	labels map[common.Target]string
+}
+
+func (r *restartLabelRecorder) applyLabel(_ context.Context, target common.Target, label string) error {
+	r.labels[target] = label
+	return nil
+}
+
+func TestIntegrationRestartKeepsOutgoingPullLabel(t *testing.T) {
+	s, _ := publishedDraftFixture(t, restartRepositoryAPI,
+		controlComment("103", "@abi task-restart Use pagination\nabi-repo: owner/web"))
+	s.cfg.Agent.Name = "abi"
+	labels := make(map[common.Target]string)
+	s.provider = &restartLabelRecorder{
+		provider: s.provider,
+		labels:   labels,
+	}
+	issue := common.Target{
+		Repository: "owner/tracker",
+		Type:       targetIssue,
+		Number:     42,
+	}
+	pull := common.Target{
+		Repository: "owner/backend",
+		Type:       targetPull,
+		Number:     12,
+	}
+	checkLabels := func(wantIssue string) {
+		t.Helper()
+		if err := s.reconcileLabels(t.Context(), time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+		if labels[issue] != wantIssue || labels[pull] != "abi: finished" {
+			t.Fatalf("issue: %q, outgoing pull: %q", labels[issue], labels[pull])
+		}
+	}
+	checkLabels("abi: finished")
+	if got := post(s.routes(), "/tasks/control", "key", restartRequest); got.Code != 204 {
+		t.Fatalf("restart: %d %s", got.Code, got.Body)
+	}
+	checkLabels("abi: assigned")
+	cleanTasks(t, s)
+	setAgentScript(t, s, ":")
+	executeNext(t, s, "succeeded")
+	checkLabels("abi: finished")
 }
