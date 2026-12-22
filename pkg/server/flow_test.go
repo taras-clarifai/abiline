@@ -34,6 +34,12 @@ func (s *Service) routes() http.Handler {
 	return s.controller.handler(rate.Inf)
 }
 
+// Keep the outage longer than the in-request retries to exercise fallback and durable recovery.
+func githubOutage(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "60")
+	w.WriteHeader(http.StatusServiceUnavailable)
+}
+
 const initIssue = `{"target":{"repository":"Owner/Tracker","type":"issue","number":42},
 	"source":{"repository":"owner/backend","base_branch":"main"},"event":{"type":"issue_comment","id":"100"}}`
 
@@ -449,7 +455,14 @@ func reserveFixture(t *testing.T, handler http.Handler) string {
 }
 
 func TestIntegrationFinalizeIssue(t *testing.T) {
-	service, store, closed := newIssueFixture(t, []string{"maintainer"})
+	var unavailable atomic.Bool
+	service, store, closed := newIssueFixture(t, []string{"maintainer"}, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/repos/owner/tracker/issues/42" && unavailable.Swap(false) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return true
+		}
+		return false
+	})
 	handler := service.routes()
 	id := reserveFixture(t, handler)
 	body := fmt.Sprintf(`{"task_id":%q,"target":{"repository":"owner/tracker","type":"issue","number":42},
@@ -465,6 +478,7 @@ func TestIntegrationFinalizeIssue(t *testing.T) {
 		t.Fatalf("open issue closure: %d %s", response.Code, response.Body)
 	}
 	closed.Store(true)
+	unavailable.Store(true)
 	for range 2 {
 		response = post(handler, "/tasks/finalize", "key", finalize)
 		if response.Code != 202 {
@@ -615,7 +629,7 @@ func TestIntegrationProgressLabels(t *testing.T) {
 		case r.URL.Path == prefix && r.Method == "POST":
 			if failNext {
 				failNext = false
-				w.WriteHeader(http.StatusBadGateway)
+				githubOutage(w)
 				return true
 			}
 			var body []string
@@ -1193,7 +1207,7 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 		switch r.URL.Path {
 		case "/repos/owner/backend/issues/comments/200/reactions":
 			reactions.Add(1)
-			w.WriteHeader(http.StatusBadGateway)
+			githubOutage(w)
 		case "/graphql":
 			var reaction struct {
 				Query     string

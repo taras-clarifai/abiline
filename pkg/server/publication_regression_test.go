@@ -313,6 +313,37 @@ func testReconcileExistingPull(t *testing.T, mode string) {
 	}
 }
 
+func TestIntegrationDraftConflictDuringFinalization(t *testing.T) {
+	var creates atomic.Int32
+	var service *Service
+	var taskID string
+	service = workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/repos/owner/backend/pulls" || r.Method != http.MethodPost {
+			return false
+		}
+		if creates.Add(1) == 1 {
+			if err := service.requestFinalization(r.Context(), taskID, issueClosed, sql.NullInt64{}); err != nil {
+				t.Error(err)
+			}
+			w.WriteHeader(http.StatusConflict)
+		} else {
+			w.WriteHeader(http.StatusBadGateway)
+		}
+		return true
+	}, emptyPullList)
+	setAgentScript(t, service, "echo complete > README")
+	execution := executeIssueFixture(t, service)
+	taskID = execution.TaskID
+	for _, now := range []int64{time.Now().Unix(), time.Now().Add(time.Hour).Unix()} {
+		if err := service.publishPending(t.Context(), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if creates.Load() != 1 {
+		t.Fatalf("expected one authorized draft POST, got %d", creates.Load())
+	}
+}
+
 func TestIntegrationReconcilesDraftCreatedOnLastPublicationAttempt(t *testing.T) {
 	const pullsPath = "/repos/owner/backend/pulls"
 	const pullNumber = 12
@@ -362,7 +393,7 @@ func TestIntegrationReconcilesDraftCreatedOnLastPublicationAttempt(t *testing.T)
 		case r.URL.Path == pullsPath:
 			existing, _ := pull.Load().(string)
 			if existing != "" && readsAfterCreate.Add(1) == 1 {
-				w.WriteHeader(http.StatusBadGateway)
+				githubOutage(w)
 				return true
 			}
 			fmt.Fprint(w, "["+existing+"]")

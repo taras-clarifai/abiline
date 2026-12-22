@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-github/v93/github"
@@ -21,18 +23,36 @@ func (transport githubTestTransport) RoundTrip(request *http.Request) (*http.Res
 	return transport(request)
 }
 
+func githubRetryFixture(t *testing.T, cfg *Config, transport githubTestTransport) *githubHost {
+	t.Helper()
+	host, err := newGitHubHost(cfg, slog.New(slog.DiscardHandler), github.WithTransport(transport))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return host
+}
+
 func TestGitHubPullRetryClassification(t *testing.T) {
 	for _, tt := range []struct {
 		status            int
 		rateLimited, want bool
+		requests          int
 	}{
-		{404, false, false},
-		{403, false, false},
-		{403, true, true},
-		{429, false, true},
-		{503, false, true},
+		{404, false, false, 1},
+		{403, false, false, 1},
+		{403, true, true, 1},
+		{408, false, true, 6},
+		{409, false, true, 6},
+		{422, false, false, 1},
+		{429, false, true, 6},
+		{500, false, true, 6},
+		{503, false, true, 6},
+		{599, false, true, 6},
+		{600, false, false, 1},
 	} {
-		transport := githubTestTransport(func(req *http.Request) (*http.Response, error) {
+		var requests int
+		host := githubRetryFixture(t, &Config{}, func(req *http.Request) (*http.Response, error) {
+			requests++
 			rec := httptest.NewRecorder()
 			if tt.rateLimited {
 				rec.Header().Set("X-RateLimit-Remaining", "0")
@@ -43,15 +63,234 @@ func TestGitHubPullRetryClassification(t *testing.T) {
 			res.Request = req
 			return res, nil
 		})
-		host, err := newGitHubHost(&Config{}, slog.New(slog.DiscardHandler), github.WithTransport(transport))
-		if err != nil {
+		synctest.Test(t, func(t *testing.T) {
+			_, err := host.getPull(t.Context(), "owner/backend", 12)
+			if err == nil || host.retryable(err) != tt.want || requests != tt.requests {
+				t.Errorf("HTTP %d (rate limited %t): got %d requests, error %v; want %d requests, retryable=%t",
+					tt.status, tt.rateLimited, requests, err, tt.requests, tt.want)
+			}
+		})
+	}
+}
+
+func TestGitHubReactionRetries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		waits := []time.Duration{0, 500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second, 4 * time.Second}
+		last := time.Now()
+		calls := 0
+		host := githubRetryFixture(t, &Config{GitToken: "test-key"}, func(req *http.Request) (*http.Response, error) {
+			defer req.Body.Close()
+			var body struct{ Content string }
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.Content != "eyes" ||
+				req.Method != http.MethodPost || req.Header.Get("Authorization") != "Bearer test-key" {
+				t.Fatalf("unexpected reaction on attempt %d: %+v, %v", calls+1, body, err)
+			}
+			if got := time.Since(last); got != waits[calls] {
+				t.Fatalf("attempt %d waited %s, want %s", calls+1, got, waits[calls])
+			}
+			last = time.Now()
+			calls++
+			rec := httptest.NewRecorder()
+			if calls < len(waits) {
+				rec.WriteHeader(http.StatusBadGateway)
+			}
+			fmt.Fprint(rec, `{}`)
+			return rec.Result(), nil
+		})
+		target := common.Target{
+			Repository: "owner/backend",
+			Number:     12,
+		}
+		err := host.react(t.Context(), target, common.TriggerEvent{Type: common.EventIssueOpened}, "")
+		if err != nil || calls != len(waits) {
+			t.Fatalf("reaction after %d requests: %v", calls, err)
+		}
+	})
+}
+
+func TestGitHubRetryCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		start := time.Now()
+		time.AfterFunc(100*time.Millisecond, cancel)
+		host := githubRetryFixture(t, &Config{}, func(req *http.Request) (*http.Response, error) {
+			defer req.Body.Close()
+			rec := httptest.NewRecorder()
+			rec.WriteHeader(http.StatusServiceUnavailable)
+			return rec.Result(), nil
+		})
+		err := host.editFeedback(ctx, common.Target{Repository: "owner/backend"}, 1, "reply")
+		if !errors.Is(err, context.Canceled) || time.Since(start) != 100*time.Millisecond {
+			t.Fatalf("cancelled retry returned %v after %s", err, time.Since(start))
+		}
+	})
+}
+
+func TestGitHubRetryRespectsDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		host := githubRetryFixture(t, &Config{}, func(req *http.Request) (*http.Response, error) {
+			calls++
+			rec := httptest.NewRecorder()
+			rec.WriteHeader(http.StatusServiceUnavailable)
+			return rec.Result(), nil
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err := host.issue(ctx, "owner/backend", 12)
+		if err == nil || err.Error() != "get issue: GitHub returned HTTP 503" || calls != 1 || time.Since(start) != 0 {
+			t.Fatalf("got %v after %d requests in %s", err, calls, time.Since(start))
+		}
+	})
+}
+
+func TestGitHubCommentCreateRequiresReconciliation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, status := range []int{408, 409, 429, 503} {
+			calls := 0
+			host := githubRetryFixture(t, &Config{}, func(req *http.Request) (*http.Response, error) {
+				defer req.Body.Close()
+				calls++
+				rec := httptest.NewRecorder()
+				rec.WriteHeader(status)
+				return rec.Result(), nil
+			})
+			_, err := host.postComment(t.Context(), common.Target{Repository: "owner/backend"}, "reply")
+			if err == nil || !host.retryable(err) || calls != 1 {
+				t.Errorf("HTTP %d: got %d POSTs and error %v, want one POST and a retryable error", status, calls, err)
+			}
+		}
+	})
+}
+
+func TestGitHubRetryLimits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		calls := 0
+		host := githubRetryFixture(t, &Config{}, func(req *http.Request) (*http.Response, error) {
+			calls++
+			rec := httptest.NewRecorder()
+			switch calls {
+			case 1:
+				rec.Header().Set("Retry-After", "2")
+				rec.WriteHeader(http.StatusTooManyRequests)
+			case 2:
+				rec.Header().Set(github.HeaderRateRemaining, "0")
+				rec.Header().Set(github.HeaderRateReset, fmt.Sprint(start.Add(time.Minute).Unix()))
+				rec.WriteHeader(http.StatusTooManyRequests)
+			default:
+				t.Fatal("retried before GitHub's rate limit reset")
+			}
+			res := rec.Result()
+			res.Request = req
+			return res, nil
+		})
+		_, err := host.issue(t.Context(), "owner/backend", 12)
+		if err == nil || err.Error() != "get issue: GitHub returned HTTP 429" || calls != 2 || time.Since(start) != 2*time.Second {
+			t.Fatalf("got %v after %d requests in %s", err, calls, time.Since(start))
+		}
+	})
+}
+
+func TestGitHubSecondaryRateLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		calls := 0
+		host := githubRetryFixture(t, &Config{}, func(req *http.Request) (*http.Response, error) {
+			calls++
+			rec := httptest.NewRecorder()
+			rec.Header().Set(github.HeaderRateRemaining, "10")
+			rec.Header().Set(github.HeaderRateReset, fmt.Sprint(start.Add(time.Minute).Unix()))
+			rec.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(rec, `{"documentation_url":"https://docs.github.com/rest#about-secondary-rate-limits"}`)
+			res := rec.Result()
+			res.Request = req
+			return res, nil
+		})
+		_, err := host.issue(t.Context(), "owner/backend", 12)
+		if err == nil || calls != 1 || time.Since(start) != 0 {
+			t.Fatalf("secondary rate limit: %d requests in %s, error %v", calls, time.Since(start), err)
+		}
+	})
+}
+
+func TestGitHubConcurrentRateLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var calls atomic.Int32
+		host := githubRetryFixture(t, &Config{}, func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			switch {
+			case req.Method == http.MethodPost:
+				defer req.Body.Close()
+				fmt.Fprint(rec, `{}`)
+			case calls.Add(1) == 1:
+				rec.Header().Set("Retry-After", "2")
+				rec.WriteHeader(http.StatusTooManyRequests)
+				fmt.Fprint(rec, `{"documentation_url":"https://docs.github.com/rest#about-secondary-rate-limits"}`)
+			default:
+				if time.Since(start) < 2*time.Second {
+					t.Error("concurrent request bypassed GitHub's cooldown")
+				}
+				fmt.Fprint(rec, `{"number":12,"state":"closed"}`)
+			}
+			res := rec.Result()
+			res.Request = req
+			return res, nil
+		})
+		done := make(chan error, 1)
+		go func() {
+			_, err := host.issue(t.Context(), "owner/backend", 12)
+			done <- err
+		}()
+		synctest.Wait()
+		target := common.Target{
+			Repository: "owner/backend",
+			Number:     12,
+		}
+		if err := host.react(t.Context(), target, common.TriggerEvent{Type: common.EventIssueOpened}, ""); err != nil {
 			t.Fatal(err)
 		}
-		_, err = host.getPull(t.Context(), "owner/backend", 12)
-		if err == nil || host.retryable(err) != tt.want {
-			t.Errorf("HTTP %d (rate limited %t): expected retry=%t, got %v", tt.status, tt.rateLimited, tt.want, err)
+		if _, err := host.issue(t.Context(), "owner/backend", 12); err == nil || !host.retryable(err) {
+			t.Errorf("expected a retryable error during cooldown, got %v", err)
 		}
-	}
+		if err := <-done; err != nil || calls.Load() != 2 || time.Since(start) != 2*time.Second {
+			t.Fatalf("rate-limited request: %v, %d calls in %s", err, calls.Load(), time.Since(start))
+		}
+	})
+}
+
+func TestGitHubRetryDuringPrimaryRateLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		host := githubRetryFixture(t, &Config{}, func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			if calls.Add(1) == 1 {
+				rec.WriteHeader(http.StatusBadGateway)
+			} else {
+				rec.Header().Set(github.HeaderRateRemaining, "0")
+				rec.Header().Set(github.HeaderRateReset, fmt.Sprint(time.Now().Add(time.Minute).Unix()))
+				rec.WriteHeader(http.StatusForbidden)
+			}
+			res := rec.Result()
+			res.Request = req
+			return res, nil
+		})
+		done := make(chan error, 1)
+		go func() {
+			_, err := host.issue(t.Context(), "owner/backend", 12)
+			done <- err
+		}()
+		synctest.Wait()
+		if _, err := host.issue(t.Context(), "owner/backend", 13); err == nil || !host.retryable(err) {
+			t.Fatalf("expected a primary rate limit, got %v", err)
+		}
+		if err := <-done; err == nil || !host.retryable(err) || calls.Load() != 2 {
+			t.Fatalf("retry bypassed primary rate limit: %d requests, error %v", calls.Load(), err)
+		}
+	})
 }
 
 func TestInvalidGitHubResponse(t *testing.T) {

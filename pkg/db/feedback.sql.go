@@ -102,6 +102,7 @@ INSERT INTO command_feedback (
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (target_repository, event_type, event_id) DO UPDATE SET
     outcome = excluded.outcome, detail = excluded.detail, retry_after = unixepoch(),
+    attempts = CASE WHEN excluded.outcome = 'status' THEN 0 ELSE command_feedback.attempts END,
     eyes = CASE WHEN excluded.outcome = 'status' THEN FALSE ELSE command_feedback.eyes END
 WHERE (command_feedback.outcome = 'skipped' AND excluded.outcome != 'skipped')
    OR (command_feedback.outcome = 'status' AND excluded.outcome = 'status')
@@ -133,11 +134,12 @@ func (q *Queries) QueueCommandFeedback(ctx context.Context, arg QueueCommandFeed
 }
 
 const saveCommandFeedback = `-- name: SaveCommandFeedback :exec
-UPDATE command_feedback SET eyes = ?, sleeping = ?, reply_outcome = ?, reply_id = ?, attempts = attempts + 1, retry_after = ?
+UPDATE command_feedback SET detail = ?, eyes = ?, sleeping = ?, reply_outcome = ?, reply_id = ?, attempts = attempts + 1, retry_after = ?
 WHERE target_repository = ? AND event_type = ? AND event_id = ?
 `
 
 type SaveCommandFeedbackParams struct {
+	Detail           string
 	Eyes             bool
 	Sleeping         bool
 	ReplyOutcome     string
@@ -150,6 +152,7 @@ type SaveCommandFeedbackParams struct {
 
 func (q *Queries) SaveCommandFeedback(ctx context.Context, arg SaveCommandFeedbackParams) error {
 	_, err := q.db.ExecContext(ctx, saveCommandFeedback,
+		arg.Detail,
 		arg.Eyes,
 		arg.Sleeping,
 		arg.ReplyOutcome,

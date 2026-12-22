@@ -988,7 +988,7 @@ func TestIntegrationPublicationRetryLimit(t *testing.T) {
 		if r.URL.Path != "/repos/owner/backend/pulls" {
 			return false
 		}
-		w.WriteHeader(http.StatusBadGateway)
+		githubOutage(w)
 		return true
 	})
 	setAgentScript(t, service, "echo changed > README")

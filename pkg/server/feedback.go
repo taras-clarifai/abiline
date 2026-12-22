@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/jpillora/backoff"
 	"gitlab.com/intmaker/abiline/pkg/common"
 	"gitlab.com/intmaker/abiline/pkg/db"
@@ -97,14 +98,9 @@ func (s *Service) acknowledgeControl(ctx context.Context, request common.Control
 	outcome := feedbackAccepted
 	switch {
 	case request.Command == common.ControlStatus:
-		// Send a fresh status before attempting a potentially rate-limited reaction.
-		attempt, cancel := context.WithTimeout(ctx, feedbackTimeout)
-		_, err := s.publishComment(attempt, request.Target, status+"\n\n"+common.StatusMarker)
-		cancel()
-		if err != nil {
-			s.logError(ctx, "could not post task status", err)
-		}
-		outcome, status = feedbackStatus, ""
+		outcome = feedbackStatus
+		// Repeating the same command requests a fresh snapshot, distinct from a delivery retry.
+		status += "\n\n" + feedbackMarker(request.Event, ":status:"+uuid.NewString())
 	case !applied:
 		outcome = feedbackSkipped
 	case request.Command == common.ControlRestart && request.Target.Type == targetPull:
@@ -399,5 +395,5 @@ func retrySeconds(attempt int64) int64 {
 }
 
 func retryableStatus(status int) bool {
-	return status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500
+	return status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500 && status < 600
 }

@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"gitlab.com/intmaker/abiline/pkg/common"
 )
 
 func TestIntegrationDirectiveSuggestions(t *testing.T) {
@@ -86,6 +88,7 @@ func TestIntegrationFailedFeedbackRecovery(t *testing.T) {
 				switch r.URL.Path {
 				case "/repos/owner/tracker/issues/comments/103/reactions":
 					if reactions.Add(1) == 1 && tc.name != "partial failure" || tc.name == "accepted fallback" {
+						w.Header().Set("Retry-After", "60")
 						w.WriteHeader(failure)
 						return true
 					}
@@ -145,6 +148,80 @@ func TestIntegrationFailedFeedbackRecovery(t *testing.T) {
 			if reactions.Load() != tc.wantEyes || replies.Load() != tc.wantPosts {
 				t.Fatal("duplicate feedback after successful recovery")
 			}
+		})
+	}
+}
+
+func TestIntegrationStatusReplyRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		saved     bool
+		wantPosts int32
+	}{
+		{"failed post", false, 3},
+		{"lost receipt", true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts, reactions atomic.Int32
+			var previous, pending atomic.Value
+			s, _, _ := newIssueFixture(t, nil, controlComment("103", "@abi task-status"), func(w http.ResponseWriter, r *http.Request) bool {
+				switch r.URL.Path {
+				case "/user":
+					fmt.Fprint(w, `{"id":99}`)
+				case "/repos/owner/tracker/issues/comments/103/reactions":
+					reactions.Add(1)
+					return false
+				case "/repos/owner/tracker/issues/42/comments":
+					if r.Method == http.MethodGet {
+						fmt.Fprintf(w, `[{"id":123,"user":{"id":99},"body":%q},{"id":456,"user":{"id":98},"body":%q}`, previous.Load(), pending.Load())
+						if tc.saved {
+							fmt.Fprintf(w, `,{"id":124,"user":{"id":99},"body":%q}`, pending.Load())
+						}
+						fmt.Fprint(w, `]`)
+						return true
+					}
+					var note struct{ Body string }
+					if err := json.NewDecoder(r.Body).Decode(&note); err != nil {
+						t.Error(err)
+					}
+					switch posts.Add(1) {
+					case 1:
+						previous.Store(note.Body)
+						fmt.Fprint(w, `{"id":123}`)
+					case 2:
+						pending.Store(note.Body)
+						w.WriteHeader(http.StatusServiceUnavailable)
+					default:
+						fmt.Fprint(w, `{"id":124}`)
+					}
+				default:
+					return false
+				}
+				return true
+			})
+			for range 2 {
+				if got := post(s.routes(), "/tasks/control", "key", issueStatus); got.Code != 204 {
+					t.Fatalf("status: %d %s", got.Code, got.Body)
+				}
+			}
+			reopenFixture(t, s)
+			for i := 1; i <= 2; i++ {
+				if err := s.deliverComments(t.Context(), time.Now().Add(time.Duration(i)*time.Hour).Unix()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if posts.Load() != tc.wantPosts || reactions.Load() != 2 {
+				t.Fatalf("got %d posts and %d reactions", posts.Load(), reactions.Load())
+			}
+			body := pending.Load().(string)
+			if !strings.Contains(body, "No task is tracked") || !strings.Contains(common.CommentMarker(body), "issue_comment:103") {
+				t.Fatalf("missing status or event marker: %q", body)
+			}
+			checkGeneratedComment(t, s, common.Target{
+				Repository: "owner/tracker",
+				Type:       targetIssue,
+				Number:     42,
+			}, 124, body, time.Time{})
 		})
 	}
 }

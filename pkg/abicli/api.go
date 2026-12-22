@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -118,17 +117,6 @@ func (e responseError) Error() string {
 	return message
 }
 
-func retryAfter(value string) time.Duration {
-	seconds, err := strconv.ParseUint(value, 10, 32)
-	if err == nil || errors.Is(err, strconv.ErrRange) {
-		return time.Duration(seconds) * time.Second
-	}
-	if date, err := http.ParseTime(value); err == nil {
-		return time.Until(date)
-	}
-	return 0
-}
-
 func (a *api) post(ctx context.Context, path string, body []byte, accepted ...int) ([]byte, error) {
 	const maxRetries = 5
 	delays := backoff.Backoff{
@@ -141,7 +129,7 @@ func (a *api) post(ctx context.Context, path string, body []byte, accepted ...in
 		if !ok || status.status != http.StatusTooManyRequests || attempt == maxRetries {
 			return reply, err
 		}
-		delay := max(delays.Duration(), retryAfter(status.retryAfter))
+		delay := max(delays.Duration(), common.RetryAfter(status.retryAfter))
 		if delay > time.Minute {
 			return reply, err
 		}

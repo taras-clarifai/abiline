@@ -33,7 +33,7 @@ func (*githubHost) retryable(err error) bool {
 		return true
 	}
 	response, ok := errors.AsType[*github.ErrorResponse](err)
-	return !ok || response.Response == nil || retryableStatus(response.Response.StatusCode)
+	return !ok || response.Response == nil || retryableGitHubStatus(response.Response.StatusCode)
 }
 
 type githubHost struct {
@@ -44,20 +44,34 @@ type githubHost struct {
 }
 
 func newGitHubHost(cfg *Config, logger *slog.Logger, options ...github.ClientOptionsFunc) (*githubHost, error) {
-	options = append(options, github.WithTimeout(requestTimeout))
-	if cfg.GitToken != "" {
-		options = append(options, github.WithAuthToken(cfg.GitToken))
-	}
-	client, err := github.NewClient(options...)
+	base, err := github.NewClient(options...)
 	if err != nil {
 		return nil, err
 	}
 	// Keep reaction, comment and task API rate-limit caches independent.
-	feedback, err := client.Clone()
+	transport := cmp.Or(base.Client().Transport, http.DefaultTransport)
+	newClient := func() (*github.Client, error) {
+		opts := []github.ClientOptionsFunc{
+			github.WithTimeout(requestTimeout),
+			github.WithTransport(&githubRetryTransport{
+				base:   transport,
+				logger: logger,
+			}),
+		}
+		if cfg.GitToken != "" {
+			opts = append(opts, github.WithAuthToken(cfg.GitToken))
+		}
+		return base.Clone(opts...)
+	}
+	client, err := newClient()
 	if err != nil {
 		return nil, err
 	}
-	reactions, err := client.Clone()
+	feedback, err := newClient()
+	if err != nil {
+		return nil, err
+	}
+	reactions, err := newClient()
 	if err != nil {
 		return nil, err
 	}
@@ -297,6 +311,7 @@ func (s *githubHost) editFeedback(ctx context.Context, t common.Target, id int64
 }
 
 func (s *githubHost) react(ctx context.Context, t common.Target, e common.TriggerEvent, reviewID string) error {
+	ctx = context.WithValue(ctx, githubReplayablePost{}, true)
 	owner, repo, _ := strings.Cut(t.Repository, "/")
 	switch e.Type {
 	case common.EventIssueOpened:
@@ -421,6 +436,7 @@ func (s *githubHost) ensureLabel(ctx context.Context, owner, repo, name string) 
 }
 
 func (s *githubHost) applyLabel(ctx context.Context, target common.Target, desired string) error {
+	ctx = context.WithValue(ctx, githubReplayablePost{}, true)
 	owner, repo, _ := strings.Cut(target.Repository, "/")
 	number := target.Number
 	options := &github.ListOptions{PerPage: 100}

@@ -507,7 +507,7 @@ func TestIntegrationStopOpenCode(t *testing.T) {
 			return false
 		}
 		reactions.Add(1)
-		w.WriteHeader(http.StatusBadGateway)
+		githubOutage(w)
 		return true
 	})
 	service.cfg.GitHub = &GitHubConfig{
@@ -589,7 +589,7 @@ func TestIntegrationFinishActiveTask(t *testing.T) {
 			return false
 		}
 		reactions.Add(1)
-		w.WriteHeader(http.StatusBadGateway)
+		githubOutage(w)
 		return true
 	}, captureEyesFallback(t, &replies))
 	service.cfg.GitHub = &GitHubConfig{
@@ -1084,7 +1084,7 @@ func TestIntegrationRestartOpenCode(t *testing.T) {
 			return false
 		}
 		reactions.Add(1)
-		w.WriteHeader(http.StatusBadGateway)
+		githubOutage(w)
 		return true
 	}, captureEyesFallback(t, &replies))
 	claim, done := startActiveRun(t, service, "echo partial > README\necho temporary > new\ngit add new")

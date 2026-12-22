@@ -73,7 +73,7 @@ func TestIntegrationGitLabControlOnClosedTarget(t *testing.T) {
 				t.Error(err)
 			}
 			replies.Add(1)
-			if !strings.Contains(note.Body, "abiline:feedback:") && strings.Contains(note.Body, common.StatusMarker) {
+			if strings.Contains(common.CommentMarker(note.Body), ":status:") && strings.HasSuffix(note.Body, common.StatusMarker) {
 				statusReply.Store(note.Body)
 			} else if !strings.Contains(note.Body, "#note_") ||
 				!strings.Contains(note.Body, "no active OpenCode run") && !strings.Contains(note.Body, "no task to finish") &&

@@ -166,6 +166,8 @@ Expect `204`. To test a full task and [restart recovery](testing.md#check-failur
 
 If the server rejects a request, `abi-cli` prints the reason in the Actions log alongside the HTTP status and request ID. Check the HTTP status: `400` invalid input, `401` invalid key, `403` denied author or tag, `404` unknown target or event, `409` conflicting task, stale review, protected branch or full queue. Once the server accepts a request, check the issue or PR for the execution result.
 
+When GitHub returns `408`, `409`, `429` or `5xx`, the server retries safe requests up to five times, waiting 500 ms, 1 s, 2 s, 4 s and 4 s. It respects GitHub's rate-limit cooldowns and stops retrying within the request if the next wait would reach the deadline or exceed 4 s. Comment and draft PR creation use separate recovery steps because GitHub may have saved the write without confirming it. Abiline checks for an existing reply or draft before posting again and verifies the task is still open before creating a draft.
+
 If someone pushes to the PR branch while Abiline is working, OpenCode can [reconcile the changes](tasks.md#if-someone-pushes-to-the-same-branch) once before publication. Abiline never force-pushes. If the reply reports a saved commit and suggests `@abi continue`, post that as your next work comment. To retry a specific saved commit, use the exact ref from the reply, for example:
 
 > @abi Review refs/abiline/unpublished/exec_... against the latest branch. Reapply the changes that are still needed and run the tests.
