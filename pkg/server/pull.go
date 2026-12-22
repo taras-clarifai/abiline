@@ -53,7 +53,7 @@ func (s *Service) reservePull(ctx context.Context, request common.InitRequest, v
 	if err := validatePull(t, original); err != nil {
 		return common.InitResponse{}, err
 	}
-	*verified, err = s.verifyTrigger(ctx, t, request.Event, original.sha)
+	*verified, err = s.verifyWorkTrigger(ctx, t, request.Event, original.sha)
 	if err != nil {
 		return common.InitResponse{}, err
 	}

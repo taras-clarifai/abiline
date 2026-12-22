@@ -110,6 +110,10 @@ func (w Workspace) Push(ctx context.Context, pat, execution, candidate, expected
 	if err := w.verifyCandidate(ctx, execution, candidate); err != nil {
 		return err
 	}
+	return w.push(ctx, pat, candidate, expected)
+}
+
+func (w Workspace) push(ctx context.Context, pat, candidate, expected string) error {
 	actual, err := w.RemoteHead(ctx, pat)
 	if err != nil {
 		return err

@@ -6,6 +6,35 @@ import (
 	"testing"
 )
 
+func TestMergeRequestDirective(t *testing.T) {
+	for _, issue := range []bool{true, false} {
+		for _, tt := range []struct {
+			body, control, message string
+			merge, invalid         bool
+		}{
+			{"@abi Fix comments\nabi-merge: true", "", "Fix comments", true, false},
+			{"@abi task-restart\nabi-merge: true", "restart", "", true, false},
+			{"@abi task-restart Fix tests\nabi-merge: false", "restart", "Fix tests", false, false},
+			{"@abi Fix tests\nabi-merge: main", "", "Fix tests", false, true},
+			{"@abi Fix tests\nabi-merge: true\nabi-merge: true", "", "Fix tests", false, true},
+		} {
+			control, message, d := Parse(tt.body, "abi", issue)
+			merge, err := d.MergeBase()
+			if control != tt.control || message != tt.message || merge != tt.merge || (err != nil) != tt.invalid {
+				t.Fatalf("%q: control=%q message=%q merge=%t err=%v", tt.body, control, message, merge, err)
+			}
+		}
+	}
+	_, text, d := Parse("@abi Fix\nabi-tag: db\nabi-merge: true", "abi", false)
+	if merge, err := d.MergeBase(); err != nil || !merge || text != "Fix\nabi-tag: db" {
+		t.Fatalf("PR text: %q, merge=%t (%v)", text, merge, err)
+	}
+	_, _, d = Parse("@abi Explain\n```\nabi-merge: true\n```\n> abi-merge: true", "abi", false)
+	if merge, err := d.MergeBase(); err != nil || merge {
+		t.Fatalf("example triggered merge=%t (%v)", merge, err)
+	}
+}
+
 func TestControlDirectives(t *testing.T) {
 	for _, tt := range []struct {
 		body, command, message string

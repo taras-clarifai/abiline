@@ -46,6 +46,28 @@ Post a new comment on the issue or its linked PR or MR to continue with the same
 
 You can also start on an existing PR or MR. Use a writable, unprotected branch in the same repository, other than the default branch. For inline feedback, see [GitHub reviews](github.md#request-changes-in-a-review) or [GitLab discussions](gitlab.md#try-it).
 
+### Merge the base branch before a run
+
+Put `abi-merge: true` on its own unindented line in an issue or PR/MR work request, a GitHub review or a restart:
+
+```text
+@abi Fix the review comments and run the tests.
+abi-merge: true
+```
+
+```text
+@abi task-restart
+abi-merge: true
+```
+
+Abiline fetches the current base branch of the code repository and merges it into the published task branch. It pushes the merge before OpenCode starts. If the task branch is already up to date, Abiline skips the merge. A conflict stops the run without modifying the checkout. Resolve the conflict on the remote task branch and retry.
+
+The directive applies only to this request. A plain `task-restart` repeats the instructions without requesting another merge. Omit the directive or use `abi-merge: false` to skip it.
+
+The merge stays on the remote branch even if OpenCode fails or you stop the run. Abiline publishes any new edits separately after a successful run. If a failed run leaves edits behind, review them in the workspace and use `abiline publish` to publish them.
+
+With submodules enabled, Abiline checks out updated pins before OpenCode runs. On any run, Abiline can commit a changed pin for an existing clean submodule. Publish the referenced commit in the submodule repository first. Abiline checks that it can fetch the pin before publishing the parent repository. Keep `.gitmodules` changes separate from pin updates. Abiline does not push changes inside submodules.
+
 ### If the linked PR or MR is closed
 
 To keep working on the same branch, reopen the linked PR or MR and its original issue before requesting more work. If Abiline can't find the PR or MR, check the server token's access.

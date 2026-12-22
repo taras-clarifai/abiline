@@ -696,11 +696,13 @@ func TestIntegrationSubmoduleBranchConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(module, "README"), []byte("new\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, module, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-am", "Update dependency")
 	queueFollowup(t, s, task.ID, "103")
-	setAgentScript(t, s, `cd dep
-echo new > README
-git -c user.name=Agent -c user.email=agent@example.invalid commit -q -am "Update dependency"
-cd ..
+	setAgentScript(t, s, `git -C dep fetch origin HEAD
+git -C dep checkout --detach FETCH_HEAD
 git -c user.name=Agent -c user.email=agent@example.invalid add dep
 git -c user.name=Agent -c user.email=agent@example.invalid commit -q -m "Update submodule pin"`)
 	second := executeNext(t, s, "publishing")
@@ -755,12 +757,8 @@ git -c user.name=Agent -c user.email=agent@example.invalid commit -q -m "Update 
 	queueFollowup(t, s, task.ID, "104")
 	setAgentScript(t, s, `test "$(cat README)" = external
 test "$(cat dep/README)" = base
-cd dep
-echo retried >> README
-git -c user.name=Agent -c user.email=agent@example.invalid commit -q -am "Retry update"
-cd ..
-git -c user.name=Agent -c user.email=agent@example.invalid add dep
-	git -c user.name=Agent -c user.email=agent@example.invalid commit -q -m "Retry submodule pin"`)
+git -C dep fetch origin HEAD
+git -C dep checkout --detach FETCH_HEAD`)
 	retry := executeNext(t, s, "publishing")
 	if err := s.publishPending(ctx, time.Now().Unix()); err != nil {
 		t.Fatal(err)

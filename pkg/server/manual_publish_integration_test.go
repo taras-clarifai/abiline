@@ -34,22 +34,34 @@ func publishWithWorkers(t *testing.T, s *Service, id string) (string, error) {
 	return s.controller.PublishWorkspace(ctx, id)
 }
 
-func TestIntegrationManualPublish(t *testing.T) {
-	ctx := t.Context()
-	var current atomic.Pointer[runner.Workspace]
-	s, draft := publishedDraftFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+func liveDraftHead(t *testing.T, current *atomic.Pointer[runner.Workspace]) func(http.ResponseWriter, *http.Request) bool {
+	return func(w http.ResponseWriter, r *http.Request) bool {
 		space := current.Load()
-		if space == nil || r.URL.Path != "/repos/owner/backend/pulls/12" {
+		if space == nil {
 			return false
 		}
-		sha, err := space.RemoteHead(ctx, "")
+		branch := "/repos/owner/backend/branches/" + space.Branch
+		if r.URL.Path != "/repos/owner/backend/pulls/12" && r.URL.Path != branch {
+			return false
+		}
+		sha, err := space.RemoteHead(t.Context(), "")
 		if err != nil {
 			t.Error(err)
+		}
+		if r.URL.Path == branch {
+			fmt.Fprintf(w, `{"name":%q,"commit":{"sha":%q}}`, space.Branch, sha)
+			return true
 		}
 		fmt.Fprintf(w, `{"number":12,"state":"open","base":{"ref":"main","repo":{"full_name":"owner/backend"}},
 			"head":{"ref":%q,"sha":%q,"repo":{"full_name":"owner/backend"}}}`, space.Branch, sha)
 		return true
-	})
+	}
+}
+
+func TestIntegrationManualPublish(t *testing.T) {
+	ctx := t.Context()
+	var current atomic.Pointer[runner.Workspace]
+	s, draft := publishedDraftFixture(t, liveDraftHead(t, &current))
 	id := draft.Load().ID
 	task, err := s.store.GetTaskByID(ctx, id)
 	if err != nil {

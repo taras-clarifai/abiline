@@ -66,6 +66,7 @@ type Execution struct {
 	RestartRepository string
 	RestartBaseBranch string
 	ResultRepository  string
+	MergeBase         bool
 }
 
 type GeneratedComment struct {

@@ -308,16 +308,26 @@ func (s *Service) verifiedIssue(ctx context.Context, repository string, number i
 	return issue, nil
 }
 
+func (s *Service) verifyWorkTrigger(ctx context.Context, t common.Target, event common.TriggerEvent, head string) (verifiedControl, error) {
+	verified, err := s.verifyTrigger(ctx, t, event, head)
+	if err != nil {
+		return verified, err
+	}
+	_, _, directives := mention.Parse(verified.body, s.cfg.ControlBot, t.Type == targetIssue)
+	err = verified.applyExecutionDirectives(directives)
+	return verified, err
+}
+
 func (s *Service) verifyIssueTrigger(ctx context.Context, t common.Target, event common.TriggerEvent, message string, verified *verifiedControl) error {
 	issue, err := s.verifiedIssue(ctx, t.Repository, t.Number, "open")
 	if err != nil {
 		return err
 	}
 	if event.Type == eventIssueComment {
-		*verified, err = s.verifyTrigger(ctx, t, event, "")
+		*verified, err = s.verifyWorkTrigger(ctx, t, event, "")
 		return err
 	}
-	request, _, err := s.issueStart(ctx, issue, event)
+	request, directives, err := s.issueStart(ctx, issue, event)
 	if err != nil {
 		return err
 	}
@@ -325,7 +335,7 @@ func (s *Service) verifyIssueTrigger(ctx context.Context, t common.Target, event
 	if message != "" && message != request {
 		return reject(errInvalidRequest, "submission does not match the current issue request")
 	}
-	return nil
+	return verified.applyExecutionDirectives(directives)
 }
 
 func (s *Service) issueStart(ctx context.Context, issue issueInfo, event common.TriggerEvent) (string, mention.Directives, error) {

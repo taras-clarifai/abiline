@@ -117,32 +117,35 @@ type SyncTarget struct {
 }
 
 // SyncHead imports a verified branch tip without giving workspace Git the PAT or access to controller Git.
-func (w Workspace) SyncHead(ctx context.Context, pat string, target SyncTarget) (returnErr error) {
+func (w Workspace) SyncHead(ctx context.Context, pat string, target SyncTarget) (result error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	if err := w.VerifySyncTarget(ctx, pat, target); err != nil {
 		return err
 	}
-	if err := w.importHead(ctx, w.Repository, ".", target.SHA+"\n^"+w.Expected); err != nil {
-		return err
-	}
-
 	var update submoduleUpdate
-	defer func() {
-		if update.stage != "" && !errors.Is(returnErr, ErrProcessActive) {
-			returnErr = errors.Join(returnErr, os.RemoveAll(update.stage))
-		}
-	}()
-	if err := w.stageSubmodules(ctx, pat, target.SHA, &update); err != nil {
+	defer func() { result = update.cleanup(result) }()
+	if err := w.stageHead(ctx, pat, target.SHA, &update); err != nil {
 		return err
 	}
-	if err := w.requireCleanCheckout(ctx); err != nil {
+	return w.installHead(ctx, target.SHA, update)
+}
+
+func (w Workspace) stageHead(ctx context.Context, pat, head string, update *submoduleUpdate) error {
+	if err := w.importHead(ctx, w.Repository, ".", head+"\n^"+w.Expected); err != nil {
 		return err
 	}
-	if _, err := w.bareGit(ctx, "update-ref", syncRef, target.SHA); err != nil {
+	if err := w.stageSubmodules(ctx, pat, head, update); err != nil {
 		return err
 	}
-	if err := w.checkoutBranchAt(ctx, target.SHA); err != nil {
+	return w.requireCleanCheckout(ctx)
+}
+
+func (w Workspace) installHead(ctx context.Context, head string, update submoduleUpdate) error {
+	if _, err := w.bareGit(ctx, "update-ref", syncRef, head); err != nil {
+		return err
+	}
+	if err := w.checkoutBranchAt(ctx, head); err != nil {
 		return err
 	}
 	if err := w.installSubmodules(ctx, update); err != nil {
@@ -151,7 +154,7 @@ func (w Workspace) SyncHead(ctx context.Context, pat string, target SyncTarget) 
 	if err := w.verifySubmodules(ctx); err != nil {
 		return err
 	}
-	w.Expected = target.SHA
+	w.Expected = head
 	return w.requireCleanCheckout(ctx)
 }
 
@@ -169,14 +172,8 @@ func (w Workspace) VerifySyncTarget(ctx context.Context, pat string, target Sync
 			return ErrUnpublishedWorkspace
 		}
 	}
-	const incoming = "refs/abiline/incoming"
-	if _, err := controllerGit(ctx, w.Repository, w.auth(pat), "fetch", "--no-tags", "--no-recurse-submodules",
-		w.Remote, "+refs/heads/"+target.Branch+":"+incoming); err != nil {
+	if _, err := w.fetchHead(ctx, pat, target.Branch, target.SHA); err != nil {
 		return err
-	}
-	actual, err := w.bareGit(ctx, "rev-parse", "--verify", incoming+"^{commit}")
-	if err != nil || actual != target.SHA {
-		return errors.Join(ErrRemoteChanged, err)
 	}
 	if target.FastForwardOnly {
 		if _, err := w.bareGit(ctx, "merge-base", "--is-ancestor", w.Expected, target.SHA); err != nil {
@@ -184,6 +181,19 @@ func (w Workspace) VerifySyncTarget(ctx context.Context, pat string, target Sync
 		}
 	}
 	return nil
+}
+
+func (w Workspace) fetchHead(ctx context.Context, pat, branch, expected string) (string, error) {
+	const incoming = "refs/abiline/incoming"
+	if _, err := controllerGit(ctx, w.Repository, w.auth(pat), "fetch", "--no-tags", "--no-recurse-submodules",
+		w.Remote, "+refs/heads/"+branch+":"+incoming); err != nil {
+		return "", errors.Join(ErrRemoteChanged, err)
+	}
+	head, err := w.bareGit(ctx, "rev-parse", "--verify", incoming+"^{commit}")
+	if err != nil || !shaPattern.MatchString(head) || expected != "" && head != expected {
+		return "", errors.Join(ErrRemoteChanged, err)
+	}
+	return head, nil
 }
 
 func (w Workspace) requireCleanCheckout(ctx context.Context) error {

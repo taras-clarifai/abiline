@@ -6,7 +6,7 @@ Install one [systemd service](abiline.service) for [GitHub](github.md), [GitLab]
 
 ## 1. Build and create the account
 
-Use Linux with systemd 248+, cgroup v2, local storage with id-mapped mounts, Make, Go 1.26, Git, curl, tar, GNU coreutils, GNU findutils and OpenSSL. Install [jai](https://jai.scs.stanford.edu/install.html) system-wide with its setuid launcher and dedicated `jai` user.
+Use Linux with systemd 248+, cgroup v2, local storage with id-mapped mounts, Make, Go 1.26, Git, curl, tar, GNU coreutils, GNU findutils and OpenSSL. [Merging the base branch](tasks.md#merge-the-base-branch-before-a-run) requires Git 2.38+ on the server. Install [jai](https://jai.scs.stanford.edu/install.html) system-wide with its setuid launcher and dedicated `jai` user.
 
 ```sh
 stat -fc %T /sys/fs/cgroup   # expect cgroup2fs

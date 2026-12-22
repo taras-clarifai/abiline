@@ -85,7 +85,7 @@ func (s *Service) queueVerified(ctx context.Context, request common.SubmitReques
 	var queued bool
 	err := s.taskQueueTransaction(ctx, request.TaskID, func(q *db.Queries) error {
 		var err error
-		reply, queued, err = s.enqueue(ctx, q, request, digest, common.IssueSource{})
+		reply, queued, err = s.enqueue(ctx, q, request, digest, verified)
 		return err
 	})
 	if err == nil && queued {
@@ -111,7 +111,7 @@ func (s *Service) verifySubmission(ctx context.Context, task db.Task, request co
 	if err != nil {
 		return err
 	}
-	*verified, err = s.verifyTrigger(ctx, request.Target, request.Event, head)
+	*verified, err = s.verifyWorkTrigger(ctx, request.Target, request.Event, head)
 	return err
 }
 
@@ -139,7 +139,7 @@ func (s *Service) taskForEnqueue(ctx context.Context, q *db.Queries, request com
 	return q.GetTaskByID(ctx, task.ID)
 }
 
-func (s *Service) enqueue(ctx context.Context, q *db.Queries, request common.SubmitRequest, digest []byte, source common.IssueSource) (common.ExecutionReceipt, bool, error) {
+func (s *Service) enqueue(ctx context.Context, q *db.Queries, request common.SubmitRequest, digest []byte, verified verifiedControl) (common.ExecutionReceipt, bool, error) {
 	reply, err := s.findReceipt(ctx, q, request, digest)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return reply, false, err
@@ -173,8 +173,9 @@ func (s *Service) enqueue(ctx context.Context, q *db.Queries, request common.Sub
 		Receipt:           digest,
 		Message:           s.cipher.Seal("executions", id, "message", request.Message),
 		Context:           s.cipher.Seal("executions", id, "context", request.Context),
-		RestartRepository: source.Repository,
-		RestartBaseBranch: source.BaseBranch,
+		RestartRepository: verified.restartSource.Repository,
+		RestartBaseBranch: verified.restartSource.BaseBranch,
+		MergeBase:         verified.mergeBase,
 	}
 	if err := q.EnqueueExecution(ctx, execution); err != nil {
 		return reply, false, err

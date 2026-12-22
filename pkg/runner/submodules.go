@@ -12,6 +12,9 @@ import (
 var (
 	ErrSubmodules       = errors.New("Could not verify the pinned submodules. Check the submodule URLs, commits and repository access.")
 	ErrSubmoduleRemoval = errors.New("Removing or moving a submodule requires manual workspace reconciliation.")
+	ErrDirtySubmodule   = errors.New("A submodule has uncommitted changes. Commit or stash them inside the submodule first.")
+	ErrPinUnavailable   = errors.New("Could not fetch a changed submodule pin. Publish the submodule commit first and check repository access.")
+	ErrPinConfig        = errors.New("Update existing submodule pins separately from changes to .gitmodules or new submodules.")
 )
 
 func (w Workspace) checkoutSubmodules(ctx context.Context, path, pat string) error {
@@ -29,28 +32,77 @@ type submoduleUpdate struct {
 	pins  []submodulePin
 }
 
+func (u submoduleUpdate) cleanup(err error) error {
+	if u.stage == "" || errors.Is(err, ErrProcessActive) {
+		return err
+	}
+	return errors.Join(err, os.RemoveAll(u.stage))
+}
+
+func (w Workspace) pinChanges(ctx context.Context, base, head string, outgoing bool) (bool, error) {
+	diff, err := w.bareGit(ctx, "diff", "--raw", "--no-renames", "--ignore-submodules=none", base, head)
+	if err != nil {
+		return false, err
+	}
+	var changed, config bool
+	for line := range strings.SplitSeq(diff, "\n") {
+		config = config || strings.HasSuffix(line, "\t.gitmodules")
+		oldMode, rest, _ := strings.Cut(line, " ")
+		newMode, _, _ := strings.Cut(rest, " ")
+		if oldMode != ":160000" && newMode != "160000" {
+			continue
+		}
+		if outgoing && newMode != "160000" {
+			return false, ErrSubmoduleRemoval
+		}
+		if outgoing && oldMode != ":160000" {
+			return false, ErrPinConfig
+		}
+		changed = true
+	}
+	if outgoing && changed && config {
+		return false, ErrPinConfig
+	}
+	return changed, nil
+}
+
 // Only a fresh controller checkout may use the PAT. Never trust a reused workspace's Git configuration.
 func (w Workspace) stageSubmodules(ctx context.Context, pat, head string, update *submoduleUpdate) error {
 	if !w.Submodules {
 		return nil
 	}
-	diff, err := w.bareGit(ctx, "diff", "--raw", "--no-renames", "--ignore-submodules=none", w.Expected, head)
+	changed, err := w.pinChanges(ctx, w.Expected, head, false)
+	if err != nil || !changed {
+		return err
+	}
+	if err := w.fetchPins(ctx, pat, head, update); err != nil {
+		return err
+	}
+	update.pins, err = w.changedPins(ctx, update.stage)
+	return err
+}
+
+func (w Workspace) verifyOutgoingPins(ctx context.Context, pat, base, head string) (result error) {
+	changed, err := w.pinChanges(ctx, base, head, true)
+	if err != nil || !changed {
+		return err
+	}
+	var update submoduleUpdate
+	defer func() {
+		result = update.cleanup(result)
+	}()
+	if err := w.fetchPins(ctx, pat, head, &update); err != nil {
+		return errors.Join(ErrPinUnavailable, err)
+	}
+	return nil
+}
+
+func (w Workspace) fetchPins(ctx context.Context, pat, head string, update *submoduleUpdate) error {
+	stage, err := os.MkdirTemp(w.Repository, "submodules-")
 	if err != nil {
 		return err
 	}
-	changed := false
-	for line := range strings.SplitSeq(diff, "\n") {
-		oldMode, rest, _ := strings.Cut(line, " ")
-		newMode, _, _ := strings.Cut(rest, " ")
-		changed = changed || oldMode == ":160000" || newMode == "160000"
-	}
-	if !changed {
-		return nil
-	}
-	update.stage, err = os.MkdirTemp(w.Repository, "submodules-")
-	if err != nil {
-		return err
-	}
+	update.stage = stage
 	if err := setupCheckout(ctx, update.stage, [][]string{
 		{"clone", "--shared", "--no-checkout", "--template=", w.Repository, "."},
 		{"remote", "set-url", "origin", w.Remote},
@@ -61,8 +113,7 @@ func (w Workspace) stageSubmodules(ctx context.Context, pat, head string, update
 	if err := w.checkoutSubmodules(ctx, update.stage, pat); err != nil {
 		return errors.Join(ErrSubmodules, err)
 	}
-	update.pins, err = w.changedPins(ctx, update.stage)
-	return err
+	return nil
 }
 
 type submodulePin struct {
@@ -193,6 +244,6 @@ func (w Workspace) restoreSubmodulePins(ctx context.Context) error {
 	if !w.Submodules {
 		return nil
 	}
-	_, err := w.localGit(ctx, "submodule", "update", "--no-fetch", "--recursive")
+	_, err := w.localGit(ctx, "submodule", "update", "--checkout", "--no-fetch", "--recursive")
 	return err
 }

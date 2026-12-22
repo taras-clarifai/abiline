@@ -63,7 +63,7 @@ func (s *Service) applyControl(ctx context.Context, request common.ControlReques
 		if pinned != nil && verified.at.Unix() < pinned.started.Unix() {
 			pinned = nil
 		}
-		interruption, err = s.interrupt(ctx, task, pinned, request, verified.restartSource)
+		interruption, err = s.interrupt(ctx, task, pinned, request, verified)
 	}
 	if err != nil {
 		if s.cfg.GitLab == nil {
@@ -175,12 +175,12 @@ func controlDetached(ctx context.Context, q *db.Queries, task db.Task, target co
 	return current.ID != task.ID, nil
 }
 
-func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun, request common.ControlRequest, source common.IssueSource) (interruptResult, error) {
+func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun, request common.ControlRequest, verified verifiedControl) (interruptResult, error) {
 	var result interruptResult
 	var targetErr error
 	canRestart := task.InitializedAt.Valid
 	if canRestart && request.Command == common.ControlRestart {
-		targetErr = s.verifyRestartTarget(ctx, task, request, &source)
+		targetErr = s.verifyRestartTarget(ctx, task, request, &verified.restartSource)
 	}
 	// Serialize control changes with OpenCode startup and the handoff to publication.
 	s.runsMu.Lock()
@@ -218,7 +218,7 @@ func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun
 			if targetErr != nil {
 				return targetErr
 			}
-			replacement, result.applied, err = s.enqueueRestart(ctx, q, task.ID, pinned, request, source)
+			replacement, result.applied, err = s.enqueueRestart(ctx, q, task.ID, pinned, request, verified)
 			return err
 		default:
 			return reject(errInvalidRequest, "unsupported task interruption command")
@@ -273,7 +273,7 @@ func (s *Service) verifyRestartTarget(ctx context.Context, task db.Task, request
 	return nil
 }
 
-func (s *Service) enqueueRestart(ctx context.Context, q *db.Queries, taskID string, pinned *activeRun, request common.ControlRequest, source common.IssueSource) (common.ExecutionReceipt, bool, error) {
+func (s *Service) enqueueRestart(ctx context.Context, q *db.Queries, taskID string, pinned *activeRun, request common.ControlRequest, verified verifiedControl) (common.ExecutionReceipt, bool, error) {
 	submission := common.SubmitRequest{
 		TaskID:  taskID,
 		Target:  request.Target,
@@ -292,7 +292,7 @@ func (s *Service) enqueueRestart(ctx context.Context, q *db.Queries, taskID stri
 	if err != nil {
 		return common.ExecutionReceipt{}, false, err
 	}
-	return s.enqueue(ctx, q, submission, digest, source)
+	return s.enqueue(ctx, q, submission, digest, verified)
 }
 
 func (s *Service) restartInput(ctx context.Context, q *db.Queries, taskID string, pinned *activeRun) (string, string, error) {
@@ -321,7 +321,17 @@ type verifiedControl struct {
 	at            time.Time
 	reviewID      string
 	restartSource common.IssueSource
+	mergeBase     bool
 	initial       bool
+}
+
+func (v *verifiedControl) applyExecutionDirectives(directives mention.Directives) error {
+	merge, err := directives.MergeBase()
+	if err != nil {
+		return reject(errInvalidRequest, err.Error())
+	}
+	v.mergeBase = merge
+	return nil
 }
 
 func (s *Service) verifyControl(ctx context.Context, request common.ControlRequest) (verifiedControl, error) {
@@ -342,13 +352,17 @@ func (s *Service) verifyControl(ctx context.Context, request common.ControlReque
 	if command != request.Command || message != request.Message {
 		return verified, errControlMismatch
 	}
-	if command == common.ControlRestart && target.Type == targetIssue {
-		repo, err := directives.Repository(s.cfg.validRepository)
-		if err != nil {
-			return verified, reject(errInvalidRequest, err.Error())
-		}
-		verified.restartSource.Repository = strings.ToLower(repo)
+	if command != common.ControlRestart {
+		return verified, nil
 	}
+	if err := verified.applyExecutionDirectives(directives); err != nil || target.Type != targetIssue {
+		return verified, err
+	}
+	repo, err := directives.Repository(s.cfg.validRepository)
+	if err != nil {
+		return verified, reject(errInvalidRequest, err.Error())
+	}
+	verified.restartSource.Repository = strings.ToLower(repo)
 	return verified, nil
 }
 

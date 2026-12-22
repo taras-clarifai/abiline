@@ -33,7 +33,7 @@ type publicationResult struct {
 
 func (s *Service) stagePublication(ctx context.Context, execution db.GetExecutionByIDRow, workspace runner.Workspace, secrets []string, summary string) (bool, error) {
 	s.logger.DebugContext(ctx, "preparing and validating publication candidate", "expected_sha", workspace.Expected)
-	candidate, treeChanged, err := workspace.Candidate(ctx, execution.ID, secrets)
+	candidate, treeChanged, err := workspace.Candidate(ctx, execution.ID, s.cfg.GitToken, secrets)
 	if err != nil {
 		s.logError(ctx, "candidate preparation failed", err)
 		return false, safePhaseError(err, runner.ErrUnsafeChanges)
@@ -359,11 +359,17 @@ func (s *Service) verifiedPublicationTarget(ctx context.Context, task db.Task, c
 }
 
 func (s *Service) pushCandidate(ctx context.Context, task db.Task, execution *db.ListPendingPublicationsRow) error {
+	reviewHead := task.PublishedSha
+	if execution.MergeBase {
+		// The controller already checked the reviewed head before advancing the branch.
+		// Recheck the original review; the push guard checks the new published head.
+		reviewHead = execution.ReviewedSha
+	}
 	if _, err := s.verifiedReview(ctx, execution.TargetRepository, int(execution.TargetNumber), common.TriggerEvent{
 		Type:    execution.EventType,
 		ID:      execution.EventID,
 		HeadSHA: execution.ReviewedSha,
-	}, task.PublishedSha); err != nil {
+	}, reviewHead); err != nil {
 		return err
 	}
 	if err := s.authorizePublicationWrite(ctx, execution, publicationPush); err != nil {

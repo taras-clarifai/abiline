@@ -77,9 +77,9 @@ func (s *Service) acknowledgeSubmission(ctx context.Context, target common.Targe
 	if target.Type == targetPull {
 		outcome = feedbackWorking
 	} else if verified.initial {
-		detail = s.directiveFeedback(ctx, event, verified.body, "abi-repo:", "abi-tag:", "abi-effort:")
+		detail = s.directiveFeedback(ctx, event, verified.body, "abi-repo:", "abi-tag:", "abi-effort:", "abi-merge:")
 	} else {
-		detail = s.directiveFeedback(ctx, event, verified.body)
+		detail = s.directiveFeedback(ctx, event, verified.body, "abi-merge:")
 	}
 	s.acknowledge(ctx, target, event, verified.reviewID, outcome, detail)
 }
@@ -87,8 +87,10 @@ func (s *Service) acknowledgeSubmission(ctx context.Context, target common.Targe
 func (s *Service) acknowledgeControl(ctx context.Context, request common.ControlRequest, verified verifiedControl, status string, applied bool) {
 	s.logger.InfoContext(ctx, "task control acknowledged", "command", request.Command, "event_id", request.Event.ID)
 	if request.Command == common.ControlRestart && request.Target.Type == targetIssue {
-		hint := s.directiveFeedback(ctx, request.Event, verified.body, "abi-repo:")
+		hint := s.directiveFeedback(ctx, request.Event, verified.body, "abi-repo:", "abi-merge:")
 		status = strings.TrimSpace(status + "\n\n" + hint)
+	} else if request.Command == common.ControlRestart {
+		s.directiveFeedback(ctx, request.Event, verified.body, "abi-merge:")
 	} else {
 		s.directiveFeedback(ctx, request.Event, verified.body)
 	}
@@ -163,7 +165,7 @@ func (s *Service) skippedMention(ctx context.Context, t common.Target, e common.
 
 func (s *Service) acknowledgeSkipped(ctx context.Context, t common.Target, e common.TriggerEvent, verified verifiedControl, detail string) {
 	if t.Type == targetIssue {
-		hint := s.directiveFeedback(ctx, e, verified.body, "abi-repo:", "abi-tag:", "abi-effort:")
+		hint := s.directiveFeedback(ctx, e, verified.body, "abi-repo:", "abi-tag:", "abi-effort:", "abi-merge:")
 		detail = strings.TrimSpace(detail + "\n\n" + hint)
 	}
 	s.acknowledge(ctx, t, e, verified.reviewID, feedbackSkipped, detail)

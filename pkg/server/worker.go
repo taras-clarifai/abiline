@@ -105,10 +105,16 @@ func (s *Service) execute(ctx context.Context, id string) error {
 	} else {
 		outcome, err = s.executeAgent(ctx, execution)
 	}
-	switch {
-	case outcome.publicationPending:
+	if outcome.publicationPending {
 		s.logger.DebugContext(ctx, "execution handed off for publication")
 		return nil
+	}
+	if outcome.merged {
+		outcome.summary = withAgentReport("Pushed the base branch merge.", outcome.summary)
+	} else if err == nil && ctx.Err() == nil {
+		outcome.summary = withAgentReport("No repository changes.", outcome.summary)
+	}
+	switch {
 	case errors.Is(err, runner.ErrProcessActive):
 		return err
 	case outcome.blockedRestart != "":
@@ -120,19 +126,20 @@ func (s *Service) execute(ctx context.Context, id string) error {
 		}); err != nil {
 			return err
 		}
-		return s.finish(ctx, id, execution.TaskID, "failed", "", errUnpublishedWorkspace.Error())
+		return s.finish(ctx, id, execution.TaskID, "failed", outcome.summary, errUnpublishedWorkspace.Error())
 	case errors.Is(err, errConflict), ctx.Err() != nil:
 		s.logger.DebugContext(ctx, "stopping execution", "error", err, "context_error", ctx.Err())
-		return s.finish(ctx, id, execution.TaskID, "cancelled", outcome.summary, "Execution stopped before publication.")
+		return s.finish(ctx, id, execution.TaskID, "cancelled", outcome.summary, "Execution stopped.")
 	case err != nil:
 		return s.finish(ctx, id, execution.TaskID, "failed", outcome.summary, err.Error())
 	default:
-		return s.finish(ctx, id, execution.TaskID, "succeeded", withAgentReport("No repository changes.", outcome.summary), "")
+		return s.finish(ctx, id, execution.TaskID, "succeeded", outcome.summary, "")
 	}
 }
 
 type agentOutcome struct {
 	summary            string
+	merged             bool
 	publicationPending bool
 	blockedRestart     string
 }
@@ -203,11 +210,7 @@ func (s *Service) prepareExecution(ctx context.Context, execution db.GetExecutio
 	if err != nil {
 		return task, err
 	}
-	if _, err := s.verifiedReview(ctx, execution.TargetRepository, int(execution.TargetNumber), common.TriggerEvent{
-		Type:    execution.EventType,
-		ID:      execution.EventID,
-		HeadSHA: execution.ReviewedSha,
-	}, head); err != nil {
+	if err := s.verifyExecutionReview(ctx, execution, head); err != nil {
 		return task, err
 	}
 	if created && hasUnlinkedBranch(task) {
@@ -217,8 +220,41 @@ func (s *Service) prepareExecution(ctx context.Context, execution db.GetExecutio
 	return task, err
 }
 
-func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByIDRow) (agentOutcome, error) {
-	var outcome agentOutcome
+func (s *Service) verifyExecutionReview(ctx context.Context, execution db.GetExecutionByIDRow, head string) error {
+	_, err := s.verifiedReview(ctx, execution.TargetRepository, int(execution.TargetNumber), common.TriggerEvent{
+		Type:    execution.EventType,
+		ID:      execution.EventID,
+		HeadSHA: execution.ReviewedSha,
+	}, head)
+	return err
+}
+
+func (s *Service) mergeTaskBase(ctx context.Context, task *db.Task, execution db.GetExecutionByIDRow) (bool, error) {
+	base, err := s.verifiedWorkspaceHead(ctx, task.SourceRepository, task.BaseBranch, "")
+	if err != nil {
+		return false, err
+	}
+	authorize := func(ctx context.Context, head string) error {
+		if _, err := s.verifiedPublicationTarget(ctx, *task, head); err != nil {
+			return err
+		}
+		if err := s.verifyExecutionReview(ctx, execution, task.PublishedSha); err != nil {
+			return err
+		}
+		_, err := s.loadOpenTask(ctx, task.ID)
+		return err
+	}
+	head, err := s.workspace(*task).MergeBase(ctx, s.cfg.GitToken, task.BaseBranch, base, authorize)
+	if head == "" {
+		return false, err
+	}
+	if err == nil {
+		err = s.completeSync(ctx, task, head)
+	}
+	return true, err
+}
+
+func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByIDRow) (outcome agentOutcome, err error) {
 	task, err := s.prepareExecution(ctx, execution)
 	if err != nil {
 		return outcome, err
@@ -233,6 +269,18 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 	env, err := s.prepareExecutionEnvironment(ctx, space, task)
 	if err != nil {
 		return outcome, err
+	}
+	if execution.MergeBase && task.PublishedSha != "" {
+		outcome.merged, err = s.mergeTaskBase(ctx, &task, execution)
+		if err != nil && outcome.merged {
+			s.logError(ctx, "cannot synchronize published merge", err)
+			return outcome, safePhaseError(err, errSyncHead)
+		}
+		if err != nil {
+			s.logError(ctx, "base branch merge failed", err, "base_branch", task.BaseBranch)
+			return outcome, safePhaseError(err, errMergeBase)
+		}
+		space = s.workspace(task)
 	}
 	if err := s.hook(ctx, space, "before_run", s.cfg.Hooks.BeforeRun, env.hooks); err != nil {
 		return outcome, err
@@ -510,6 +558,7 @@ var (
 	errTaskData                 = errors.New("Encrypted task data could not be read.")
 	errExecutionState           = errors.New("Execution state could not be updated.")
 	errTagSetup                 = errors.New("Task tag setup failed.")
+	errMergeBase                = errors.New("Could not merge the base branch. Check the branch and repository access.")
 	errInitializationUnresolved = errors.New("Task initialization did not complete previously.")
 	errHookUnresolved           = errors.New("A previous hook left workspace changes that require reconciliation.")
 	errUnpublishedWorkspace     = runner.ErrUnpublishedWorkspace
@@ -521,7 +570,9 @@ func safePhaseError(cause, summary error) error {
 		errors.Is(cause, runner.ErrConflictingIndex) {
 		return cause
 	}
-	for _, safe := range []error{errUnpublishedWorkspace, runner.ErrSubmoduleRemoval, runner.ErrSubmodules,
+	for _, safe := range []error{errUnpublishedWorkspace, runner.ErrSubmoduleRemoval, runner.ErrDirtySubmodule,
+		runner.ErrUnexpectedDirectory, runner.ErrPinConfig,
+		runner.ErrPinUnavailable, runner.ErrSubmodules, runner.ErrMergeConflict,
 		runner.ErrBranchTaken, runner.ErrBranchReplaced} {
 		if errors.Is(cause, safe) {
 			return safe

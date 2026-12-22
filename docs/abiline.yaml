@@ -88,7 +88,7 @@ hooks:
   # before_run: /etc/abiline/before-run.sh
   # After each agent invocation, including ordinary agent failures.
   # after_run: /etc/abiline/after-run.sh
-  # Validate changes before publication; exit nonzero to block it.
+  # Exit nonzero to block publication of workspace changes. Requested base merges are already pushed by this point.
   # before_publish: /etc/abiline/before-publish.sh
 
 # Optional setup and cleanup. Select one tag per task.

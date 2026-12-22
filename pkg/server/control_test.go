@@ -781,7 +781,7 @@ func TestIntegrationFinishBeforePublication(t *testing.T) {
 }
 
 func TestIntegrationRestartIdleTask(t *testing.T) {
-	service := workerFixture(t, controlComment("103", "@abi task-restart Use pagination"),
+	service := workerFixture(t, controlComment("103", "@abi task-restart Use pagination\nabi-merge: true"),
 		controlComment("104", "@abi task-restart\n\nabi-effort: high"))
 	setAgentScript(t, service, ":")
 	first := executeIssueFixture(t, service)
@@ -797,6 +797,9 @@ func TestIntegrationRestartIdleTask(t *testing.T) {
 			}
 		}
 		next := executeNext(t, service, "succeeded")
+		if next.MergeBase != (test.event == "103") {
+			t.Fatalf("restart %s: merge=%t", test.event, next.MergeBase)
+		}
 		message, discussion, err := service.executionInput(next)
 		if err != nil || next.TaskID != first.TaskID || next.EventID != test.event ||
 			message != "Use pagination" || discussion != "Issue details" {

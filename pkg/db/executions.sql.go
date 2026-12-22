@@ -165,8 +165,8 @@ func (q *Queries) CountQueuedExecutions(ctx context.Context) (int64, error) {
 const enqueueExecution = `-- name: EnqueueExecution :exec
 INSERT INTO executions (
     id, task_id, target_repository, target_type, target_number, event_type,
-    event_id, reviewed_sha, receipt, message, context, restart_repository, restart_base_branch
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    event_id, reviewed_sha, receipt, message, context, restart_repository, restart_base_branch, merge_base
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type EnqueueExecutionParams struct {
@@ -183,6 +183,7 @@ type EnqueueExecutionParams struct {
 	Context           []byte
 	RestartRepository string
 	RestartBaseBranch string
+	MergeBase         bool
 }
 
 func (q *Queries) EnqueueExecution(ctx context.Context, arg EnqueueExecutionParams) error {
@@ -200,6 +201,7 @@ func (q *Queries) EnqueueExecution(ctx context.Context, arg EnqueueExecutionPara
 		arg.Context,
 		arg.RestartRepository,
 		arg.RestartBaseBranch,
+		arg.MergeBase,
 	)
 	return err
 }
@@ -289,7 +291,7 @@ func (q *Queries) GetExecutionByEvent(ctx context.Context, arg GetExecutionByEve
 
 const getExecutionByID = `-- name: GetExecutionByID :one
 SELECT e.id, e.task_id, e.target_repository, e.target_type, e.target_number, e.event_type, e.event_id,
-       e.reviewed_sha, e.message, e.context, e.status, e.candidate_sha,
+       e.reviewed_sha, e.message, e.context, e.status, e.candidate_sha, e.merge_base,
        t.origin_repository, t.origin_type, t.origin_number, t.source_repository, t.pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id WHERE e.id = ?
 `
@@ -307,6 +309,7 @@ type GetExecutionByIDRow struct {
 	Context          []byte
 	Status           string
 	CandidateSha     string
+	MergeBase        bool
 	OriginRepository string
 	OriginType       string
 	OriginNumber     int64
@@ -330,6 +333,7 @@ func (q *Queries) GetExecutionByID(ctx context.Context, id string) (GetExecution
 		&i.Context,
 		&i.Status,
 		&i.CandidateSha,
+		&i.MergeBase,
 		&i.OriginRepository,
 		&i.OriginType,
 		&i.OriginNumber,
@@ -553,7 +557,7 @@ func (q *Queries) ListPendingComments(ctx context.Context, commentAfter int64) (
 
 const listPendingPublications = `-- name: ListPendingPublications :many
 SELECT e.id, e.task_id, e.candidate_sha, e.publish_attempts, e.target_repository, e.target_number,
-       e.event_type, e.event_id, e.reviewed_sha, e.result, e.error, e.status, e.publication_write,
+       e.event_type, e.event_id, e.reviewed_sha, e.merge_base, e.result, e.error, e.status, e.publication_write,
        t.origin_repository, t.origin_type, t.origin_number, t.source_repository, t.pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id
 WHERE e.status IN ('publishing', 'reconciling') AND e.publish_after <= ? AND e.publish_boot_id IS NULL
@@ -570,6 +574,7 @@ type ListPendingPublicationsRow struct {
 	EventType        string
 	EventID          string
 	ReviewedSha      string
+	MergeBase        bool
 	Result           []byte
 	Error            []byte
 	Status           string
@@ -600,6 +605,7 @@ func (q *Queries) ListPendingPublications(ctx context.Context, publishAfter int6
 			&i.EventType,
 			&i.EventID,
 			&i.ReviewedSha,
+			&i.MergeBase,
 			&i.Result,
 			&i.Error,
 			&i.Status,

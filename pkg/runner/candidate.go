@@ -2,6 +2,7 @@ package runner
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -15,15 +16,16 @@ import (
 )
 
 var (
-	ErrUnsafeChanges    = errors.New("publication blocked by an unsafe path, secret, or oversized change")
-	ErrConflictingIndex = errors.New("publication blocked by conflicting staged and unstaged changes")
-	errBundle           = errors.New("could not transfer the exact workspace commit")
-	privateKeyHeader    = regexp.MustCompile(`-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----`)
-	npmCredential       = regexp.MustCompile(`(?i)\b(?:_authToken|_auth|_password)[ \t]*=[ \t]*([^\r\n]*)`)
-	environmentRef      = regexp.MustCompile(`^\$\{[A-Za-z_][A-Za-z0-9_]*\}$`)
+	ErrUnsafeChanges       = errors.New("publication blocked by an unsafe path, secret, or oversized change")
+	ErrConflictingIndex    = errors.New("publication blocked by conflicting staged and unstaged changes")
+	ErrUnexpectedDirectory = errors.New("An unexpected directory or embedded repository requires manual workspace reconciliation.")
+	errBundle              = errors.New("could not transfer the exact workspace commit")
+	privateKeyHeader       = regexp.MustCompile(`-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----`)
+	npmCredential          = regexp.MustCompile(`(?i)\b(?:_authToken|_auth|_password)[ \t]*=[ \t]*([^\r\n]*)`)
+	environmentRef         = regexp.MustCompile(`^\$\{[A-Za-z_][A-Za-z0-9_]*\}$`)
 )
 
-func (w Workspace) Candidate(ctx context.Context, execution string, secrets []string) (head string, changed bool, err error) {
+func (w Workspace) Candidate(ctx context.Context, execution, pat string, secrets []string) (head string, changed bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	if err := w.Verify(ctx); err != nil {
@@ -43,21 +45,17 @@ func (w Workspace) Candidate(ctx context.Context, execution string, secrets []st
 	if err := w.importBundle(ctx, head); err != nil {
 		return "", false, err
 	}
-	if err := w.checkOutgoing(ctx, head, secrets); err != nil {
+	if err := w.checkOutgoing(ctx, head, pat, secrets); err != nil {
 		return "", false, err
 	}
-	baseTree, err := w.bareGit(ctx, "rev-parse", w.Expected+"^{tree}")
-	if err != nil {
-		return "", false, err
-	}
-	tree, err := w.bareGit(ctx, "rev-parse", head+"^{tree}")
+	same, err := w.sameTree(ctx, w.Expected, head)
 	if err != nil {
 		return "", false, err
 	}
 	if _, err := w.bareGit(ctx, "update-ref", "refs/abiline/candidates/"+execution, head); err != nil {
 		return "", false, err
 	}
-	return head, baseTree != tree, nil
+	return head, !same, nil
 }
 
 // DiscardHead abandons a tree-unchanged candidate commit (e.g. an agent's empty
@@ -71,8 +69,8 @@ func (w Workspace) DiscardHead(ctx context.Context) error {
 }
 
 func (w Workspace) commitChanges(ctx context.Context, secrets []string) error {
-	files, err := w.status(ctx, "--untracked-files=all")
-	if err != nil || len(files) == 0 {
+	status, err := w.localGit(ctx, "status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none")
+	if err != nil || status == "" {
 		return err
 	}
 	root, err := os.OpenRoot(w.Path)
@@ -80,7 +78,7 @@ func (w Workspace) commitChanges(ctx context.Context, secrets []string) error {
 		return ErrWorkspaceIdentity
 	}
 	defer root.Close()
-	paths, err := pathsToStage(ctx, w, root, files, secrets)
+	paths, err := pathsToStage(ctx, root, status, secrets)
 	if err != nil {
 		return err
 	}
@@ -90,7 +88,7 @@ func (w Workspace) commitChanges(ctx context.Context, secrets []string) error {
 			return err
 		}
 	}
-	staged, err := w.localGit(ctx, "diff", "--cached", "--name-only", "-z", "--no-ext-diff")
+	staged, err := w.localGit(ctx, "diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--ignore-submodules=none")
 	if err != nil || staged == "" {
 		return err
 	}
@@ -100,53 +98,74 @@ func (w Workspace) commitChanges(ctx context.Context, secrets []string) error {
 	return err
 }
 
-func pathsToStage(ctx context.Context, w Workspace, root *os.Root, files, secrets []string) ([]string, error) {
-	unstaged := make([]string, 0, len(files))
-	seen := make(map[string]bool, len(files))
-	for _, line := range files {
+func pathsToStage(ctx context.Context, root *os.Root, status string, secrets []string) ([]string, error) {
+	var unstaged []string
+	seen := make(map[string]bool)
+	for line := range strings.SplitSeq(strings.TrimSuffix(status, "\x00"), "\x00") {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if untrackedScratch(line) {
+		name, stage, pin, err := candidatePath(line)
+		if err != nil {
+			return nil, err
+		}
+		if strings.HasPrefix(line, "? ") && scratchPath(name) {
 			continue
 		}
-		if len(line) < 4 || line[2] != ' ' || unsafePath(line[3:]) {
+		if unsafePath(name) {
 			return nil, ErrUnsafeChanges
 		}
-		name := line[3:]
 		if seen[name] {
 			return nil, ErrConflictingIndex
 		}
 		seen[name] = true
-		if line[:2] != "??" && line[0] != ' ' && line[1] != ' ' {
-			return nil, ErrConflictingIndex
-		}
-		if err := checkLocalFile(ctx, w, root, name, secrets); err != nil {
+		if err := checkLocalFile(root, name, pin, secrets); err != nil {
 			return nil, err
 		}
-		if line[1] != ' ' {
+		if stage {
 			unstaged = append(unstaged, name)
 		}
 	}
 	return unstaged, nil
 }
 
-func checkLocalFile(ctx context.Context, w Workspace, root *os.Root, name string, secrets []string) error {
+// Porcelain v2 reports HEAD/index/worktree modes and recursive submodule dirtiness.
+func candidatePath(line string) (name string, stage, pin bool, err error) {
+	if name, ok := strings.CutPrefix(line, "? "); ok {
+		return name, true, false, nil
+	}
+	fields := strings.SplitN(line, " ", 9)
+	if len(fields) != 9 || fields[0] != "1" || len(fields[1]) != 2 {
+		return "", false, false, ErrUnsafeChanges
+	}
+	xy, sub := fields[1], fields[2]
+	stage = xy[1] != '.'
+	pin = fields[3] == "160000"
+	switch {
+	case pin && (fields[4] != "160000" || fields[5] != "160000"):
+		err = ErrSubmoduleRemoval
+	case pin && sub != "SC.." && sub != "S...":
+		err = ErrDirtySubmodule
+	case stage && xy[0] != '.':
+		err = ErrConflictingIndex
+	case pin && xy != ".M" && xy != "M.":
+		err = ErrUnsafeChanges
+	}
+	return fields[8], stage, pin, err
+}
+
+func checkLocalFile(root *os.Root, name string, pin bool, secrets []string) error {
 	info, err := root.Lstat(name)
-	if errors.Is(err, os.ErrNotExist) {
-		// A deleted gitlink (submodule removal) is absent from the worktree but remains in the index as a 160000 entry.
-		entry, lsErr := w.localGit(ctx, "ls-files", "-s", "--", name)
-		if lsErr != nil {
-			return ErrUnsafeChanges
-		}
-		for line := range strings.SplitSeq(entry, "\n") {
-			if strings.HasPrefix(line, "160000 ") {
-				return ErrUnsafeChanges
-			}
+	if errors.Is(err, os.ErrNotExist) && !pin {
+		return nil
+	}
+	if err == nil && info.IsDir() {
+		if !pin {
+			return ErrUnexpectedDirectory
 		}
 		return nil
 	}
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil || pin || !info.Mode().IsRegular() {
 		return ErrUnsafeChanges
 	}
 	file, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
@@ -191,14 +210,11 @@ func (w Workspace) importBundle(ctx context.Context, head string) error {
 	return nil
 }
 
-func (w Workspace) checkOutgoing(ctx context.Context, head string, secrets []string) error {
+func (w Workspace) checkOutgoing(ctx context.Context, head, pat string, secrets []string) error {
 	if _, err := w.bareGit(ctx, "merge-base", "--is-ancestor", w.Expected, head); err != nil {
 		return err
 	}
-	base := w.Published
-	if base == "" {
-		base = "refs/abiline/base"
-	}
+	base := cmp.Or(w.Published, "refs/abiline/base")
 	revision := base + ".." + head
 	names, err := w.bareGit(ctx, "log", "-m", "--format=", "--name-only", "-z", revision)
 	if err != nil {
@@ -216,7 +232,10 @@ func (w Workspace) checkOutgoing(ctx context.Context, head string, secrets []str
 	if err != nil {
 		return err
 	}
-	return w.scanOutgoingObjects(ctx, objects, secrets)
+	if err := w.scanOutgoingObjects(ctx, objects, secrets); err != nil {
+		return err
+	}
+	return w.verifyOutgoingPins(ctx, pat, base, head)
 }
 
 func (w Workspace) scanOutgoingObjects(ctx context.Context, objects string, secrets []string) error {

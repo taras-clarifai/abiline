@@ -130,6 +130,13 @@ func (s *Service) runGitLabCommand(ctx context.Context, g *gitLabHost, t common.
 		})
 	}
 
+	verified := verifiedControl{
+		body:    cmd.body,
+		initial: true,
+	}
+	if err := verified.applyExecutionDirectives(cmd.directives); err != nil {
+		return empty, err
+	}
 	reservation := common.InitRequest{
 		Target:     t,
 		Event:      e,
@@ -161,10 +168,7 @@ func (s *Service) runGitLabCommand(ctx context.Context, g *gitLabHost, t common.
 	if err != nil {
 		return empty, err
 	}
-	return s.queueVerified(ctx, request, digest, verifiedControl{
-		body:    cmd.body,
-		initial: true,
-	})
+	return s.queueVerified(ctx, request, digest, verified)
 }
 
 type gitLabCommand struct {

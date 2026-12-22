@@ -79,7 +79,7 @@ func (s *Service) queueManualPublish(ctx context.Context, taskID string) (string
 			return err
 		}
 		var err error
-		receipt, _, err = s.enqueue(ctx, q, request, digest, common.IssueSource{})
+		receipt, _, err = s.enqueue(ctx, q, request, digest, verifiedControl{})
 		return err
 	})
 	if err != nil {

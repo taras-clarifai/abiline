@@ -37,8 +37,8 @@ func TestIntegrationCandidateBlocksDeletedSubmodule(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(space.Path, "dep")); err != nil {
 		t.Fatal(err)
 	}
-	if err := space.commitChanges(ctx, nil); !errors.Is(err, ErrUnsafeChanges) {
-		t.Fatalf("deleted submodule: want %v, got %v", ErrUnsafeChanges, err)
+	if err := space.commitChanges(ctx, nil); !errors.Is(err, ErrSubmoduleRemoval) {
+		t.Fatalf("deleted submodule: want %v, got %v", ErrSubmoduleRemoval, err)
 	}
 	// The gitlink deletion must not have been staged or published: it stays in the index and HEAD.
 	if staged := fixtureGitOutput(t, space.Path, "diff", "--cached", "--name-only", "-z"); staged != "" {
@@ -55,18 +55,70 @@ func TestIntegrationCandidateBlocksDeletedSubmodule(t *testing.T) {
 	}
 }
 
-// A modified submodule is refused for symmetry: a directory is never a regular file.
+func TestIntegrationCandidateVerifiesPin(t *testing.T) {
+	for _, mode := range []string{"unstaged", "staged", "committed"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			w := publishedSubmoduleWorkspace(t)
+			dep := filepath.Join(w.Path, "dep")
+			fixtureGit(t, dep, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "New pin")
+			pin := fixtureGitOutput(t, dep, "rev-parse", "HEAD")
+			switch mode {
+			case "staged":
+				fixtureGit(t, w.Path, "add", "dep")
+			case "committed":
+				fixtureGit(t, w.Path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-am", "New pin")
+			}
+			if _, _, err := w.Candidate(ctx, "missing", "controller-only", nil); !errors.Is(err, ErrPinUnavailable) {
+				t.Fatalf("local-only submodule commit: %v", err)
+			}
+			if got := fixtureGitOutput(t, w.Repository, "for-each-ref", "refs/abiline/candidates"); got != "" {
+				t.Fatalf("authorized missing pin: %s", got)
+			}
+			fixtureGit(t, dep, "push", "origin", "HEAD:refs/heads/published")
+			sha, changed, err := w.Candidate(ctx, "valid", "controller-only", nil)
+			if err != nil || !changed {
+				t.Fatalf("remote pin: changed=%v, %v", changed, err)
+			}
+			if got := fixtureGitOutput(t, w.Repository, "rev-parse", sha+":dep"); got != pin {
+				t.Fatalf("candidate pin %s, want %s", got, pin)
+			}
+			if err := w.Push(ctx, "controller-only", "valid", sha, w.Published); err != nil {
+				t.Fatal(err)
+			}
+			fresh := t.TempDir()
+			fixtureGit(t, fresh, "clone", "--recurse-submodules", "--branch", w.Branch, w.Remote, ".")
+			if got := fixtureGitOutput(t, filepath.Join(fresh, "dep"), "rev-parse", "HEAD"); got != pin {
+				t.Fatalf("fresh checkout pin %s, want %s", got, pin)
+			}
+		})
+	}
+}
+
 func TestIntegrationCandidateBlocksModifiedSubmodule(t *testing.T) {
 	ctx := t.Context()
 	space := submoduleWorkspace(t)
+	fixtureGit(t, space.Path, "config", "submodule.dep.ignore", "all")
 	if err := os.WriteFile(filepath.Join(space.Path, "dep", "dirty"), []byte("local"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := space.commitChanges(ctx, nil); !errors.Is(err, ErrUnsafeChanges) {
-		t.Fatalf("modified submodule: want %v, got %v", ErrUnsafeChanges, err)
+	if err := space.commitChanges(ctx, nil); !errors.Is(err, ErrDirtySubmodule) {
+		t.Fatalf("modified submodule: want %v, got %v", ErrDirtySubmodule, err)
+	}
+	fixtureGit(t, filepath.Join(space.Path, "dep"), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "New pin")
+	if err := space.commitChanges(ctx, nil); !errors.Is(err, ErrDirtySubmodule) {
+		t.Fatalf("pin with untracked changes: %v", err)
 	}
 	if staged := fixtureGitOutput(t, space.Path, "diff", "--cached", "--name-only", "-z"); staged != "" {
 		t.Fatalf("modified submodule was staged: %q", staged)
+	}
+}
+
+func TestIntegrationCandidateBlocksEmbeddedRepository(t *testing.T) {
+	space := submoduleWorkspace(t)
+	fixtureGit(t, space.Path, "init", "embedded")
+	if err := space.commitChanges(t.Context(), nil); !errors.Is(err, ErrUnexpectedDirectory) {
+		t.Fatalf("embedded repository: %v", err)
 	}
 }
 

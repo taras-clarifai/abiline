@@ -16,13 +16,25 @@ type Directives struct {
 	Repos   []string
 	Tags    []string
 	Efforts []string
+	Merges  []string
 }
 
 var (
 	errIssueDirective  = errors.New("use a single abi-repo: owner/repo line to select the issue source")
 	errTagDirective    = errors.New("use a single abi-tag: name line to select the task tag")
 	errEffortDirective = errors.New("use a single abi-effort: line with easy, default or hard")
+	errMergeDirective  = errors.New("use a single abi-merge: line with true or false")
 )
+
+func (d Directives) MergeBase() (bool, error) {
+	if len(d.Merges) == 0 {
+		return false, nil
+	}
+	if len(d.Merges) != 1 || d.Merges[0] != "true" && d.Merges[0] != "false" {
+		return false, errMergeDirective
+	}
+	return d.Merges[0] == "true", nil
+}
 
 func (d Directives) Repository(validRepo func(string) bool) (string, error) {
 	if len(d.Repos) == 0 {
@@ -68,6 +80,7 @@ type issueMode int
 const (
 	issueDescription issueMode = iota
 	issueComment
+	pullComment
 )
 
 var botPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$`)
@@ -202,7 +215,7 @@ func ContextText(body, bot string, issueDescriptionBody bool) string {
 		}
 	}
 	for offset, line := range plainLines(body, plain) {
-		if command, _ := taskCommand(line, bot); command != "" {
+		if command, _ := taskCommand(line, bot); command != "" || strings.HasPrefix(line, "abi-merge:") {
 			omitLine(omit[offset : offset+len(line)])
 		}
 	}
@@ -241,8 +254,13 @@ func Parse(body, bot string, issue bool) (control, message string, directives Di
 		return control, message, directives
 	}
 	message = afterMention(PlainText(body), bot)
-	if !issue || message == "" || omit == nil {
+	if message == "" || omit == nil || !issue && len(directives.Merges) == 0 {
 		return "", message, Directives{}
+	}
+	if !issue {
+		// PR work requests keep task-level directives as ordinary text.
+		clear(omit)
+		directives, _ = omitIssueLines(body, bot, pullComment, plain, omit)
 	}
 	return "", afterMention(plainText(body, omit), bot), directives
 }
@@ -269,6 +287,10 @@ func omitIssueLines(body, bot string, mode issueMode, plain, omit []bool) (Direc
 	for offset, line := range plainLines(body, plain) {
 		key, value, ok := strings.Cut(line, ":")
 		switch {
+		case ok && key == "abi-merge":
+			directives.Merges = append(directives.Merges, strings.TrimSpace(value))
+		case mode == pullComment:
+			continue
 		case ok && key == "abi-repo":
 			directives.Repos = append(directives.Repos, PlainText(value))
 		case ok && key == "abi-tag":

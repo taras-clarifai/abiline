@@ -652,7 +652,7 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 }
 
 func TestIntegrationGitLabExistingMR(t *testing.T) {
-	for _, ending := range []string{"task-finish", "closed", "merged"} {
+	for _, ending := range []string{"task-finish", "closed", "merged", "merge release", "base mismatch"} {
 		t.Run(ending, func(t *testing.T) { testGitLabExistingMR(t, ending) })
 	}
 }
@@ -661,6 +661,16 @@ func testGitLabExistingMR(t *testing.T, ending string) {
 	fixture := workerFixture(t)
 	sha := gitLabFixtureHead(t, fixture.remoteURL(""))
 	fixtureGit(t, fixture.remoteURL(""), "branch", "topic", sha)
+	base, apiHead := "main", sha
+	if ending == "merge release" || ending == "base mismatch" {
+		base = "release"
+		remote := fixture.remoteURL("")
+		fixtureGit(t, remote, "checkout", "-b", base)
+		fixtureGit(t, remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "New release")
+		if ending == "merge release" {
+			apiHead = gitLabFixtureHead(t, remote)
+		}
+	}
 	var calls atomic.Int32
 	var awards []string
 	var fork atomic.Bool
@@ -675,12 +685,14 @@ func testGitLabExistingMR(t *testing.T, ending string) {
 			fmt.Fprint(w, `{"id":7,"path_with_namespace":"team/sub/code","namespace":{"kind":"group"},"default_branch":"main","permissions":{"project_access":{"access_level":30}}}`)
 		case "projects/7/repository/branches/topic":
 			fmt.Fprintf(w, `{"name":"topic","can_push":true,"commit":{"id":%q}}`, sha)
+		case "projects/7/repository/branches/release":
+			fmt.Fprintf(w, `{"name":"release","commit":{"id":%q}}`, apiHead)
 		case "projects/7/merge_requests/6":
 			if fork.Load() {
 				fmt.Fprint(w, `{"iid":6,"source_project_id":8,"target_project_id":7,"state":"opened"}`)
 				return
 			}
-			fmt.Fprintf(w, `{"iid":6,"source_project_id":7,"target_project_id":7,"source_branch":"topic","target_branch":"main","state":%q,"sha":%q}`, state.Load(), sha)
+			fmt.Fprintf(w, `{"iid":6,"source_project_id":7,"target_project_id":7,"source_branch":"topic","target_branch":%q,"state":%q,"sha":%q}`, base, state.Load(), sha)
 		case "projects/7/merge_requests/6/diffs", "projects/7/merge_requests/6/discussions":
 			fmt.Fprint(w, `[]`)
 		case "projects/7/merge_requests/6/notes":
@@ -697,6 +709,9 @@ func testGitLabExistingMR(t *testing.T, ending string) {
 			}
 			id := strings.TrimPrefix(path, "projects/7/merge_requests/6/notes/")
 			command := "check this branch"
+			if base == "release" {
+				command += `\nabi-merge: true`
+			}
 			if id == "2" || id == "4" {
 				command = "task-finish"
 			}
@@ -723,6 +738,23 @@ func testGitLabExistingMR(t *testing.T, ending string) {
 	send(3, 404)
 	calls.Store(0)
 	send(1, 202)
+	if base == "release" {
+		setAgentScript(t, fixture, `test "$(git rev-parse HEAD^2)" = "`+apiHead+`"`)
+		if ending == "base mismatch" {
+			failed := executeNext(t, fixture, "failed")
+			result, err := fixture.store.GetPublicationResult(t.Context(), failed.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			detail, err := fixture.cipher.Open("executions", failed.ID, "error", result.Error)
+			if err != nil || detail != errMergeBase.Error() {
+				t.Fatalf("unexpected failure: %q, %v", detail, err)
+			}
+		} else {
+			executeNext(t, fixture, "succeeded")
+		}
+		return
+	}
 	t.Logf("new MR task: %d GitLab requests", calls.Load())
 	if n := calls.Load(); n > 10 {
 		t.Errorf("new MR task used %d GitLab requests", n)
