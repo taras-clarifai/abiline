@@ -12,8 +12,9 @@ import (
 )
 
 var (
-	ErrHookFailed  = errors.New("workspace hook failed")
-	ErrHookChanges = errors.New("hook changed repository files or the workspace could not be verified")
+	ErrHookFailed   = errors.New("workspace hook failed")
+	ErrHookSnapshot = errors.New("Could not verify the workspace before running the hook. Check for unresolved Git conflicts and retry.")
+	ErrHookChanges  = errors.New("hook changed repository files or the workspace could not be verified")
 )
 
 func (w Workspace) Hook(ctx context.Context, prefix []string, path string, variables map[string]string) error {
@@ -24,7 +25,7 @@ func (w Workspace) Hook(ctx context.Context, prefix []string, path string, varia
 	defer script.Close()
 	before, err := w.hookState(ctx)
 	if err != nil {
-		return errors.Join(ErrHookChanges, err)
+		return errors.Join(ErrHookSnapshot, err)
 	}
 	cmd, err := w.command(ctx, variables, prefix)
 	if err != nil {

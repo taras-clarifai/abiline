@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -109,11 +110,13 @@ func (s *Service) execute(ctx context.Context, id string) error {
 		s.logger.DebugContext(ctx, "execution handed off for publication")
 		return nil
 	}
+	var message string
 	if outcome.merged {
-		outcome.summary = withAgentReport("Pushed the base branch merge.", outcome.summary)
+		message = "Pushed the base branch merge."
 	} else if err == nil && ctx.Err() == nil {
-		outcome.summary = withAgentReport("No repository changes.", outcome.summary)
+		message = "No repository changes."
 	}
+	outcome.summary = outcome.report(message)
 	switch {
 	case errors.Is(err, runner.ErrProcessActive):
 		return err
@@ -139,6 +142,7 @@ func (s *Service) execute(ctx context.Context, id string) error {
 
 type agentOutcome struct {
 	summary            string
+	checkpoint         runner.RepairCheckpoint
 	merged             bool
 	publicationPending bool
 	blockedRestart     string
@@ -190,34 +194,31 @@ func (s *Service) endRun(ctx context.Context, task db.Task, run *activeRun, summ
 	return stopped
 }
 
-func (s *Service) prepareExecution(ctx context.Context, execution db.GetExecutionByIDRow) (db.Task, error) {
+func (s *Service) prepareExecution(ctx context.Context, execution db.GetExecutionByIDRow) (runner.WorkspaceState, db.Task, error) {
 	s.logger.DebugContext(ctx, "preparing workspace", "repository", execution.SourceRepository)
-	created, task, err := s.prepare(ctx, execution.TaskID)
+	state, task, err := s.prepare(ctx, execution.TaskID)
 	if errors.Is(err, errLinkedPullClosed) && canReplaceClosedReview(task, execution.TargetType) {
 		if err := s.replaceClosedIssueBranch(ctx, task); err != nil {
-			return task, err
+			return state, task, err
 		}
-		created, task, err = s.prepare(ctx, execution.TaskID)
+		state, task, err = s.prepare(ctx, execution.TaskID)
 	}
 	if err != nil {
 		s.logError(ctx, "workspace preparation failed", err)
-		return task, safePhaseError(err, errWorkspace)
+		return state, task, safePhaseError(err, errWorkspace)
 	}
 	if execution.TargetType == targetPull && (task.SourceRepository != execution.TargetRepository || task.PullNumber.Int64 != execution.TargetNumber) {
-		return task, errConflict
+		return state, task, errConflict
 	}
 	head, err := s.verifyTaskTarget(ctx, task)
 	if err != nil {
-		return task, err
+		return state, task, err
 	}
 	if err := s.verifyExecutionReview(ctx, execution, head); err != nil {
-		return task, err
+		return state, task, err
 	}
-	if created && hasUnlinkedBranch(task) {
-		return task, nil
-	}
-	err = s.syncWorkspace(ctx, &task, head)
-	return task, err
+	err = s.syncWorkspace(ctx, &task, head, &state, canRepairBranch(task, execution.EventType, execution.MergeBase))
+	return state, task, err
 }
 
 func (s *Service) verifyExecutionReview(ctx context.Context, execution db.GetExecutionByIDRow, head string) error {
@@ -255,14 +256,19 @@ func (s *Service) mergeTaskBase(ctx context.Context, task *db.Task, execution db
 }
 
 func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByIDRow) (outcome agentOutcome, err error) {
-	task, err := s.prepareExecution(ctx, execution)
+	state, task, err := s.prepareExecution(ctx, execution)
 	if err != nil {
 		return outcome, err
+	}
+	mergeBase := execution.MergeBase && task.PublishedSha != ""
+	if mergeBase && state.Unpublished() {
+		return outcome, errMergeUnpublished
 	}
 	space := s.workspace(task)
 	s.logger.DebugContext(ctx, "workspace ready", "branch", task.Branch, "expected_sha", task.ExpectedSha, "session_id", task.SessionID)
 	s.logger.DebugContext(ctx, "preparing agent prompt and environment", "target_type", execution.TargetType)
-	prompt, err := s.renderPrompt(execution)
+	canRepair := canRepairBranch(task, execution.EventType, execution.MergeBase)
+	prompt, err := s.prepareAgentPrompt(ctx, execution, task, state, canRepair)
 	if err != nil {
 		return outcome, err
 	}
@@ -270,7 +276,7 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 	if err != nil {
 		return outcome, err
 	}
-	if execution.MergeBase && task.PublishedSha != "" {
+	if mergeBase {
 		outcome.merged, err = s.mergeTaskBase(ctx, &task, execution)
 		if err != nil && outcome.merged {
 			s.logError(ctx, "cannot synchronize published merge", err)
@@ -282,62 +288,96 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 		}
 		space = s.workspace(task)
 	}
-	if err := s.hook(ctx, space, "before_run", s.cfg.Hooks.BeforeRun, env.hooks); err != nil {
+	session := agentSession{
+		executionID: execution.ID,
+		task:        task,
+		space:       space,
+		prompt:      prompt,
+		env:         env,
+		canRepair:   canRepair,
+	}
+	if err := s.runAgent(ctx, session, &state, &outcome); err != nil {
 		return outcome, err
 	}
-	model := s.cfg.Agent.modelForEffort(task.Effort)
-	run, err := s.startRun(ctx, task.ID, execution.ID)
-	if err != nil {
-		return outcome, err
-	}
-	s.logger.DebugContext(ctx, "starting OpenCode", "session_id", task.SessionID, "model", model, "timeout_seconds", s.cfg.Agent.TimeoutSeconds)
-	summary, err := space.RunOpenCode(run.ctx, s.cfg.Agent.OpenCodeCommand, model, task.SessionID, prompt, env.agent)
-	stopped := s.endRun(ctx, task, run, summary, err)
-	if errors.Is(err, runner.ErrProcessActive) {
-		return outcome, err
-	}
-	if ctx.Err() != nil {
-		return outcome, ctx.Err()
-	}
-	if stopped {
-		if err := space.ShelveChanges(ctx, execution.ID); err != nil {
-			s.logError(ctx, "could not preserve interrupted workspace", err)
-			outcome.blockedRestart = run.replacementID
-			return outcome, safePhaseError(err, errUnpublishedWorkspace)
+	if state.Incoming != "" {
+		if err := s.completeBranchRepair(ctx, &space, state.Incoming); err != nil {
+			return outcome, err
 		}
-		return outcome, errConflict
 	}
-	secrets := s.secretValues(env.agent)
-	outcome.summary = strings.TrimSpace(redactValues(summary, secrets))
-	if hookErr := s.hook(ctx, space, "after_run", s.cfg.Hooks.AfterRun, env.hooks); hookErr != nil {
-		return outcome, hookErr
-	}
-	if err != nil {
-		if errors.Is(err, runner.ErrAgentLimit) {
-			return outcome, runner.ErrAgentLimit
-		}
-		return outcome, safePhaseError(err, runner.ErrAgentFailed)
-	}
-	outcome.publicationPending, err = s.preparePublication(ctx, execution, space, env, outcome.summary)
+	outcome.publicationPending, err = s.preparePublication(ctx, execution, space, state, env, outcome)
 	return outcome, err
 }
 
-func (s *Service) preparePublication(ctx context.Context, execution db.GetExecutionByIDRow, space runner.Workspace,
-	env executionEnvironment, summary string) (bool, error) {
-	changed, err := space.HasChanges(ctx)
+type agentSession struct {
+	executionID string
+	task        db.Task
+	space       runner.Workspace
+	prompt      string
+	env         executionEnvironment
+	canRepair   bool
+}
+
+func (s *Service) runAgent(ctx context.Context, session agentSession, state *runner.WorkspaceState, outcome *agentOutcome) error {
+	task, space, env := session.task, session.space, session.env
+	if err := s.hook(ctx, space, "before_run", s.cfg.Hooks.BeforeRun, env.hooks); err != nil {
+		return err
+	}
+	if state.Incoming != "" {
+		checkpoint, err := space.CheckpointRepair(ctx, session.executionID)
+		if err != nil {
+			s.logError(ctx, "cannot save workspace before branch repair", err)
+			return safePhaseError(err, errRepairCheckpoint)
+		}
+		outcome.checkpoint = checkpoint
+	}
+	model := s.cfg.Agent.modelForEffort(task.Effort)
+	run, err := s.startRun(ctx, task.ID, session.executionID)
 	if err != nil {
-		s.logError(ctx, "workspace verification failed", err)
-		return false, safePhaseError(err, errWorkspace)
+		return err
 	}
-	s.logger.DebugContext(ctx, "workspace checked for changes", "changed", changed)
-	if !changed {
-		return false, nil
+	s.logger.DebugContext(ctx, "starting OpenCode", "session_id", task.SessionID, "model", model, "timeout_seconds", s.cfg.Agent.TimeoutSeconds)
+	runTurn := func(prompt string) (string, error) {
+		return space.RunOpenCode(run.ctx, s.cfg.Agent.OpenCodeCommand, model, task.SessionID, prompt, env.agent)
 	}
-	if err := s.hook(ctx, space, "before_publish", s.cfg.Hooks.BeforePublish, env.hooks); err != nil {
-		return false, err
+	summary, err := runTurn(session.prompt)
+	if err == nil && session.canRepair && state.Incoming == "" {
+		outcome.checkpoint, err = s.prepareConcurrentRepair(ctx, task, run, state)
+		if err == nil && state.Incoming != "" {
+			s.logger.InfoContext(ctx, "asking OpenCode to reconcile a concurrent push", "incoming_sha", state.Incoming)
+			summary, err = runTurn(repairPrompt(state.Baseline, state.Incoming))
+		}
 	}
-	secrets := s.secretValues(env.agent, s.cfg.Environment.PublishableNames...)
-	return s.stagePublication(ctx, execution, space, secrets, summary)
+	stopped := s.endRun(ctx, task, run, summary, err)
+	if errors.Is(err, runner.ErrProcessActive) {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if stopped {
+		outcome.blockedRestart, err = s.shelveStoppedRun(ctx, space, run)
+		return err
+	}
+	secrets := secretValues(env.secrets, env.hooks)
+	outcome.summary = strings.TrimSpace(redactValues(summary, secrets))
+	if hookErr := s.hook(ctx, space, "after_run", s.cfg.Hooks.AfterRun, env.hooks); hookErr != nil {
+		return hookErr
+	}
+	if errors.Is(err, runner.ErrAgentLimit) {
+		return runner.ErrAgentLimit
+	}
+	return safePhaseError(err, runner.ErrAgentFailed)
+}
+
+func (s *Service) shelveStoppedRun(ctx context.Context, space runner.Workspace, run *activeRun) (blockedRestart string, err error) {
+	if err := space.ShelveChanges(ctx, run.executionID); err != nil {
+		s.logError(ctx, "could not preserve interrupted workspace", err)
+		return run.replacementID, safePhaseError(err, errUnpublishedWorkspace)
+	}
+	if err := s.clearCheckoutHold(ctx, space.TaskID); err != nil {
+		return "", err
+	}
+	return "", errConflict
 }
 
 func (s *Service) checkExecutionUpdate(ctx context.Context, step string, rows int64, err error) error {
@@ -352,37 +392,6 @@ func (s *Service) checkExecutionUpdate(ctx context.Context, step string, rows in
 	return nil
 }
 
-func (s *Service) executionInput(execution db.GetExecutionByIDRow) (string, string, error) {
-	message, err := s.cipher.Open("executions", execution.ID, "message", execution.Message)
-	if err != nil {
-		return "", "", errTaskData
-	}
-	contextText, err := s.cipher.Open("executions", execution.ID, "context", execution.Context)
-	if err != nil {
-		return "", "", errTaskData
-	}
-	return message, contextText, nil
-}
-
-func (s *Service) renderPrompt(execution db.GetExecutionByIDRow) (string, error) {
-	message, contextText, err := s.executionInput(execution)
-	if err != nil {
-		return "", err
-	}
-	tmpl, promptErr := s.cfg.IssueTemplate, errIssuePrompt
-	if execution.TargetType == targetPull {
-		tmpl, promptErr = s.cfg.PRTemplate, errPRPrompt
-	}
-	var prompt strings.Builder
-	if err := tmpl.Execute(&prompt, struct{ UserRequest, TaskContext string }{
-		UserRequest: message,
-		TaskContext: contextText,
-	}); err != nil {
-		return "", promptErr
-	}
-	return prompt.String(), nil
-}
-
 func (s *Service) passthroughEnvironment() map[string]string {
 	passthrough := s.cfg.Agent.PassthroughEnvironment
 	environment := make(map[string]string, len(passthrough))
@@ -395,8 +404,9 @@ func (s *Service) passthroughEnvironment() map[string]string {
 }
 
 type executionEnvironment struct {
-	hooks map[string]string
-	agent map[string]string
+	hooks   map[string]string
+	agent   map[string]string
+	secrets []string
 }
 
 func (s *Service) prepareExecutionEnvironment(ctx context.Context, space runner.Workspace, task db.Task) (executionEnvironment, error) {
@@ -405,11 +415,53 @@ func (s *Service) prepareExecutionEnvironment(ctx context.Context, space runner.
 		return executionEnvironment{}, err
 	}
 	agent := s.passthroughEnvironment()
+	secrets, err := s.rememberWorkspaceSecrets(ctx, task, agent)
+	if err != nil {
+		return executionEnvironment{}, err
+	}
 	maps.Copy(agent, hooks)
 	return executionEnvironment{
-		hooks: hooks,
-		agent: agent,
+		hooks:   hooks,
+		agent:   agent,
+		secrets: secrets,
 	}, nil
+}
+
+// Only service values can rotate during a workspace's lifetime. Tag setup is stored separately.
+func (s *Service) rememberWorkspaceSecrets(ctx context.Context, task db.Task, passthrough map[string]string) ([]string, error) {
+	values := s.serviceSecrets(passthrough)
+	var saved string
+	if task.WorkspaceSecrets != nil {
+		var err error
+		saved, err = s.cipher.Open("tasks", task.ID, "workspace_secrets", task.WorkspaceSecrets)
+		if err != nil {
+			return nil, errTaskData
+		}
+		values = append(values, strings.Split(saved, "\x00")...)
+	}
+
+	// Environment values cannot contain NUL. Keep the database key out of its own ciphertext.
+	key := os.Getenv("TASK_ENCRYPTION_KEY")
+	trimmedKey := strings.TrimSpace(key)
+	values = slices.DeleteFunc(values, func(value string) bool {
+		return value == "" || value == key || value == trimmedKey
+	})
+	slices.Sort(values)
+	values = slices.Compact(values)
+	current := strings.Join(values, "\x00")
+	if current == saved {
+		return values, nil
+	}
+
+	err := s.store.SaveWorkspaceSecrets(ctx, db.SaveWorkspaceSecretsParams{
+		ID:               task.ID,
+		WorkspaceSecrets: s.cipher.Seal("tasks", task.ID, "workspace_secrets", current),
+	})
+	if err != nil {
+		s.logError(ctx, "cannot save workspace secret checks", err)
+		return nil, errExecutionState
+	}
+	return values, nil
 }
 
 func (s *Service) prepareTaskEnvironment(ctx context.Context, space runner.Workspace, task db.Task) (map[string]string, error) {
@@ -495,10 +547,12 @@ func (s *Service) hook(ctx context.Context, space runner.Workspace, phase, path 
 	} else {
 		s.logger.DebugContext(ctx, "workspace hook completed", "hook", phase)
 	}
-	if errors.Is(err, runner.ErrProcessActive) {
+	switch {
+	case errors.Is(err, runner.ErrProcessActive):
 		return runner.ErrProcessActive
-	}
-	if errors.Is(err, runner.ErrHookChanges) {
+	case errors.Is(err, runner.ErrHookSnapshot):
+		err = runner.ErrHookSnapshot
+	case errors.Is(err, runner.ErrHookChanges):
 		return runner.ErrHookChanges
 	}
 	record, stop := recordContext(ctx)
@@ -559,24 +613,28 @@ var (
 	errExecutionState           = errors.New("Execution state could not be updated.")
 	errTagSetup                 = errors.New("Task tag setup failed.")
 	errMergeBase                = errors.New("Could not merge the base branch. Check the branch and repository access.")
+	errMergeUnpublished         = errors.New("The workspace has unpublished changes. Retry without `abi-merge: true` to finish and publish them before merging.")
 	errInitializationUnresolved = errors.New("Task initialization did not complete previously.")
 	errHookUnresolved           = errors.New("A previous hook left workspace changes that require reconciliation.")
+	errCheckoutHold             = errors.New("This workspace requires reconciliation. Ask the server operator to save local work and restore the recorded checkout before retrying.")
 	errUnpublishedWorkspace     = runner.ErrUnpublishedWorkspace
 )
 
 func safePhaseError(cause, summary error) error {
-	if cause == nil || errors.Is(cause, runner.ErrProcessActive) || errors.Is(cause, errConflict) ||
-		errors.Is(cause, errHookUnresolved) ||
-		errors.Is(cause, runner.ErrConflictingIndex) {
-		return cause
+	if cause == nil {
+		return nil
 	}
-	for _, safe := range []error{errUnpublishedWorkspace, runner.ErrSubmoduleRemoval, runner.ErrDirtySubmodule,
-		runner.ErrUnexpectedDirectory, runner.ErrPinConfig,
+	for _, safe := range []error{runner.ErrProcessActive, errConflict, errHookUnresolved, errCheckoutHold,
+		runner.ErrGitOutputLimit, errUnpublishedWorkspace, runner.ErrConflictingIndex, runner.ErrUnexpectedDirectory,
+		runner.ErrSubmoduleRemoval, runner.ErrDirtySubmodule, runner.ErrPinConfig,
 		runner.ErrPinUnavailable, runner.ErrSubmodules, runner.ErrMergeConflict,
 		runner.ErrBranchTaken, runner.ErrBranchReplaced} {
 		if errors.Is(cause, safe) {
 			return safe
 		}
+	}
+	if reason, ok := errors.AsType[*runner.PublicationError](cause); ok {
+		return reason
 	}
 	return summary
 }
@@ -614,6 +672,28 @@ func (s *Service) replaceClosedIssueBranch(ctx context.Context, task db.Task) er
 	return s.checkExecutionUpdate(ctx, "replace closed issue branch", rows, err)
 }
 
+func (s *Service) checkCheckoutHold(ctx context.Context, task *db.Task, changed bool) error {
+	if !task.RequireCleanCheckout {
+		return nil
+	}
+	if changed {
+		return errCheckoutHold
+	}
+	if err := s.clearCheckoutHold(ctx, task.ID); err != nil {
+		return err
+	}
+	task.RequireCleanCheckout = false
+	return nil
+}
+
+func (s *Service) clearCheckoutHold(ctx context.Context, id string) error {
+	if err := s.store.SetRequireCleanCheckout(ctx, db.SetRequireCleanCheckoutParams{ID: id}); err != nil {
+		s.logError(ctx, "cannot clear workspace reconciliation hold", err)
+		return errExecutionState
+	}
+	return nil
+}
+
 func (s *Service) loadWorkspaceTask(ctx context.Context, id string) (db.Task, error) {
 	task, err := s.loadOpenTask(ctx, id)
 	if err != nil {
@@ -636,10 +716,10 @@ func (s *Service) loadWorkspaceTask(ctx context.Context, id string) (db.Task, er
 	return task, nil
 }
 
-func (s *Service) prepare(ctx context.Context, id string) (created bool, task db.Task, err error) {
-	task, err = s.loadWorkspaceTask(ctx, id)
+func (s *Service) prepare(ctx context.Context, id string) (runner.WorkspaceState, db.Task, error) {
+	task, err := s.loadWorkspaceTask(ctx, id)
 	if err != nil {
-		return false, task, err
+		return runner.WorkspaceState{}, task, err
 	}
 	if task.Branch == "" {
 		task.Branch = "agent/" + task.ID
@@ -650,16 +730,21 @@ func (s *Service) prepare(ctx context.Context, id string) (created bool, task db
 
 	space := s.workspace(task)
 	s.logger.DebugContext(ctx, "checking existing workspace", "branch", task.Branch, "expected_sha", task.ExpectedSha)
-	head, err := space.ReuseHead(ctx)
-	if err != nil || head == task.ExpectedSha {
-		return false, task, err
+	state, err := space.Resume(ctx)
+	if err != nil {
+		return state, task, err
 	}
-	s.logger.InfoContext(ctx, "recovering synchronized workspace", "published_sha", task.PublishedSha, "actual_sha", head)
-	err = s.completeSync(ctx, &task, head)
-	return false, task, err
+	if err := s.checkCheckoutHold(ctx, &task, state.Unpublished()); err != nil {
+		return state, task, err
+	}
+	if state.Baseline != task.ExpectedSha {
+		s.logger.InfoContext(ctx, "recovering synchronized workspace", "published_sha", task.PublishedSha, "actual_sha", state.Baseline)
+		err = s.completeSync(ctx, &task, state.Baseline)
+	}
+	return state, task, err
 }
 
-func (s *Service) createWorkspace(ctx context.Context, task db.Task) (bool, db.Task, error) {
+func (s *Service) createWorkspace(ctx context.Context, task db.Task) (runner.WorkspaceState, db.Task, error) {
 	space := s.workspace(task)
 	unlinked := hasUnlinkedBranch(task)
 	var head string
@@ -670,7 +755,7 @@ func (s *Service) createWorkspace(ctx context.Context, task db.Task) (bool, db.T
 		head, err = s.currentTaskHead(ctx, task)
 	}
 	if err != nil {
-		return false, task, err
+		return runner.WorkspaceState{}, task, err
 	}
 
 	refresh := head != "" && head != task.PublishedSha
@@ -685,13 +770,13 @@ func (s *Service) createWorkspace(ctx context.Context, task db.Task) (bool, db.T
 	if !unlinked {
 		space.Expected, err = s.verifiedWorkspaceHead(ctx, task.SourceRepository, space.BaseBranch, space.Expected)
 		if err != nil {
-			return false, task, err
+			return runner.WorkspaceState{}, task, err
 		}
 	}
 	s.logger.DebugContext(ctx, "creating workspace", "fetch_branch", space.BaseBranch, "branch", task.Branch)
 	sha, err := space.Create(ctx, s.cfg.GitToken)
 	if err != nil {
-		return false, task, err
+		return runner.WorkspaceState{}, task, err
 	}
 	task.ExpectedSha = sha
 	task.SessionID = "ses_" + strings.ReplaceAll(uuid.NewString(), "-", "")
@@ -712,7 +797,10 @@ func (s *Service) createWorkspace(ctx context.Context, task db.Task) (bool, db.T
 			ExpectedSha: task.ExpectedSha,
 		})
 	})
-	return true, task, err
+	return runner.WorkspaceState{
+		Created:  true,
+		Baseline: sha,
+	}, task, err
 }
 
 func (s *Service) workspace(task db.Task) runner.Workspace {

@@ -123,4 +123,6 @@ type Task struct {
 	TagCleanup               bool
 	Effort                   string
 	WorkspaceCleanup         bool
+	WorkspaceSecrets         []byte
+	RequireCleanCheckout     bool
 }

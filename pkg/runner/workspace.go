@@ -18,6 +18,7 @@ import (
 var (
 	ErrWorkspaceIdentity    = errors.New("workspace identity changed")
 	ErrUnpublishedWorkspace = errors.New("The workspace has unpublished changes that require reconciliation.")
+	ErrGitOutputLimit       = errors.New("Git output exceeded 1 MiB. Check for generated files or unusually large lists of changes before retrying.")
 	errDirtyWorkspace       = errors.New("interrupted workspace is still dirty")
 	errGitCommand           = errors.New("Git command failed")
 	shaPattern              = regexp.MustCompile(`^[0-9a-f]{40}$`)
@@ -198,13 +199,23 @@ func (w Workspace) HasChanges(ctx context.Context) (bool, error) {
 }
 
 func (w Workspace) hasFileChanges(ctx context.Context) (bool, error) {
+	changed, untracked, err := w.fileChanges(ctx)
+	return changed != 0 || untracked != 0, err
+}
+
+func (w Workspace) fileChanges(ctx context.Context) (changed, untracked int, err error) {
 	files, err := w.status(ctx, "--untracked-files=normal", "--ignore-submodules=none")
 	for _, line := range files {
-		if line != "" && !untrackedScratch(line) {
-			return true, nil
+		switch {
+		case line == "" || untrackedScratch(line):
+			continue
+		case strings.HasPrefix(line, "?? "):
+			untracked++
+		default:
+			changed++
 		}
 	}
-	return false, err
+	return changed, untracked, err
 }
 
 // ShelveChanges keeps interrupted work local and restores the head expected by the next execution.
@@ -351,7 +362,7 @@ func gitOutput(ctx context.Context, cmd *exec.Cmd, operation string) (string, er
 	cmd.Stdout = output
 	err := cmd.Run()
 	if output.truncated {
-		return "", errors.Join(fmt.Errorf("%w: %s output exceeded limit", errGitCommand, operation), verifyInactive(ctx, cmd))
+		return "", errors.Join(fmt.Errorf("%w: %s: %w", errGitCommand, operation, ErrGitOutputLimit), verifyInactive(ctx, cmd))
 	}
 	if err := verifyInactive(ctx, cmd); err != nil {
 		return "", err

@@ -61,7 +61,7 @@ func TestIntegrationRestartQueuedReturnUsesDefaultBranch(t *testing.T) {
 
 func TestIntegrationRestartRejectsSamePullNumberInOldRepository(t *testing.T) {
 	s, draft := publishedDraftFixture(t)
-	_, err := s.prepareExecution(t.Context(), db.GetExecutionByIDRow{
+	_, _, err := s.prepareExecution(t.Context(), db.GetExecutionByIDRow{
 		TaskID:           draft.Load().ID,
 		TargetType:       targetPull,
 		TargetRepository: "owner/old",

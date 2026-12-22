@@ -244,7 +244,7 @@ func TestIntegrationManualPublishGuards(t *testing.T) {
 		t.Fatalf("timeout should identify the pending execution: %v", err)
 	}
 	executeNext(t, s, "failed")
-	if _, err := s.waitPublication(ctx, execution); err == nil || !strings.Contains(err.Error(), runner.ErrUnsafeChanges.Error()) {
+	if _, err := s.waitPublication(ctx, execution); err == nil || !strings.Contains(err.Error(), "pending file matches a protected value") {
 		t.Fatalf("expected secret scan failure, got %v", err)
 	}
 	if head, err := space.RemoteHead(ctx, ""); err != nil || head != draft.Load().PublishedSha {

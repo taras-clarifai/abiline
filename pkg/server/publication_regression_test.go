@@ -84,7 +84,8 @@ func TestIntegrationFollowupAfterExternalPush(t *testing.T) {
 			case "fetch race":
 				fixtureGit(t, remote, "branch", "-f", task.Branch, task.PublishedSha)
 			}
-			setAgentScript(t, service, `test "$(cat README)" = external
+			setAgentScript(t, service, `touch .git/ran
+test "$(cat README)" = external
 echo follow-up >> README`)
 			claim, err := service.claim(ctx)
 			if err != nil {
@@ -106,6 +107,15 @@ echo follow-up >> README`)
 				if err != nil || string(data) != want || execution.Status != "failed" ||
 					stored.ExpectedSha != task.PublishedSha || stored.PublishedSha != task.PublishedSha {
 					t.Fatalf("failed sync did not preserve workspace: %q %s %v", data, execution.Status, err)
+				}
+				if _, err := os.Stat(filepath.Join(space.Path, ".git", "ran")); !os.IsNotExist(err) {
+					t.Fatalf("OpenCode ran before synchronization: %v", err)
+				}
+				if mode != "fetch race" {
+					detail := executionFailure(t, service, execution.ID)
+					if !strings.Contains(detail, "remote branch") || !strings.Contains(detail, "unpublished") || !strings.Contains(detail, "retry") {
+						t.Fatalf("missing recovery instructions: %q", detail)
+					}
 				}
 				return
 			}

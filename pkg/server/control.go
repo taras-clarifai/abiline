@@ -210,7 +210,6 @@ func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun
 		switch request.Command {
 		case common.ControlStop:
 			result.applied = run != nil && run.ctx.Err() == nil
-			return nil
 		case common.ControlRestart:
 			if !canRestart {
 				return nil
@@ -219,10 +218,17 @@ func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun
 				return targetErr
 			}
 			replacement, result.applied, err = s.enqueueRestart(ctx, q, task.ID, pinned, request, verified)
-			return err
 		default:
 			return reject(errInvalidRequest, "unsupported task interruption command")
 		}
+		if err != nil || !result.applied || run == nil {
+			return err
+		}
+		// Commit the hold with the control event, before cancellation can interrupt shelving.
+		return q.SetRequireCleanCheckout(ctx, db.SetRequireCleanCheckoutParams{
+			ID:                   task.ID,
+			RequireCleanCheckout: true,
+		})
 	})
 	if err != nil {
 		return result, err

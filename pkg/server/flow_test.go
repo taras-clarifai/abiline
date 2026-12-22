@@ -767,7 +767,7 @@ func TestIntegrationProvisionedCleanup(t *testing.T) {
 		t.Fatalf("environment did not round-trip: %q, %v", got, err)
 	}
 	task, err = store.GetTaskByID(ctx, id)
-	if err != nil || task.Lifecycle != "finalized" || len(task.SetupEnvironment) != 0 {
+	if err != nil || task.Lifecycle != "finalized" || len(task.SetupEnvironment) != 0 || task.WorkspaceSecrets != nil {
 		t.Fatalf("cleanup did not finalize: %q, %v", task.Lifecycle, err)
 	}
 	replayed := post(handler, "/tasks", "key", payload)
@@ -792,11 +792,11 @@ func TestIntegrationPrepareIssueWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	created, task, err := service.prepare(ctx, execution.TaskID)
+	state, task, err := service.prepare(ctx, execution.TaskID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !created || task.ID != id || execution.EventID != "100" || !strings.HasPrefix(task.SessionID, "ses_") {
+	if !state.Created || task.ID != id || execution.EventID != "100" || !strings.HasPrefix(task.SessionID, "ses_") {
 		t.Fatalf("wrong execution or workspace state: %s %s %s", task.ID, execution.EventID, task.SessionID)
 	}
 	workspace := service.workspace(task)
@@ -806,8 +806,8 @@ func TestIntegrationPrepareIssueWorkspace(t *testing.T) {
 	if _, err := service.claim(ctx); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("same task got concurrent work: %v", err)
 	}
-	created, sameTask, err := service.prepare(ctx, execution.TaskID)
-	if err != nil || created || service.workspace(sameTask).Path != workspace.Path || task.SessionID != sameTask.SessionID {
+	state, sameTask, err := service.prepare(ctx, execution.TaskID)
+	if err != nil || state.Created || state.Unpublished() || service.workspace(sameTask).Path != workspace.Path || task.SessionID != sameTask.SessionID {
 		t.Fatalf("worktree or session was not reused: %v", err)
 	}
 	service.cfg.Workspace.GitCommand = []string{"/usr/bin/env", "/bin/false"}

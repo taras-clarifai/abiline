@@ -46,6 +46,28 @@ Post a new comment on the issue or its linked PR or MR to continue with the same
 
 You can also start on an existing PR or MR. Use a writable, unprotected branch in the same repository, other than the default branch. For inline feedback, see [GitHub reviews](github.md#request-changes-in-a-review) or [GitLab discussions](gitlab.md#try-it).
 
+### Continue unfinished work
+
+If a run fails or publication is rejected, post a follow-up such as `@abi Continue from the existing edits and rerun the tests.` OpenCode can continue with staged, unstaged and untracked files and local commits based on the recorded checkout. Abiline provides the baseline commit, a summary of pending changes and the previous failure reason when available.
+
+If publication was blocked, check whether the message refers to pending files or unpublished commits. A later commit that removes a file still sends its earlier contents. For a history problem, try `@abi Fix the publication error in the unpublished commits, preserve the other edits and rerun the tests.`
+
+**A successful run can publish all eligible changes, even if OpenCode makes no new edits.** That includes edits from [SSH sessions](server-installation.md#opencode-session) and existing empty commits, such as a commit to rerun CI. Set aside experiments before leaving the workspace.
+
+### If someone pushes to the same branch
+
+On an open PR or MR, Abiline can reconcile new commits with unpublished work. If the branch advanced before the run, OpenCode gets the new tip alongside the existing edits. If it advanced while OpenCode was working, Abiline can ask OpenCode for one extra turn in the same session, within the original timeout. OpenCode resolves conflicts and reruns relevant checks. Abiline verifies that the task branch includes the new tip before publishing.
+
+When OpenCode merges the verified tip directly into the local branch, Abiline checks the merge against that tip. Files inherited unchanged from the remote branch do not count as local edits. Abiline still checks every outgoing commit, including changes reverted before publication.
+
+Before repair, Abiline saves the local commits, staged and unstaged edits and non-ignored untracked files in a [local checkpoint](server-installation.md#recovery). The result comment includes its `refs/abiline/pre-repair/...` ref and commit ID. If the repair leaves the same file tree as the incoming tip, Abiline checks that the tip already contains the local versions of the changed files. If that check fails, include the checkpoint commit ID in a follow-up request and ask OpenCode to recover the missing edits.
+
+If the check for a concurrent push runs out of time after OpenCode finishes, Abiline proceeds with the normal publication checks. A timeout during the repair turn itself still stops the run.
+
+If the branch moves again or changes during publication, check the result comment. When Abiline saves the commit, post `@abi continue` as your next work request. After a normal branch advance, Abiline gives OpenCode the verified saved commit to reapply where relevant. For a later retry or rewritten history, include the `refs/abiline/unpublished/...` ref from the reply.
+
+Automatic repair applies to ordinary work requests and restarts. GitHub reviews, `abi-merge: true` and manual publication keep their own checks. If unpublished work blocks synchronization after a history rewrite, a submodule pin change or a base update before the first push, ask the server operator to [save the work and restore the checkout](server-installation.md#recovery).
+
 ### Merge the base branch before a run
 
 Put `abi-merge: true` on its own unindented line in an issue or PR/MR work request, a GitHub review or a restart:
@@ -64,7 +86,7 @@ Abiline fetches the current base branch of the code repository and merges it int
 
 The directive applies only to this request. A plain `task-restart` repeats the instructions without requesting another merge. Omit the directive or use `abi-merge: false` to skip it.
 
-The merge stays on the remote branch even if OpenCode fails or you stop the run. Abiline publishes any new edits separately after a successful run. If a failed run leaves edits behind, review them in the workspace and use `abiline publish` to publish them.
+The merge stays on the remote branch even if OpenCode fails or you stop the run. Abiline publishes any new edits separately after a successful run. Merging requires a clean checkout. If a run leaves unpublished work, continue without `abi-merge: true` first.
 
 With submodules enabled, Abiline checks out updated pins before OpenCode runs. On any run, Abiline can commit a changed pin for an existing clean submodule. Publish the referenced commit in the submodule repository first. Abiline checks that it can fetch the pin before publishing the parent repository. Keep `.gitmodules` changes separate from pin updates. Abiline does not push changes inside submodules.
 
@@ -89,6 +111,8 @@ Post a command as a new comment, outside quotes and code blocks. A tab or four l
 | `@abi task-finish` | Stop OpenCode, cancel queued work and clean up local resources. Leave the issue, PR or MR and remote branch in place. |
 
 Both `task-stop` and `task-restart` stop OpenCode if it is running. They cannot interrupt setup, hooks or publication. Restarts join the end of the queue on the same open task. If a newer run starts before the restart is processed, post a fresh command.
+
+When you interrupt a run, Abiline saves local commits and stashes outstanding edits before starting the next request. If that fails, queued requests and manual publication cannot use the interrupted work. Ask the server operator to [restore a clean checkout](server-installation.md#recovery) before retrying.
 
 ### Switch repositories
 

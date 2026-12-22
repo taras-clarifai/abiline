@@ -72,7 +72,8 @@ func (q *Queries) BeginCreateHook(ctx context.Context, id string) (int64, error)
 }
 
 const completeCleanup = `-- name: CompleteCleanup :exec
-UPDATE tasks SET setup_environment = NULL, cleanup_running = 0, cleanup_boot_id = NULL,
+UPDATE tasks SET setup_environment = NULL, workspace_secrets = NULL, require_clean_checkout = 0,
+    cleanup_running = 0, cleanup_boot_id = NULL,
     cleanup_systemd_invocation = '', lifecycle = 'finalized', workspace_cleanup = 0,
     session_id = '', expected_sha = published_sha, after_create_state = 'pending', hook_in_progress = 0
 WHERE id = ? AND lifecycle = 'finalizing' AND cleanup_running = 1
@@ -109,7 +110,7 @@ func (q *Queries) CompleteInitialization(ctx context.Context, arg CompleteInitia
 }
 
 const finalizeIdleTask = `-- name: FinalizeIdleTask :exec
-UPDATE tasks SET lifecycle = 'finalized', setup_environment = NULL
+UPDATE tasks SET lifecycle = 'finalized', setup_environment = NULL, workspace_secrets = NULL, require_clean_checkout = 0
 WHERE tasks.id = ? AND tasks.lifecycle = 'finalizing'
 AND session_id = '' AND cleanup_running = 0
 AND (initialized_at IS NULL OR (NOT workspace_cleanup AND (NOT tag_cleanup OR (tag_setup AND after_create_state = 'pending'))))
@@ -156,7 +157,8 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup,
+       workspace_secrets, require_clean_checkout
 FROM tasks WHERE id = ?
 `
 
@@ -202,6 +204,8 @@ func (q *Queries) GetTaskByID(ctx context.Context, id string) (Task, error) {
 		&i.TagCleanup,
 		&i.Effort,
 		&i.WorkspaceCleanup,
+		&i.WorkspaceSecrets,
+		&i.RequireCleanCheckout,
 	)
 	return i, err
 }
@@ -212,7 +216,8 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup,
+       workspace_secrets, require_clean_checkout
 FROM tasks
 WHERE origin_repository = ? AND origin_type = ? AND origin_number = ?
 `
@@ -265,6 +270,8 @@ func (q *Queries) GetTaskByOrigin(ctx context.Context, arg GetTaskByOriginParams
 		&i.TagCleanup,
 		&i.Effort,
 		&i.WorkspaceCleanup,
+		&i.WorkspaceSecrets,
+		&i.RequireCleanCheckout,
 	)
 	return i, err
 }
@@ -275,7 +282,8 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup,
+       workspace_secrets, require_clean_checkout
 FROM tasks WHERE source_repository = ? AND pull_number = ?
 `
 
@@ -326,6 +334,8 @@ func (q *Queries) GetTaskByPull(ctx context.Context, arg GetTaskByPullParams) (T
 		&i.TagCleanup,
 		&i.Effort,
 		&i.WorkspaceCleanup,
+		&i.WorkspaceSecrets,
+		&i.RequireCleanCheckout,
 	)
 	return i, err
 }
@@ -842,6 +852,20 @@ func (q *Queries) SaveTagEnvironment(ctx context.Context, arg SaveTagEnvironment
 	return err
 }
 
+const saveWorkspaceSecrets = `-- name: SaveWorkspaceSecrets :exec
+UPDATE tasks SET workspace_secrets = ? WHERE id = ?
+`
+
+type SaveWorkspaceSecretsParams struct {
+	WorkspaceSecrets []byte
+	ID               string
+}
+
+func (q *Queries) SaveWorkspaceSecrets(ctx context.Context, arg SaveWorkspaceSecretsParams) error {
+	_, err := q.db.ExecContext(ctx, saveWorkspaceSecrets, arg.WorkspaceSecrets, arg.ID)
+	return err
+}
+
 const setHookInProgress = `-- name: SetHookInProgress :exec
 UPDATE tasks SET hook_in_progress = ? WHERE id = ?
 `
@@ -853,5 +877,19 @@ type SetHookInProgressParams struct {
 
 func (q *Queries) SetHookInProgress(ctx context.Context, arg SetHookInProgressParams) error {
 	_, err := q.db.ExecContext(ctx, setHookInProgress, arg.HookInProgress, arg.ID)
+	return err
+}
+
+const setRequireCleanCheckout = `-- name: SetRequireCleanCheckout :exec
+UPDATE tasks SET require_clean_checkout = ? WHERE id = ?
+`
+
+type SetRequireCleanCheckoutParams struct {
+	RequireCleanCheckout bool
+	ID                   string
+}
+
+func (q *Queries) SetRequireCleanCheckout(ctx context.Context, arg SetRequireCleanCheckoutParams) error {
+	_, err := q.db.ExecContext(ctx, setRequireCleanCheckout, arg.RequireCleanCheckout, arg.ID)
 	return err
 }

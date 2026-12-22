@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
 
-const syncRef = "refs/abiline/sync"
+const (
+	syncRef     = "refs/abiline/sync"
+	IncomingRef = "refs/abiline/incoming"
+)
 
 var (
 	ErrBranchTaken    = errors.New("The issue branch already exists without a confirmed push from this task. Ask a maintainer to check branch ownership before retrying.")
@@ -49,37 +53,98 @@ func (w Workspace) PendingBaseUpdate(ctx context.Context, pat string) (string, e
 	return head, nil
 }
 
+type WorkspaceState struct {
+	Created        bool
+	Baseline       string
+	Incoming       string
+	LocalCommits   int
+	ChangedPaths   int
+	UntrackedPaths int
+}
+
+func (state WorkspaceState) Unpublished() bool {
+	return state.LocalCommits != 0 || state.ChangedPaths != 0 || state.UntrackedPaths != 0
+}
+
 // ReuseHead accepts only the recorded checkout or a clean checkout pinned by controller Git before a sync.
 func (w Workspace) ReuseHead(ctx context.Context) (string, error) {
-	head, err := w.identityHead(ctx)
+	state, err := w.Resume(ctx)
 	if err != nil {
 		return "", err
 	}
-	var target string
+	if state.Unpublished() {
+		return "", ErrUnpublishedWorkspace
+	}
+	return state.Baseline, nil
+}
+
+// Resume never advances the baseline to an unpublished local commit.
+func (w Workspace) Resume(ctx context.Context) (WorkspaceState, error) {
+	state := WorkspaceState{Baseline: w.Expected}
 	if w.Published == "" || w.Expected == w.Published {
-		target, err = w.bareGit(ctx, "for-each-ref", "--format=%(objectname)", syncRef)
+		target, err := w.bareGit(ctx, "for-each-ref", "--format=%(objectname)", syncRef)
 		if err != nil {
-			return "", err
+			return state, err
+		}
+		if target != "" {
+			return w.resumeSync(ctx, target)
 		}
 	}
+
+	var err error
+	state.LocalCommits, err = w.localCommitCount(ctx)
+	if err != nil {
+		return state, err
+	}
+	state.ChangedPaths, state.UntrackedPaths, err = w.fileChanges(ctx)
+	if err != nil {
+		return state, err
+	}
+	return state, w.verifySubmodules(ctx)
+}
+
+func (w Workspace) localCommitCount(ctx context.Context) (int, error) {
+	head, err := w.verifiedHead(ctx)
+	if err != nil || head == w.Expected {
+		return 0, err
+	}
+	output, err := w.localGit(ctx, "rev-list", "--count", w.Expected+".."+head)
+	if err != nil {
+		return 0, err
+	}
+	count, err := strconv.Atoi(output)
+	if err != nil || count < 1 {
+		return count, ErrWorkspaceIdentity
+	}
+	return count, nil
+}
+
+// Only a clean checkout can complete an interrupted synchronization, including a rebase.
+func (w Workspace) resumeSync(ctx context.Context, target string) (WorkspaceState, error) {
+	state := WorkspaceState{Baseline: w.Expected}
+	head, err := w.identityHead(ctx)
+	if err != nil {
+		return state, err
+	}
 	if head != w.Expected && head != target {
-		return "", ErrUnpublishedWorkspace
+		return state, ErrUnpublishedWorkspace
 	}
 	changed, err := w.hasFileChanges(ctx)
 	if err != nil {
-		return "", err
+		return state, err
 	}
 	if changed {
-		return "", ErrUnpublishedWorkspace
+		return state, ErrUnpublishedWorkspace
 	}
 	if err := w.verifySubmodules(ctx); err != nil {
-		return "", err
+		return state, err
 	}
 	// A crash before checkout or after the SQLite update only leaves a stale intent.
-	if target != "" && head == w.Expected {
-		return head, w.ClearSync(ctx, target)
+	if head == w.Expected {
+		return state, w.ClearSync(ctx, target)
 	}
-	return head, nil
+	state.Baseline = head
+	return state, nil
 }
 
 func (w Workspace) ClearSync(ctx context.Context, target string) error {
@@ -93,11 +158,21 @@ func (w Workspace) ClearSync(ctx context.Context, target string) error {
 	return err
 }
 
-// sameTree reports whether two commits produce identical file trees, which means the
-// only difference between them is metadata such as an empty commit. A tree-unchanged
-// expected_sha that diverges from published_sha carries no unpublished content, so
-// synchronization can safely proceed past such a benign divergence and let the next
-// recorded head re-anchor both columns.
+// An empty commit can advance the recorded checkout without changing the published tree.
+func (w Workspace) verifyPublishedTree(ctx context.Context) error {
+	if w.Published == "" || w.Expected == w.Published {
+		return nil
+	}
+	same, err := w.sameTree(ctx, w.Expected, w.Published)
+	if err != nil {
+		return err
+	}
+	if !same {
+		return ErrUnpublishedWorkspace
+	}
+	return nil
+}
+
 func (w Workspace) sameTree(ctx context.Context, a, b string) (bool, error) {
 	treeA, err := w.bareGit(ctx, "rev-parse", a+"^{tree}")
 	if err != nil {
@@ -114,6 +189,41 @@ type SyncTarget struct {
 	Branch          string
 	SHA             string
 	FastForwardOnly bool
+}
+
+// OfferHead imports a verified advance without moving HEAD, changing the index or recording a checkout intent.
+func (w Workspace) OfferHead(ctx context.Context, pat, head string) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if err := w.VerifySyncTarget(ctx, pat, SyncTarget{
+		Branch:          w.Branch,
+		SHA:             head,
+		FastForwardOnly: true,
+	}); err != nil {
+		return err
+	}
+	if w.Submodules {
+		changed, err := w.pinChanges(ctx, w.Expected, head, false)
+		if err != nil || changed {
+			return errors.Join(ErrSubmodules, err)
+		}
+	}
+	if err := w.importHead(ctx, w.Repository, ".", head+"\n^"+w.Expected); err != nil {
+		return err
+	}
+	_, err := w.localGit(ctx, "update-ref", "--no-deref", IncomingRef, head)
+	return err
+}
+
+func (w Workspace) VerifyRepair(ctx context.Context) error {
+	if err := w.Verify(ctx); err != nil {
+		return err
+	}
+	unmerged, err := w.localGit(ctx, "ls-files", "--unmerged", "-z")
+	if err != nil || unmerged != "" {
+		return errors.Join(ErrWorkspaceIdentity, err)
+	}
+	return nil
 }
 
 // SyncHead imports a verified branch tip without giving workspace Git the PAT or access to controller Git.
@@ -163,14 +273,8 @@ func (w Workspace) VerifySyncTarget(ctx context.Context, pat string, target Sync
 	if target.Branch == "" || !shaPattern.MatchString(target.SHA) || !shaPattern.MatchString(w.Expected) {
 		return ErrWorkspaceIdentity
 	}
-	if w.Published != "" && w.Published != w.Expected {
-		same, err := w.sameTree(ctx, w.Expected, w.Published)
-		if err != nil {
-			return err
-		}
-		if !same {
-			return ErrUnpublishedWorkspace
-		}
+	if err := w.verifyPublishedTree(ctx); err != nil {
+		return err
 	}
 	if _, err := w.fetchHead(ctx, pat, target.Branch, target.SHA); err != nil {
 		return err
@@ -184,12 +288,11 @@ func (w Workspace) VerifySyncTarget(ctx context.Context, pat string, target Sync
 }
 
 func (w Workspace) fetchHead(ctx context.Context, pat, branch, expected string) (string, error) {
-	const incoming = "refs/abiline/incoming"
 	if _, err := controllerGit(ctx, w.Repository, w.auth(pat), "fetch", "--no-tags", "--no-recurse-submodules",
-		w.Remote, "+refs/heads/"+branch+":"+incoming); err != nil {
+		w.Remote, "+refs/heads/"+branch+":"+IncomingRef); err != nil {
 		return "", errors.Join(ErrRemoteChanged, err)
 	}
-	head, err := w.bareGit(ctx, "rev-parse", "--verify", incoming+"^{commit}")
+	head, err := w.bareGit(ctx, "rev-parse", "--verify", IncomingRef+"^{commit}")
 	if err != nil || !shaPattern.MatchString(head) || expected != "" && head != expected {
 		return "", errors.Join(ErrRemoteChanged, err)
 	}

@@ -200,7 +200,7 @@ printf '{"type":"text","sessionID":"%s","part":{"text":"Configuration:\\n%s"}}\n
 		t.Fatalf("pending comments: %d, %v", len(pending), err)
 	}
 	text, err := service.resultText(pending[0])
-	if err != nil || strings.Contains(text, "synthetic-fixture") || !strings.Contains(text, "publication blocked") {
+	if err != nil || strings.Contains(text, "synthetic-fixture") || !strings.Contains(text, "pending file contains a literal npm credential") {
 		t.Fatalf("failure comment leaked a credential or lost the error: %v", err)
 	}
 }

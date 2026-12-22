@@ -166,7 +166,7 @@ Expect `204`. To test a full task and [restart recovery](testing.md#check-failur
 
 If the server rejects a request, `abi-cli` prints the reason in the Actions log alongside the HTTP status and request ID. Check the HTTP status: `400` invalid input, `401` invalid key, `403` denied author or tag, `404` unknown target or event, `409` conflicting task, stale review, protected branch or full queue. Once the server accepts a request, check the issue or PR for the execution result.
 
-If someone pushes while Abiline is working, Abiline stops publication and reports the saved commit's local ref in the thread. It never force-pushes or merges the changes automatically. To retry, post a new work comment using the exact ref from the reply, for example:
+If someone pushes to the PR branch while Abiline is working, OpenCode can [reconcile the changes](tasks.md#if-someone-pushes-to-the-same-branch) once before publication. Abiline never force-pushes. If the reply reports a saved commit and suggests `@abi continue`, post that as your next work comment. To retry a specific saved commit, use the exact ref from the reply, for example:
 
 > @abi Review refs/abiline/unpublished/exec_... against the latest branch. Reapply the changes that are still needed and run the tests.
 

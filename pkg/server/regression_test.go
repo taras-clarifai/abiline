@@ -69,37 +69,270 @@ func TestIntegrationExpiredExecutionCannotBeClaimed(t *testing.T) {
 	}
 }
 
-func TestIntegrationFailedRunLeavesWorkspaceOnHold(t *testing.T) {
+func TestIntegrationResumeFailedRun(t *testing.T) {
 	service := workerFixture(t)
-	setAgentScript(t, service, "echo incomplete > README\nexit 1")
+	setAgentScript(t, service, `echo incomplete > README
+echo staged > staged
+git add staged
+echo untracked > new
+exit 1`)
 	first := executeIssueFixture(t, service)
 	if first.Status != "failed" {
 		t.Fatalf("expected failed execution, got %q", first.Status)
 	}
 	reopenFixture(t, service)
-	setAgentScript(t, service, ":")
-	response := post(service.Handler(), "/tasks", "key", `{"task_id":"`+first.TaskID+`",
-		"target":{"repository":"owner/tracker","type":"issue","number":42},
-		"event":{"type":"issue_comment","id":"103"},"message":"Do not change any files"}`)
-	if response.Code != 202 {
-		t.Fatal(response.Body.String())
-	}
-	ctx := context.Background()
-	claim, err := service.claim(ctx)
+	ctx := t.Context()
+	task, err := service.store.GetTaskByID(ctx, first.TaskID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := service.execute(ctx, claim.ID); err != nil {
+	service.cfg.Agent.OpenCodeCommand = []string{"/bin/sh", "-ec", `
+cat > .git/prompt
+test "$(cat README)" = incomplete
+test "$(git show :staged)" = staged
+test "$(cat new)" = untracked
+echo complete >> README
+printf '{"type":"step_finish","sessionID":"%s"}\n' "$4"`, "agent"}
+	queueFollowup(t, service, task.ID, "103")
+	queueFollowup(t, service, task.ID, "104")
+	next := executeNext(t, service, "publishing")
+	space := service.workspace(task)
+	prompt, err := os.ReadFile(filepath.Join(space.Path, ".git", "prompt"))
+	if err != nil || !strings.Contains(string(prompt), "Follow up") || !strings.Contains(string(prompt), task.ExpectedSha) ||
+		!strings.Contains(string(prompt), "unpublished") || !strings.Contains(string(prompt), runner.ErrAgentFailed.Error()) ||
+		!strings.Contains(string(prompt), "Local commits: 0") || !strings.Contains(string(prompt), "Changed paths: 2") ||
+		!strings.Contains(string(prompt), "Untracked paths: 1") {
+		t.Fatalf("missing continuation context: %q (%v)", prompt, err)
+	}
+	stored, err := service.store.GetTaskByID(ctx, task.ID)
+	if err != nil || stored.SessionID != task.SessionID || stored.ExpectedSha != task.ExpectedSha || stored.PublishedSha != "" {
+		t.Fatalf("continuation changed the session or recorded heads: %s %s %s (%v)", stored.SessionID, stored.ExpectedSha, stored.PublishedSha, err)
+	}
+	for path, want := range map[string]string{"README": "incomplete\ncomplete\n", "staged": "staged\n", "new": "untracked\n"} {
+		got, err := exec.Command("git", "-C", space.Repository, "show", next.CandidateSha+":"+path).Output()
+		if err != nil || string(got) != want {
+			t.Errorf("candidate %s: %q (%v)", path, got, err)
+		}
+	}
+}
+
+func TestIntegrationResumeWithoutFailureDetail(t *testing.T) {
+	ctx := t.Context()
+	s := workerFixture(t)
+	id := queueIssueExecution(t, s)
+	first, err := s.claim(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	next, err := service.store.GetExecutionByID(ctx, claim.ID)
-	if err != nil || next.Status != "failed" || next.CandidateSha != "" {
-		t.Fatalf("failed run's work was reused: %q, %v", next.Status, err)
+	_, task, err := s.prepare(ctx, id)
+	if err != nil {
+		t.Fatal(err)
 	}
-	content, err := os.ReadFile(filepath.Join(service.cfg.WorktreesPath, first.TaskID, "README"))
-	if err != nil || string(content) != "incomplete\n" {
-		t.Fatalf("previous changes were not preserved: %q, %v", content, err)
+	path := s.workspace(task).Path
+	if err := os.WriteFile(filepath.Join(path, "README"), []byte("partial"), 0600); err != nil {
+		t.Fatal(err)
 	}
+	if err := s.store.FinishExecution(ctx, db.FinishExecutionParams{
+		ID:     first.ID,
+		Status: "failed",
+		Error:  []byte("invalid ciphertext"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	queueFollowup(t, s, id, "103")
+	s.cfg.Agent.OpenCodeCommand = []string{"/bin/sh", "-ec", `
+cat > .git/prompt
+printf '{"type":"step_finish","sessionID":"%s"}\n' "$4"`, "agent"}
+	executeNext(t, s, "publishing")
+	prompt, err := os.ReadFile(filepath.Join(path, ".git", "prompt"))
+	if err != nil || !strings.Contains(string(prompt), "unpublished") || strings.Contains(string(prompt), "invalid ciphertext") {
+		t.Fatalf("unexpected continuation context: %q (%v)", prompt, err)
+	}
+}
+
+func TestIntegrationResumeRotatedSecret(t *testing.T) {
+	s := workerFixture(t)
+	s.cfg.Agent.PassthroughEnvironment = []string{"INTERNAL_HOST"}
+	const previous = "synthetic-old-internal-host"
+	t.Setenv("INTERNAL_HOST", previous)
+	setAgentScript(t, s, `echo "$INTERNAL_HOST" > README`)
+	first := executeIssueFixture(t, s)
+	detail := executionFailure(t, s, first.ID)
+	if !strings.Contains(detail, "pending file matches a protected value") || strings.Contains(detail, previous) || first.CandidateSha != "" {
+		t.Fatal(detail)
+	}
+	task, err := s.store.GetTaskByID(t.Context(), first.TaskID)
+	if err != nil || len(task.WorkspaceSecrets) == 0 || strings.Contains(string(task.WorkspaceSecrets), previous) {
+		t.Fatalf("missing or unprotected workspace secrets: %v", err)
+	}
+	t.Setenv("INTERNAL_HOST", "synthetic-new-internal-host")
+	reopenFixture(t, s)
+	queueFollowup(t, s, first.TaskID, "103")
+	setAgentScript(t, s, `printf '{"type":"text","sessionID":"%s","part":{"text":"Found %s"}}\n' "$4" "$(cat README)"`)
+	second := executeNext(t, s, "failed")
+	if got := executionFailure(t, s, second.ID); got != detail {
+		t.Fatal(got)
+	}
+	pending, err := s.store.ListPendingComments(t.Context(), time.Now().Unix())
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("missing comments: %d (%v)", len(pending), err)
+	}
+	text, err := s.resultText(pending[1])
+	if err != nil || strings.Contains(text, previous) || !strings.Contains(text, "Found [redacted]") || !strings.Contains(text, detail) {
+		t.Fatalf("previous secret was not redacted: %q (%v)", text, err)
+	}
+	if _, err := publishWithWorkers(t, s, first.TaskID); err == nil || !strings.Contains(err.Error(), detail) || strings.Contains(err.Error(), previous) {
+		t.Fatalf("manual publication after rotation: %v", err)
+	}
+	setAgentScript(t, s, "echo repaired > README")
+	queueFollowup(t, s, first.TaskID, "104")
+	executeNext(t, s, "publishing")
+}
+
+func TestIntegrationResumeUpdatedPublishableNames(t *testing.T) {
+	s := workerFixture(t)
+	setAgentScript(t, s, `echo "$SERVICE_URL" > README`)
+	first := executeIssueWithEnvironment(t, s, "localhost")
+	if detail := executionFailure(t, s, first.ID); !strings.Contains(detail, "pending file matches a protected value") {
+		t.Fatal(detail)
+	}
+	s.cfg.Environment.PublishableNames = []string{"SERVICE_URL"}
+	queueFollowup(t, s, first.TaskID, "103")
+	setAgentScript(t, s, ":")
+	executeNext(t, s, "publishing")
+}
+
+func TestIntegrationResumeExistingEmptyCommit(t *testing.T) {
+	ctx := t.Context()
+	s, draft := publishedDraftFixture(t)
+	task, err := s.store.GetTaskByID(ctx, draft.Load().ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	space := s.workspace(task)
+	fixtureGit(t, space.Path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "Rerun CI")
+	local := gitCommit(t, space.Path, "HEAD")
+	queueFollowup(t, s, task.ID, "103")
+	s.cfg.Agent.OpenCodeCommand = []string{"/bin/sh", "-ec", `
+grep -q 'Local commits: 1'
+printf '{"type":"step_finish","sessionID":"%s"}\n' "$4"`, "agent"}
+	next := executeNext(t, s, "publishing")
+	if next.CandidateSha != local || gitCommit(t, space.Path, "HEAD") != local {
+		t.Fatalf("lost existing commit %s, candidate %s", local, next.CandidateSha)
+	}
+	if err := s.publishPending(ctx, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if head, err := space.RemoteHead(ctx, ""); err != nil || head != local {
+		t.Fatalf("remote head %s, want %s (%v)", head, local, err)
+	}
+}
+
+func TestIntegrationResumeLocalCommits(t *testing.T) {
+	ctx := t.Context()
+	s, draft := publishedDraftFixture(t)
+	task, err := s.store.GetTaskByID(ctx, draft.Load().ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	space := s.workspace(task)
+	if err := os.WriteFile(filepath.Join(space.Path, "README"), []byte("manual\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, space.Path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-am", "Manual")
+	local := gitCommit(t, space.Path, "HEAD")
+	queueFollowup(t, s, task.ID, "103")
+	setAgentScript(t, s, `test "$(cat README)" = manual
+echo followup >> README`)
+	next := executeNext(t, s, "publishing")
+	if got := gitCommit(t, space.Repository, next.CandidateSha+"^"); got != local {
+		t.Fatalf("candidate parent %q, want manual commit %q", got, local)
+	}
+	stored, err := s.store.GetTaskByID(ctx, task.ID)
+	if err != nil || stored.ExpectedSha != task.ExpectedSha || stored.PublishedSha != task.PublishedSha {
+		t.Fatalf("mistook manual commit for a sync: %s %s (%v)", stored.ExpectedSha, stored.PublishedSha, err)
+	}
+	if err := s.publishPending(ctx, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := space.RemoteHead(ctx, ""); err != nil || got != next.CandidateSha {
+		t.Fatalf("remote head %q, want %q (%v)", got, next.CandidateSha, err)
+	}
+	stored, err = s.store.GetTaskByID(ctx, task.ID)
+	if err != nil || stored.ExpectedSha != next.CandidateSha || stored.PublishedSha != next.CandidateSha {
+		t.Fatalf("confirmed push not recorded: %s %s (%v)", stored.ExpectedSha, stored.PublishedSha, err)
+	}
+}
+
+func TestIntegrationResumeRejectedCommit(t *testing.T) {
+	s := workerFixture(t)
+	setAgentScript(t, s, `echo fixture > .env
+git add .env
+git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm settings`)
+	first := executeIssueFixture(t, s)
+	task, err := s.store.GetTaskByID(t.Context(), first.TaskID)
+	if err != nil || first.Status != "failed" {
+		t.Fatalf("initial rejection: %s (%v)", first.Status, err)
+	}
+	space := s.workspace(task)
+	if err := os.WriteFile(filepath.Join(space.Path, "README"), []byte("manual\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Removing the file in a later commit must still fail the outgoing history scan.
+	setAgentScript(t, s, `test "$(cat README)" = manual
+git rm -q .env
+git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qam cleanup`)
+	queueFollowup(t, s, task.ID, "103")
+	second := executeNext(t, s, "failed")
+	detail := executionFailure(t, s, second.ID)
+	if !strings.Contains(detail, "unpublished commit changes a restricted path") || !strings.Contains(detail, "later commit") {
+		t.Fatalf("expected rejection of previous commit, got %q", detail)
+	}
+	s.cfg.Agent.OpenCodeCommand = []string{"/bin/sh", "-ec", `
+cat > .git/prompt
+test ! -e .env
+test "$(cat README)" = manual
+git reset --soft ` + task.ExpectedSha + `
+printf '{"type":"step_finish","sessionID":"%s"}\n' "$4"`, "agent"}
+	queueFollowup(t, s, task.ID, "104")
+	fixed := executeNext(t, s, "publishing")
+	prompt, err := os.ReadFile(filepath.Join(space.Path, ".git", "prompt"))
+	if err != nil || !strings.Contains(string(prompt), "Previous execution failed: "+detail) || strings.Contains(string(prompt), ".env") {
+		t.Fatalf("unexpected repair prompt: %q (%v)", prompt, err)
+	}
+	if parent := gitCommit(t, space.Repository, fixed.CandidateSha+"^"); parent != task.ExpectedSha {
+		t.Fatalf("repaired candidate still contains rejected history: %s", parent)
+	}
+}
+
+func TestIntegrationResumeRequiresOriginalHistory(t *testing.T) {
+	s, draft := publishedDraftFixture(t)
+	task, err := s.store.GetTaskByID(t.Context(), draft.Load().ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	space := s.workspace(task)
+	fixtureGit(t, space.Path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--amend", "-qm", "Rewrite")
+	rewritten := gitCommit(t, space.Path, "HEAD")
+	queueFollowup(t, s, task.ID, "103")
+	setAgentScript(t, s, "touch ran")
+	executeNext(t, s, "failed")
+	if _, err := os.Stat(filepath.Join(space.Path, "ran")); !os.IsNotExist(err) || gitCommit(t, space.Path, "HEAD") != rewritten {
+		t.Fatalf("ran OpenCode or replaced rewritten history: %v", err)
+	}
+}
+
+func executionFailure(t *testing.T, s *Service, id string) string {
+	t.Helper()
+	result, err := s.store.GetPublicationResult(t.Context(), id)
+	if err != nil || result.Status != "failed" {
+		t.Fatalf("expected failed execution, got %s (%v)", result.Status, err)
+	}
+	detail, err := s.executionErrorDetail(id, result.Error)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return detail
 }
 
 func TestIntegrationPassthroughCannotReplaceSavedValue(t *testing.T) {
@@ -179,6 +412,9 @@ func TestIntegrationPreserveConflictingStagedChange(t *testing.T) {
 	if err != nil || execution.Status != "failed" || string(staged) != "staged\n" {
 		t.Fatalf("conflicting change: status %q, staged contents %q, error %v", execution.Status, staged, err)
 	}
+	if detail := executionFailure(t, service, execution.ID); !strings.Contains(detail, "git diff --cached") {
+		t.Fatal(detail)
+	}
 }
 
 func TestIntegrationPreserveStagedDeletionWithReplacement(t *testing.T) {
@@ -217,27 +453,71 @@ func TestIntegrationPublicationOfNewFiles(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		script string
-		status string
+		reason string
 	}{
-		{"untracked", "echo documentation > guide.md", "publishing"},
-		{"staged", "echo documentation > guide.md\ngit add guide.md", "publishing"},
-		{"untrackedSymlink", "ln -s README link", "failed"},
-		{"untrackedPackageCredentials", "echo '//example.invalid/:_authToken=synthetic-fixture' > .npmrc", "failed"},
-		{"packageCredentialReference", "printf '%s\\n' '//example.invalid/:_authToken=${NPM_TOKEN}' > .npmrc\ngit add .npmrc", "publishing"},
-		{"credentialFilename", "echo fixture > .netrc", "failed"},
+		{"untracked", "echo documentation > guide.md", ""},
+		{"staged", "echo documentation > guide.md\ngit add guide.md", ""},
+		{"untrackedSymlink", "ln -s README link", "symlink or special file"},
+		{"untrackedPrivateKey", "echo '-----BEGIN PRIVATE KEY-----' > settings.txt", "pending file contains a private"},
+		{"unmerged", `git update-index --force-remove README
+printf '100644 %s 2\tREADME\n' "$(git rev-parse HEAD:README)" | git update-index --index-info`, "unresolved Git conflicts"},
+		{"untrackedPackageCredentials", "echo '//example.invalid/:_authToken=synthetic-fixture' > .npmrc", "pending file contains a literal npm credential"},
+		{"packageCredentialReference", "printf '%s\\n' '//example.invalid/:_authToken=${NPM_TOKEN}' > .npmrc\ngit add .npmrc", ""},
+		{"credentialFilename", "echo fixture > .netrc", "pending change touches a restricted path"},
+		{"fileAtLimit", "truncate -s 1048576 data", ""},
+		{"fileOverLimit", "truncate -s 1048577 data", "pending file exceeds 1 MiB"},
+		{"committedLargeFile", `truncate -s 1048577 data
+git add data
+git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm data`, "outgoing Git object exceeds 1 MiB"},
 		{"committedPackageCredentials", `printf '//example.invalid/:_authToken=synthetic-fixture\n' > .npmrc
 git add .npmrc
-git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm settings`, "failed"},
+git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm settings`, "unpublished commit contains a literal npm credential"},
 		{"committedPrivateKey", `printf '%s\n' '-----BEGIN OPENSSH PRIVATE KEY-----' 'synthetic-fixture' '-----END OPENSSH PRIVATE KEY-----' > settings.txt
 git add settings.txt
-git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm settings`, "failed"},
+git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm settings`, "unpublished commit contains a private"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			service := workerFixture(t)
 			setAgentScript(t, service, test.script)
 			execution := executeIssueFixture(t, service)
-			if execution.Status != test.status {
-				t.Fatalf("publication status = %q, want %q", execution.Status, test.status)
+			if test.reason == "" {
+				if execution.Status != "publishing" {
+					t.Fatalf("publication status = %q", execution.Status)
+				}
+				return
+			}
+			detail := executionFailure(t, service, execution.ID)
+			if execution.CandidateSha != "" || !strings.Contains(detail, test.reason) ||
+				strings.Contains(detail, "synthetic-fixture") || strings.Contains(detail, ".netrc") {
+				t.Fatalf("unexpected publication failure: %q, candidate %q", detail, execution.CandidateSha)
+			}
+		})
+	}
+}
+
+func TestIntegrationPublicationGitFailures(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		command string
+		result  string
+		reason  string
+	}{
+		{"output", "status --porcelain=v2", "head -c 1048577 /dev/zero", "Git output exceeded 1 MiB"},
+		{"bundle", "bundle create", "head -c 70000000 /dev/zero", "Git bundle exceeds 64 MiB"},
+		{"transfer", "bundle create", "exit 1", "Could not prepare or verify the changes for publication"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := workerFixture(t)
+			s.cfg.Workspace.GitCommand = []string{"/bin/sh", "-ec", fmt.Sprintf(`
+case " $* " in
+  *" %s "*) echo private-diagnostic >&2; %s ;;
+  *) exec /usr/bin/git "$@" ;;
+esac`, test.command, test.result), "git"}
+			setAgentScript(t, s, "echo changed > README")
+			e := executeIssueFixture(t, s)
+			detail := executionFailure(t, s, e.ID)
+			if e.CandidateSha != "" || !strings.Contains(detail, test.reason) || strings.Contains(detail, "private-diagnostic") {
+				t.Fatalf("unexpected Git failure: %q, candidate %q", detail, e.CandidateSha)
 			}
 		})
 	}
@@ -634,6 +914,40 @@ func TestIntegrationReconcilePushBeforeFinalization(t *testing.T) {
 	}
 }
 
+func TestIntegrationRetryAfterHookSnapshotFailure(t *testing.T) {
+	s := workerFixture(t)
+	hook := filepath.Join(t.TempDir(), "prepare")
+	if err := os.WriteFile(hook, []byte("echo marker >> .git/hook-marker\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.Hooks.BeforeRun = hook
+	setAgentScript(t, s, `git config user.name Fixture
+git config user.email fixture@example.invalid
+git checkout -qb topic
+echo left > README
+git commit -qam left
+git checkout -q -
+echo right > README
+git commit -qam right
+git merge topic >/dev/null`)
+	first := executeIssueFixture(t, s)
+	if first.Status != "failed" {
+		t.Fatal(first.Status)
+	}
+	path := filepath.Join(s.cfg.WorktreesPath, first.TaskID)
+	fixtureGit(t, path, "rev-parse", "--verify", "MERGE_HEAD")
+	queueFollowup(t, s, first.TaskID, "103")
+	setAgentScript(t, s, ":")
+	executeNext(t, s, "failed")
+	if data, err := os.ReadFile(filepath.Join(path, ".git", "hook-marker")); err != nil || string(data) != "marker\n" {
+		t.Fatalf("hook ran despite snapshot failure: %q (%v)", data, err)
+	}
+	fixtureGit(t, path, "merge", "--abort")
+	reopenFixture(t, s)
+	queueFollowup(t, s, first.TaskID, "104")
+	executeNext(t, s, "publishing")
+}
+
 func TestIntegrationHookArtifactsAreNotPublished(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -867,6 +1181,10 @@ git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm remove
 	execution := executeIssueWithEnvironment(t, service, "fixture-secret-in-service-url")
 	if execution.Status != "failed" || execution.CandidateSha != "" {
 		t.Fatalf("outgoing history containing a task value was not rejected: %q", execution.Status)
+	}
+	detail := executionFailure(t, service, execution.ID)
+	if !strings.Contains(detail, "unpublished commit matches a protected value") || strings.Contains(detail, "fixture-secret-in-service-url") {
+		t.Fatalf("unexpected protected value error: %q", detail)
 	}
 }
 

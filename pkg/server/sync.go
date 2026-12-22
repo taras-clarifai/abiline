@@ -9,9 +9,13 @@ import (
 )
 
 var (
-	errBranchCheck = errors.New("Could not verify the issue branch. Retry after checking repository access.")
-	errBranchGone  = errors.New("The published branch is missing. Ask a maintainer to restore it before retrying.")
-	errBranchOwner = errors.New("A pull request already exists for the issue branch but could not be verified. Ask a maintainer to check branch ownership before retrying.")
+	errBranchCheck      = errors.New("Could not verify the issue branch. Retry after checking repository access.")
+	errBranchGone       = errors.New("The published branch is missing. Ask a maintainer to restore it before retrying.")
+	errBranchOwner      = errors.New("A pull request already exists for the issue branch but could not be verified. Ask a maintainer to check branch ownership before retrying.")
+	errSyncUnpublished  = errors.New("The remote branch changed and the workspace has unpublished changes. Ask the server operator to preserve the local work and restore the recorded checkout, then retry.")
+	errRepairCheckpoint = errors.New("Could not save local work before branch repair. Check the workspace for unresolved conflicts and retry.")
+	errRepairIncomplete = errors.New("OpenCode did not finish reconciling the remote branch. Check the local changes and resolve any remaining conflicts in a follow-up request.")
+	errRepairEmpty      = errors.New("Branch repair left no changes to publish, but the remote branch could not be verified to contain the original edits. Ask OpenCode to inspect the saved checkpoint.")
 )
 
 func hasUnlinkedBranch(task db.Task) bool {
@@ -65,7 +69,14 @@ func syncTarget(task db.Task, head string) runner.SyncTarget {
 	}
 }
 
-func (s *Service) syncWorkspace(ctx context.Context, task *db.Task, head string) error {
+func canRepairBranch(task db.Task, eventType string, mergeBase bool) bool {
+	return task.PullNumber.Valid && eventType == eventIssueComment && !mergeBase
+}
+
+func (s *Service) syncWorkspace(ctx context.Context, task *db.Task, head string, state *runner.WorkspaceState, canRepair bool) error {
+	if state.Created && hasUnlinkedBranch(*task) {
+		return nil
+	}
 	if !task.PullNumber.Valid {
 		var err error
 		head, err = s.issueBranchHead(ctx, *task)
@@ -76,14 +87,83 @@ func (s *Service) syncWorkspace(ctx context.Context, task *db.Task, head string)
 	if head == task.PublishedSha {
 		return nil
 	}
-	target := syncTarget(*task, head)
-	s.logger.InfoContext(ctx, "synchronizing updated branch", "branch", target.Branch,
-		"published_sha", task.PublishedSha, "actual_sha", head)
-	if err := s.workspace(*task).SyncHead(ctx, s.cfg.GitToken, target); err != nil {
-		s.logError(ctx, "branch synchronization failed", err, "expected_sha", head)
+	if !state.Unpublished() {
+		target := syncTarget(*task, head)
+		s.logger.InfoContext(ctx, "synchronizing updated branch", "branch", target.Branch,
+			"published_sha", task.PublishedSha, "actual_sha", head)
+		if err := s.workspace(*task).SyncHead(ctx, s.cfg.GitToken, target); err != nil {
+			s.logError(ctx, "branch synchronization failed", err, "expected_sha", head)
+			return safePhaseError(err, errSyncHead)
+		}
+		return s.completeSync(ctx, task, head)
+	}
+
+	if !canRepair {
+		return errSyncUnpublished
+	}
+	if err := s.workspace(*task).OfferHead(ctx, s.cfg.GitToken, head); err != nil {
+		s.logError(ctx, "cannot import branch update for repair", err, "expected_sha", head)
+		if errors.Is(err, runner.ErrBranchReplaced) && !errors.Is(err, runner.ErrProcessActive) {
+			return errSyncUnpublished
+		}
 		return safePhaseError(err, errSyncHead)
 	}
-	return s.completeSync(ctx, task, head)
+	state.Incoming = head
+	return nil
+}
+
+// A missed update still goes through guarded publication and saved-ref recovery.
+func (s *Service) prepareConcurrentRepair(ctx context.Context, task db.Task, run *activeRun,
+	state *runner.WorkspaceState) (runner.RepairCheckpoint, error) {
+	space := s.workspace(task)
+	head, err := s.concurrentPush(run.ctx, task, space)
+	var checkpoint runner.RepairCheckpoint
+	if head != "" {
+		checkpoint, err = space.CheckpointRepair(run.ctx, run.executionID)
+	}
+	switch {
+	case errors.Is(err, runner.ErrProcessActive):
+		return checkpoint, err
+	case errors.Is(run.ctx.Err(), context.Canceled):
+		return checkpoint, run.ctx.Err()
+	case errors.Is(run.ctx.Err(), context.DeadlineExceeded):
+		s.logger.DebugContext(ctx, "skipping branch repair after probe deadline")
+	case err != nil:
+		s.logError(ctx, "could not check for a concurrent push before publication", err)
+	case head != "":
+		// A clean sync before this turn may already have advanced the original baseline.
+		state.Baseline, state.Incoming = space.Expected, head
+	}
+	return checkpoint, nil
+}
+
+func (s *Service) concurrentPush(ctx context.Context, task db.Task, space runner.Workspace) (string, error) {
+	changed, err := space.HasChanges(ctx)
+	if err != nil || !changed {
+		return "", err
+	}
+	head, err := space.RemoteHead(ctx, s.cfg.GitToken)
+	if err != nil || head == task.PublishedSha || head == "" {
+		return "", err
+	}
+	confirmed, err := s.verifyTaskTarget(ctx, task)
+	if err != nil || confirmed != head {
+		return "", err
+	}
+	if err := space.OfferHead(ctx, s.cfg.GitToken, head); err != nil {
+		return "", err
+	}
+	return head, nil
+}
+
+func (s *Service) completeBranchRepair(ctx context.Context, space *runner.Workspace, incoming string) error {
+	// Trust only the controller-verified SHA, never the ref in the writable checkout.
+	space.Expected, space.Published = incoming, incoming
+	if err := space.VerifyRepair(ctx); err != nil {
+		s.logError(ctx, "branch repair incomplete", err, "incoming_sha", incoming)
+		return safePhaseError(err, errRepairIncomplete)
+	}
+	return s.recordPublishedHead(ctx, space.TaskID, incoming)
 }
 
 func (s *Service) completeSync(ctx context.Context, task *db.Task, head string) error {

@@ -9,20 +9,68 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
+// PublicationError contains only fixed guidance, safe to copy into comments and follow-up prompts.
+type PublicationError struct {
+	message string
+}
+
+func (e *PublicationError) Error() string { return e.message }
+func (e *PublicationError) Unwrap() error { return ErrUnsafeChanges }
+
+func blocked(reason string) *PublicationError {
+	return &PublicationError{
+		message: "Publication blocked: " + reason,
+	}
+}
+
+const repairHistory = " Fix the affected unpublished commits while preserving other edits. A later commit alone will not remove the change from history."
+
+type credentialMatch struct {
+	pending *PublicationError
+	history *PublicationError
+}
+
 var (
-	ErrUnsafeChanges       = errors.New("publication blocked by an unsafe path, secret, or oversized change")
-	ErrConflictingIndex    = errors.New("publication blocked by conflicting staged and unstaged changes")
-	ErrUnexpectedDirectory = errors.New("An unexpected directory or embedded repository requires manual workspace reconciliation.")
-	errBundle              = errors.New("could not transfer the exact workspace commit")
-	privateKeyHeader       = regexp.MustCompile(`-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----`)
-	npmCredential          = regexp.MustCompile(`(?i)\b(?:_authToken|_auth|_password)[ \t]*=[ \t]*([^\r\n]*)`)
-	environmentRef         = regexp.MustCompile(`^\$\{[A-Za-z_][A-Za-z0-9_]*\}$`)
+	ErrUnsafeChanges       = errors.New("publication blocked by unsafe changes")
+	ErrConflictingIndex    = errors.New("Publication blocked: staged and unstaged changes conflict. Check `git status`, `git diff --cached` and `git diff` before staging the intended result.")
+	ErrUnexpectedDirectory = errors.New("An unexpected directory or embedded repository was found. Preserve its contents and exclude it from the change.")
+
+	errUnmerged        = blocked("the index has unresolved Git conflicts. Resolve them and stage the intended result.")
+	errRestrictedPath  = blocked("a pending change touches a restricted path. Check for credential filenames, reserved scratch paths and line breaks in names.")
+	errUnsupportedFile = blocked("a pending change includes a symlink or special file. Keep only regular files in the change.")
+	errFileTooLarge    = blocked("a pending file exceeds 1 MiB. Reduce its size or exclude generated files from the change.")
+	errHistoryPath     = blocked("an unpublished commit changes a restricted path. Check for credential filenames, reserved scratch paths and line breaks in names." + repairHistory)
+	errObjectTooLarge  = blocked("an outgoing Git object exceeds 1 MiB." + repairHistory)
+	errObjectsTooLarge = blocked("outgoing Git objects exceed 64 MiB in total. Reduce the amount of data in unpublished history.")
+	errBundleTooLarge  = blocked("the outgoing Git bundle exceeds 64 MiB. Reduce the amount of data in unpublished history.")
+
+	protectedValue = &credentialMatch{
+		pending: blocked("a pending file matches a protected value. Replace copied credentials or environment values with references."),
+		history: blocked("an unpublished commit matches a protected value. Check filenames, file contents and commit metadata for credentials or environment values." + repairHistory),
+	}
+	privateKey = &credentialMatch{
+		pending: blocked("a pending file contains a private key header. Keep private keys out of Git and use placeholders in examples."),
+		history: blocked("an unpublished commit contains a private key header." + repairHistory),
+	}
+	literalNPMCredential = &credentialMatch{
+		pending: blocked("a pending file contains a literal npm credential. Use an environment reference such as `${NPM_TOKEN}` instead."),
+		history: blocked("an unpublished commit contains a literal npm credential. Use an environment reference instead." + repairHistory),
+	}
+
+	errCandidateStatus = errors.New("unexpected workspace status during publication")
+	errCandidateFile   = errors.New("could not inspect a pending file")
+	errObjectScan      = errors.New("could not inspect outgoing Git objects")
+	errBundle          = errors.New("could not transfer the exact workspace commit")
+	privateKeyHeader   = regexp.MustCompile(`-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----`)
+	npmCredential      = regexp.MustCompile(`(?i)\b(?:_authToken|_auth|_password)[ \t]*=[ \t]*([^\r\n]*)`)
+	environmentRef     = regexp.MustCompile(`^\$\{[A-Za-z_][A-Za-z0-9_]*\}$`)
 )
 
 func (w Workspace) Candidate(ctx context.Context, execution, pat string, secrets []string) (head string, changed bool, err error) {
@@ -68,8 +116,12 @@ func (w Workspace) DiscardHead(ctx context.Context) error {
 	return err
 }
 
+func (w Workspace) candidateStatus(ctx context.Context) (string, error) {
+	return w.localGit(ctx, "status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none")
+}
+
 func (w Workspace) commitChanges(ctx context.Context, secrets []string) error {
-	status, err := w.localGit(ctx, "status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none")
+	status, err := w.candidateStatus(ctx)
 	if err != nil || status == "" {
 		return err
 	}
@@ -113,7 +165,7 @@ func pathsToStage(ctx context.Context, root *os.Root, status string, secrets []s
 			continue
 		}
 		if unsafePath(name) {
-			return nil, ErrUnsafeChanges
+			return nil, errRestrictedPath
 		}
 		if seen[name] {
 			return nil, ErrConflictingIndex
@@ -134,9 +186,12 @@ func candidatePath(line string) (name string, stage, pin bool, err error) {
 	if name, ok := strings.CutPrefix(line, "? "); ok {
 		return name, true, false, nil
 	}
+	if strings.HasPrefix(line, "u ") {
+		return "", false, false, errUnmerged
+	}
 	fields := strings.SplitN(line, " ", 9)
 	if len(fields) != 9 || fields[0] != "1" || len(fields[1]) != 2 {
-		return "", false, false, ErrUnsafeChanges
+		return "", false, false, errCandidateStatus
 	}
 	xy, sub := fields[1], fields[2]
 	stage = xy[1] != '.'
@@ -149,7 +204,7 @@ func candidatePath(line string) (name string, stage, pin bool, err error) {
 	case stage && xy[0] != '.':
 		err = ErrConflictingIndex
 	case pin && xy != ".M" && xy != "M.":
-		err = ErrUnsafeChanges
+		err = errCandidateStatus
 	}
 	return fields[8], stage, pin, err
 }
@@ -165,18 +220,27 @@ func checkLocalFile(root *os.Root, name string, pin bool, secrets []string) erro
 		}
 		return nil
 	}
-	if err != nil || pin || !info.Mode().IsRegular() {
-		return ErrUnsafeChanges
+	if err != nil || pin {
+		return errCandidateFile
+	}
+	if !info.Mode().IsRegular() {
+		return errUnsupportedFile
 	}
 	file, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return ErrUnsafeChanges
+		return errCandidateFile
 	}
 	defer file.Close()
 	const maxFileSize = 1 << 20
 	content, err := io.ReadAll(io.LimitReader(file, maxFileSize+1))
-	if err != nil || len(content) > maxFileSize || containsCredential(string(content), secrets) {
-		return ErrUnsafeChanges
+	if err != nil {
+		return errCandidateFile
+	}
+	if len(content) > maxFileSize {
+		return errFileTooLarge
+	}
+	if match := matchCredential(string(content), secrets); match != nil {
+		return match.pending
 	}
 	return nil
 }
@@ -192,11 +256,20 @@ func (w Workspace) importBundle(ctx context.Context, head string) error {
 		bundle.Close()
 		return err
 	}
-	cmd.Stdout = &boundedBundle{writer: bundle, remaining: 64 << 20}
+	output := &boundedBundle{
+		writer:    bundle,
+		remaining: 64 << 20,
+	}
+	cmd.Stdout = output
 	superviseProcess(cmd)
 	writeErr := cmd.Run()
 	if err := errors.Join(writeErr, bundle.Close()); err != nil {
-		return errors.Join(errBundle, verifyInactive(ctx, cmd))
+		// A broken pipe can hide the writer's limit error behind Git's exit status.
+		cause := errBundle
+		if output.exceeded {
+			cause = errBundleTooLarge
+		}
+		return errors.Join(cause, verifyInactive(ctx, cmd))
 	}
 	if err := verifyInactive(ctx, cmd); err != nil {
 		return err
@@ -216,14 +289,20 @@ func (w Workspace) checkOutgoing(ctx context.Context, head, pat string, secrets 
 	}
 	base := cmp.Or(w.Published, "refs/abiline/base")
 	revision := base + ".." + head
-	names, err := w.bareGit(ctx, "log", "-m", "--format=", "--name-only", "-z", revision)
+	names, err := w.outgoingPaths(ctx, revision)
 	if err != nil {
 		return err
 	}
 	workflowChanges := false
 	for name := range strings.SplitSeq(names, "\x00") {
-		if name != "" && (unsafePath(name) || containsSecret(name, secrets)) {
-			return ErrUnsafeChanges
+		if name == "" {
+			continue
+		}
+		if unsafePath(name) {
+			return errHistoryPath
+		}
+		if containsSecret(name, secrets) {
+			return protectedValue.history
 		}
 		workflowChanges = workflowChanges || strings.HasPrefix(name, ".github/workflows/")
 	}
@@ -238,6 +317,32 @@ func (w Workspace) checkOutgoing(ctx context.Context, head, pat string, secrets 
 	return w.verifyOutgoingPins(ctx, pat, base, head)
 }
 
+func (w Workspace) outgoingPaths(ctx context.Context, revision string) (string, error) {
+	history, err := w.bareGit(ctx, "rev-list", "--parents", revision)
+	if err != nil {
+		return "", err
+	}
+	var input strings.Builder
+	for line := range strings.SplitSeq(history, "\n") {
+		ids := strings.Fields(line)
+		if len(ids) == 0 || !shaPattern.MatchString(ids[0]) {
+			return "", errObjectScan
+		}
+		commit, parents := ids[0], ids[1:]
+		input.WriteString(commit)
+		// Override diff-tree's parents only for a direct merge of the verified tip.
+		// The other side's outgoing commits are scanned individually, including reverted edits.
+		if len(parents) == 2 && slices.Contains(parents, w.Published) {
+			input.WriteString(" " + w.Published)
+		}
+		input.WriteByte('\n')
+	}
+	cmd := controllerCommand(ctx, w.Repository, nil, "diff-tree", "--stdin", "--root", "-r", "-m",
+		"--no-commit-id", "--no-renames", "--name-only", "-z")
+	cmd.Stdin = strings.NewReader(input.String())
+	return gitOutput(ctx, cmd, "diff-tree")
+}
+
 func (w Workspace) scanOutgoingObjects(ctx context.Context, objects string, secrets []string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -246,10 +351,10 @@ func (w Workspace) scanOutgoingObjects(ctx context.Context, objects string, secr
 	superviseProcess(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return ErrUnsafeChanges
+		return errObjectScan
 	}
 	if err := cmd.Start(); err != nil {
-		return ErrUnsafeChanges
+		return errObjectScan
 	}
 	stop := context.AfterFunc(ctx, func() { stdout.Close() })
 	defer stop()
@@ -271,17 +376,25 @@ func scanGitObjects(output *bufio.Reader, objects, secrets []string) error {
 		header, err := output.ReadSlice('\n')
 		fields := strings.Fields(string(header))
 		if err != nil || len(fields) != 3 || fields[0] != object || !shaPattern.MatchString(object) {
-			return ErrUnsafeChanges
+			return errObjectScan
 		}
 		size, err := strconv.ParseInt(fields[2], 10, 64)
-		if err != nil || size < 0 || size > maxObjectSize || size > remaining {
-			return ErrUnsafeChanges
+		if err != nil || size < 0 {
+			return errObjectScan
+		}
+		if size > maxObjectSize {
+			return errObjectTooLarge
+		}
+		if size > remaining {
+			return errObjectsTooLarge
 		}
 		remaining -= size
 		content := make([]byte, size+1)
-		if _, err := io.ReadFull(output, content); err != nil || content[size] != '\n' ||
-			containsCredential(string(content[:size]), secrets) {
-			return ErrUnsafeChanges
+		if _, err := io.ReadFull(output, content); err != nil || content[size] != '\n' {
+			return errObjectScan
+		}
+		if match := matchCredential(string(content[:size]), secrets); match != nil {
+			return match.history
 		}
 	}
 	return nil
@@ -317,31 +430,36 @@ func containsSecret(content string, secrets []string) bool {
 	return false
 }
 
-func containsCredential(content string, secrets []string) bool {
-	return containsSecret(content, secrets) || ContainsLiteralCredential(content)
+func ContainsLiteralCredential(content string) bool {
+	return matchCredential(content, nil) != nil
 }
 
-func ContainsLiteralCredential(content string) bool {
+func matchCredential(content string, secrets []string) *credentialMatch {
+	if containsSecret(content, secrets) {
+		return protectedValue
+	}
 	if privateKeyHeader.MatchString(content) {
-		return true
+		return privateKey
 	}
 	for _, entry := range npmCredential.FindAllStringSubmatch(content, -1) {
 		value := strings.Trim(strings.TrimSpace(entry[1]), "\"'`")
 		if value != "" && !environmentRef.MatchString(value) {
-			return true
+			return literalNPMCredential
 		}
 	}
-	return false
+	return nil
 }
 
 type boundedBundle struct {
 	writer    io.Writer
 	remaining int
+	exceeded  bool
 }
 
 func (b *boundedBundle) Write(p []byte) (int, error) {
 	if len(p) > b.remaining {
-		return 0, ErrUnsafeChanges
+		b.exceeded = true
+		return 0, errBundleTooLarge
 	}
 	b.remaining -= len(p)
 	return b.writer.Write(p)

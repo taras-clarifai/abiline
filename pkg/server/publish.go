@@ -14,6 +14,7 @@ import (
 )
 
 var (
+	errCandidate          = errors.New("Could not prepare or verify the changes for publication. Check the workspace and server logs before retrying.")
 	errPublicationPending = errors.New("publication state has not settled")
 	errPublicationInvalid = errors.New("publication identities no longer match")
 	errDraftRejected      = errors.New("provider rejected draft creation")
@@ -24,6 +25,7 @@ const (
 	publicationPush        = "push"
 	publicationDraft       = "draft"
 	linkedPullClosedReason = "linked_pull_closed"
+	branchMovedReason      = "The remote branch changed during publication."
 )
 
 type publicationResult struct {
@@ -31,18 +33,48 @@ type publicationResult struct {
 	pullClosed bool
 }
 
-func (s *Service) stagePublication(ctx context.Context, execution db.GetExecutionByIDRow, workspace runner.Workspace, secrets []string, summary string) (bool, error) {
+func (s *Service) prepareCandidate(ctx context.Context, executionID string, workspace runner.Workspace,
+	env executionEnvironment) (string, bool, error) {
+	changed, err := workspace.HasChanges(ctx)
+	if err != nil {
+		s.logError(ctx, "workspace verification failed", err)
+		return "", false, safePhaseError(err, errWorkspace)
+	}
+	s.logger.DebugContext(ctx, "workspace checked for changes", "changed", changed)
+	if !changed {
+		return workspace.Expected, false, nil
+	}
+	if err := s.hook(ctx, workspace, "before_publish", s.cfg.Hooks.BeforePublish, env.hooks); err != nil {
+		return "", false, err
+	}
 	s.logger.DebugContext(ctx, "preparing and validating publication candidate", "expected_sha", workspace.Expected)
-	candidate, treeChanged, err := workspace.Candidate(ctx, execution.ID, s.cfg.GitToken, secrets)
+	secrets := secretValues(env.secrets, env.hooks, s.cfg.Environment.PublishableNames...)
+	candidate, treeChanged, err := workspace.Candidate(ctx, executionID, s.cfg.GitToken, secrets)
 	if err != nil {
 		s.logError(ctx, "candidate preparation failed", err)
-		return false, safePhaseError(err, runner.ErrUnsafeChanges)
+		return "", false, safePhaseError(err, errCandidate)
 	}
 	s.logger.DebugContext(ctx, "publication candidate checked", "candidate_sha", candidate, "tree_changed", treeChanged)
+	return candidate, treeChanged, nil
+}
+
+func (s *Service) preparePublication(ctx context.Context, execution db.GetExecutionByIDRow, workspace runner.Workspace,
+	state runner.WorkspaceState, env executionEnvironment, outcome agentOutcome) (bool, error) {
+	candidate, treeChanged, err := s.prepareCandidate(ctx, execution.ID, workspace, env)
+	if err != nil {
+		return false, err
+	}
+	if !treeChanged && state.Incoming != "" {
+		if err := workspace.VerifyEmptyRepair(ctx, state.Baseline, outcome.checkpoint.SHA); err != nil {
+			s.logError(ctx, "cannot confirm local work survived branch repair", err)
+			return false, safePhaseError(err, errRepairEmpty)
+		}
+	}
 	if candidate == workspace.Expected {
 		return false, nil
 	}
-	if !treeChanged && execution.EventType != eventManualPublish {
+	keepEmptyCommits := state.LocalCommits != 0 || execution.EventType == eventManualPublish
+	if !treeChanged && !keepEmptyCommits {
 		if err := workspace.DiscardHead(ctx); err != nil {
 			s.logError(ctx, "cannot discard tree-unchanged candidate", err)
 			return false, safePhaseError(err, errWorkspace)
@@ -53,8 +85,8 @@ func (s *Service) stagePublication(ctx context.Context, execution db.GetExecutio
 		ID:           execution.ID,
 		CandidateSha: candidate,
 	}
-	if summary != "" {
-		params.Result = s.cipher.Seal("executions", execution.ID, "result", withAgentReport("Prepared a repository change.", summary))
+	if outcome.summary != "" || outcome.checkpoint.Ref != "" {
+		params.Result = s.cipher.Seal("executions", execution.ID, "result", outcome.report("Prepared a repository change."))
 	}
 	rows, err := s.store.RecordPublicationIntent(ctx, params)
 	if err := s.checkExecutionUpdate(ctx, "record publication intent", rows, err); err != nil {
@@ -163,7 +195,7 @@ func unpublishedConflictMessage(task db.Task, cause error) string {
 	case task.PublishedSha == "":
 		return runner.ErrBranchTaken.Error()
 	default:
-		return "The remote branch changed during publication."
+		return branchMovedReason
 	}
 }
 
@@ -203,8 +235,12 @@ func (s *Service) finishBranchConflict(ctx context.Context, execution db.ListPen
 		}
 		detail += " The controller preserved the commit for execution `" + execution.ID + "`. The workspace requires manual reconciliation."
 	} else {
+		canResume := detail == branchMovedReason && canRepairBranch(task, execution.EventType, execution.MergeBase)
 		detail += " Saved the prepared commit as `" + ref + "` in the task workspace."
-		if task.Lifecycle == lifecycleOpen {
+		if task.Lifecycle == lifecycleOpen && canResume {
+			detail += " If the branch advanced normally, post a new work comment such as `@" + s.cfg.ControlBot +
+				" continue` to reapply the changes. For rewritten history or a later retry, include the saved ref."
+		} else if task.Lifecycle == lifecycleOpen {
 			detail += " When the branch is ready, post a new work comment to retry. Mention the saved ref to reapply those changes."
 		}
 	}

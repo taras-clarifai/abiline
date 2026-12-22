@@ -12,7 +12,8 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup,
+       workspace_secrets, require_clean_checkout
 FROM tasks
 WHERE origin_repository = ? AND origin_type = ? AND origin_number = ?;
 
@@ -22,7 +23,8 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup,
+       workspace_secrets, require_clean_checkout
 FROM tasks WHERE id = ?;
 
 -- name: GetTaskSession :one
@@ -38,7 +40,8 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        lifecycle, expires_at, finalization_reason, setup_environment,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
-       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup
+       label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup,
+       workspace_secrets, require_clean_checkout
 FROM tasks WHERE source_repository = ? AND pull_number = ?;
 
 -- name: CompleteInitialization :exec
@@ -80,7 +83,7 @@ UPDATE tasks SET workspace_cleanup = 1 WHERE id = ?;
 
 -- A claimed execution may have installed the checkout before recording its session.
 -- name: FinalizeIdleTask :exec
-UPDATE tasks SET lifecycle = 'finalized', setup_environment = NULL
+UPDATE tasks SET lifecycle = 'finalized', setup_environment = NULL, workspace_secrets = NULL, require_clean_checkout = 0
 WHERE tasks.id = ? AND tasks.lifecycle = 'finalizing'
 AND session_id = '' AND cleanup_running = 0
 AND (initialized_at IS NULL OR (NOT workspace_cleanup AND (NOT tag_cleanup OR (tag_setup AND after_create_state = 'pending'))))
@@ -108,7 +111,8 @@ UPDATE tasks SET cleanup_running = 0, cleanup_boot_id = NULL, cleanup_systemd_in
 WHERE id = ? AND lifecycle = 'finalizing';
 
 -- name: CompleteCleanup :exec
-UPDATE tasks SET setup_environment = NULL, cleanup_running = 0, cleanup_boot_id = NULL,
+UPDATE tasks SET setup_environment = NULL, workspace_secrets = NULL, require_clean_checkout = 0,
+    cleanup_running = 0, cleanup_boot_id = NULL,
     cleanup_systemd_invocation = '', lifecycle = 'finalized', workspace_cleanup = 0,
     session_id = '', expected_sha = published_sha, after_create_state = 'pending', hook_in_progress = 0
 WHERE id = ? AND lifecycle = 'finalizing' AND cleanup_running = 1;
@@ -167,6 +171,12 @@ UPDATE tasks SET after_create_state = 'done' WHERE id = ? AND after_create_state
 
 -- name: SetHookInProgress :exec
 UPDATE tasks SET hook_in_progress = ? WHERE id = ?;
+
+-- name: SaveWorkspaceSecrets :exec
+UPDATE tasks SET workspace_secrets = ? WHERE id = ?;
+
+-- name: SetRequireCleanCheckout :exec
+UPDATE tasks SET require_clean_checkout = ? WHERE id = ?;
 
 -- name: RecordPushedHead :exec
 UPDATE tasks SET published_sha = sqlc.arg(sha), expected_sha = sqlc.arg(sha) WHERE id = sqlc.arg(id);

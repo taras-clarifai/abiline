@@ -9,6 +9,48 @@ import (
 	"testing"
 )
 
+func TestRepairCheckpointPreservesWorkspace(t *testing.T) {
+	w := shelveFixture(t)
+	wsWrite(t, w.Path, "README", "committed\n")
+	wsGit(t, w.Path, "-c", "user.name=Dev", "-c", "user.email=dev@example.invalid", "commit", "-am", "Local")
+	head := wsGitOut(t, w.Path, "rev-parse", "HEAD")
+	wsWrite(t, w.Path, "README", "staged\n")
+	wsGit(t, w.Path, "add", "README")
+	wsWrite(t, w.Path, "README", "unstaged\n")
+	wsWrite(t, w.Path, "new file", "untracked\n")
+	wsWrite(t, w.Path, ".gitignore", "ignored\n")
+	wsWrite(t, w.Path, "ignored", "do not save\n")
+	if err := os.Mkdir(filepath.Join(w.Path, ".abiline"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	wsWrite(t, w.Path, ".abiline/cache", "scratch\n")
+	before := wsGitOut(t, w.Path, "status", "--porcelain")
+	checkpoint, err := w.CheckpointRepair(t.Context(), "exec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wsGitOut(t, w.Path, "rev-parse", "HEAD") != head || wsGitOut(t, w.Path, "status", "--porcelain") != before ||
+		wsGitOut(t, w.Path, "show", ":README") != "staged\n" || wsGitOut(t, w.Path, "stash", "list") != "" {
+		t.Fatal("checkpoint disturbed the checkout, index or stash")
+	}
+	ref := "refs/abiline/pre-repair/exec"
+	if wsGitOut(t, w.Path, "rev-parse", ref+"^1") != head || wsGitOut(t, w.Path, "rev-parse", ref) != checkpoint.SHA+"\n" ||
+		wsGitOut(t, w.Path, "show", ref+"^2:README") != "staged\n" || wsGitOut(t, w.Path, "show", ref+":README") != "unstaged\n" ||
+		wsGitOut(t, w.Path, "show", ref+":new file") != "untracked\n" ||
+		wsGitOut(t, w.Path, "ls-tree", "-r", ref, "--", ".abiline", "ignored") != "" {
+		t.Fatal("incorrect repair checkpoint")
+	}
+	if _, err := w.CheckpointRepair(t.Context(), "exec"); err == nil {
+		t.Fatal("overwrote an existing recovery ref")
+	}
+	wsGit(t, w.Path, "reset", "--hard", "HEAD")
+	wsGit(t, w.Path, "clean", "-f", "--", "new file", ".gitignore")
+	wsGit(t, w.Path, "stash", "apply", "--index", ref)
+	if after := wsGitOut(t, w.Path, "status", "--porcelain"); after != before {
+		t.Fatalf("restored status: %q, want %q", after, before)
+	}
+}
+
 // git rm --cached on an unmodified file leaves the file on disk as untracked; the
 // index reports a staged deletion while the worktree reports an untracked file with
 // identical content. git stash push --include-untracked creates the stash and cleans

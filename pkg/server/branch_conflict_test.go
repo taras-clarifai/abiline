@@ -351,6 +351,24 @@ func checkUnpublishedBase(t *testing.T, s *Service, id, head string) runner.Work
 	return space
 }
 
+func TestIntegrationResumeWithMovedBase(t *testing.T) {
+	s := workerFixture(t)
+	setAgentScript(t, s, "echo partial > README\nexit 1")
+	first := executeIssueFixture(t, s)
+	base := gitCommit(t, s.remoteURL(""), "main")
+	advanceBase(t, s.remoteURL(""))
+	setAgentScript(t, s, "echo overwritten > README")
+	queueFollowup(t, s, first.TaskID, "103")
+	failed := executeNext(t, s, "failed")
+	if detail := executionFailure(t, s, failed.ID); detail != errSyncUnpublished.Error() {
+		t.Fatalf("unexpected failure: %s", detail)
+	}
+	space := checkUnpublishedBase(t, s, first.TaskID, base)
+	if data, err := os.ReadFile(filepath.Join(space.Path, "README")); err != nil || string(data) != "partial\n" {
+		t.Fatalf("lost local work: %q (%v)", data, err)
+	}
+}
+
 func TestIntegrationRestartBeforeFirstPush(t *testing.T) {
 	s := workerFixture(t, controlComment("103", "@abi task-restart Use pagination"), emptyPullList)
 	claim, done := startActiveRun(t, s, "echo partial > README")
@@ -418,7 +436,7 @@ git -c user.name=Fixture -c user.email=fixture@example.invalid commit -am "Unsaf
 			if err != nil || len(comments) != 2 || comments[1].ID != failed.ID {
 				t.Fatalf("missing rejection: %d %v", len(comments), err)
 			}
-			if text, err := s.resultText(comments[1]); err != nil || !strings.Contains(text, runner.ErrUnsafeChanges.Error()) {
+			if text, err := s.resultText(comments[1]); err != nil || !strings.Contains(text, "unpublished commit changes a restricted path") {
 				t.Fatalf("unsafe agent commit: %q %v", text, err)
 			}
 		})
@@ -526,15 +544,20 @@ func TestIntegrationManualRetryAfterPushConflict(t *testing.T) {
 				}
 				return
 			}
-			if !strings.Contains(text, ref) || !strings.Contains(text, "new work comment") {
+			if !strings.Contains(text, ref) || !strings.Contains(text, "new work comment") || !strings.Contains(text, "@abi continue") {
 				t.Fatalf("missing retry instructions: %q", text)
 			}
 			draft.Store(&updated)
 			reopenFixture(t, s)
 			queueFollowup(t, s, task.ID, "104")
-			setAgentScript(t, s, fmt.Sprintf(`test "$(cat README)" = external
-test "$(git show %s:README)" = candidate
-echo retried >> README`, ref))
+			s.cfg.Agent.OpenCodeCommand = []string{"/bin/sh", "-ec", `
+cat > .git/prompt
+grep -Fq 'Follow up' .git/prompt
+grep -Fq '` + ref + `' .git/prompt
+grep -Fq '` + first.CandidateSha + `' .git/prompt
+test "$(cat README)" = external
+git show ` + ref + `:README >> README
+printf '{"type":"step_finish","sessionID":"%s"}\n' "$4"`, "agent"}
 			retry := executeNext(t, s, "publishing")
 			if err := s.publishPending(ctx, time.Now().Unix()); err != nil {
 				t.Fatal(err)

@@ -44,6 +44,29 @@ func (w Workspace) verifyCandidate(ctx context.Context, execution, candidate str
 	return nil
 }
 
+func (w Workspace) conflictRef(ctx context.Context, execution string) (string, string, error) {
+	ref := "refs/abiline/unpublished/" + execution
+	saved, err := w.localGit(ctx, "for-each-ref", "--format=%(refname) %(symref)%(objectname)", ref)
+	// A symbolic ref or a child ref must not match the candidate.
+	return ref, strings.TrimPrefix(saved, ref+" "), err
+}
+
+// SavedConflict only offers the original candidate after a fast-forward from the same baseline.
+func (w Workspace) SavedConflict(ctx context.Context, execution, candidate, baseline, head string) (string, error) {
+	ref, saved, err := w.conflictRef(ctx, execution)
+	if err != nil || saved != candidate {
+		return "", err
+	}
+	if err := w.verifyCandidate(ctx, execution, candidate); err != nil {
+		return "", err
+	}
+	base, err := w.bareGit(ctx, "merge-base", "--all", candidate, head)
+	if err != nil || base != baseline {
+		return "", err
+	}
+	return ref, nil
+}
+
 // SaveConflict keeps the exact validated candidate available to the next run. Never move a dirty checkout.
 func (w Workspace) SaveConflict(ctx context.Context, execution, candidate string) (string, error) {
 	if err := w.verifyCandidate(ctx, execution, candidate); err != nil {
@@ -53,24 +76,17 @@ func (w Workspace) SaveConflict(ctx context.Context, execution, candidate string
 	if err != nil {
 		return "", err
 	}
-	if w.Published != "" && w.Expected != w.Published {
-		same, err := w.sameTree(ctx, w.Expected, w.Published)
-		if err != nil {
-			return "", err
-		}
-		if !same {
-			return "", ErrUnpublishedWorkspace
-		}
+	if err := w.verifyPublishedTree(ctx); err != nil {
+		return "", err
 	}
-	ref := "refs/abiline/unpublished/" + execution
-	saved, err := w.localGit(ctx, "for-each-ref", "--format=%(symref)%(objectname)", ref)
+	ref, saved, err := w.conflictRef(ctx, execution)
 	if err != nil || saved != "" && saved != candidate {
 		return "", errors.Join(ErrWorkspaceIdentity, err)
 	}
 	// A previous attempt may have restored the checkout before the outcome was recorded.
 	if saved == candidate && head == w.Expected {
-		if err := w.restoreSubmodulePins(ctx); err != nil {
-			return ref, w.fallbackCandidate(ctx, candidate, ErrSubmodules, err)
+		if err := w.restoreConflictPins(ctx, candidate); err != nil {
+			return ref, err
 		}
 		_, err = w.ReuseHead(ctx)
 		return ref, err
@@ -87,23 +103,24 @@ func (w Workspace) SaveConflict(ctx context.Context, execution, candidate string
 	if err := w.checkoutBranchAt(ctx, w.Expected); err != nil {
 		return "", err
 	}
-	if err := w.restoreSubmodulePins(ctx); err != nil {
-		// Restore the candidate checkout so the workspace stays in its clean at-candidate state.
-		return "", w.fallbackCandidate(ctx, candidate, ErrSubmodules, err)
+	if err := w.restoreConflictPins(ctx, candidate); err != nil {
+		return "", err
 	}
 	_, err = w.ReuseHead(ctx)
 	return ref, err
 }
 
-// fallbackCandidate restores the candidate checkout and submodule pins after a failed restore attempt.
-func (w Workspace) fallbackCandidate(ctx context.Context, candidate string, sentinel, cause error) error {
-	if err := w.checkoutBranchAt(ctx, candidate); err != nil {
-		return errors.Join(sentinel, cause, err)
+func (w Workspace) restoreConflictPins(ctx context.Context, candidate string) error {
+	cause := w.restoreSubmodulePins(ctx)
+	if cause == nil {
+		return nil
 	}
-	if err := w.restoreSubmodulePins(ctx); err != nil {
-		return errors.Join(sentinel, cause, err)
+	// If the original pins cannot be restored, return to the clean candidate checkout.
+	fallbackErr := w.checkoutBranchAt(ctx, candidate)
+	if fallbackErr == nil {
+		fallbackErr = w.restoreSubmodulePins(ctx)
 	}
-	return errors.Join(sentinel, cause)
+	return errors.Join(ErrSubmodules, cause, fallbackErr)
 }
 
 func (w Workspace) Push(ctx context.Context, pat, execution, candidate, expected string) error {

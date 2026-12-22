@@ -3,13 +3,35 @@
 package runner
 
 import (
+	"bufio"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestIntegrationOutgoingObjectBudget(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	record := sha + " blob 1048576\n" + strings.Repeat("x", 1<<20) + "\n"
+	var objects []string
+	var records []io.Reader
+	for range 64 {
+		objects = append(objects, sha)
+		records = append(records, strings.NewReader(record))
+	}
+	records = append(records, strings.NewReader(sha+" blob 1\nx\n"))
+	stream := bufio.NewReader(io.MultiReader(records...))
+	err := scanGitObjects(stream, append(objects, sha), nil)
+	if !errors.Is(err, ErrUnsafeChanges) || !strings.Contains(err.Error(), "outgoing Git objects exceed 64 MiB") {
+		t.Fatalf("unexpected object budget error: %v", err)
+	}
+	if rest, err := io.ReadAll(stream); err != nil || string(rest) != "x\n" {
+		t.Fatalf("expected to stop before the first byte over budget: %d bytes left (%v)", len(rest), err)
+	}
+}
 
 func submoduleWorkspace(t *testing.T) Workspace {
 	t.Helper()

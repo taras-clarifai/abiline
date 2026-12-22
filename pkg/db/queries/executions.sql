@@ -42,6 +42,13 @@ FROM executions WHERE sequence = coalesce(
 -- name: GetPublicationResult :one
 SELECT status, candidate_sha, error FROM executions WHERE id = ?;
 
+-- name: GetPreviousExecutionResult :one
+SELECT previous.id, previous.status, previous.error, previous.candidate_sha, previous.event_type, previous.merge_base
+FROM executions AS current JOIN executions AS previous
+  ON previous.task_id = current.task_id AND previous.sequence < current.sequence
+WHERE current.id = ?
+ORDER BY previous.sequence DESC LIMIT 1;
+
 -- name: RecordControlEvent :execrows
 INSERT INTO control_events (target_repository, event_type, event_id)
 VALUES (?, ?, ?) ON CONFLICT DO NOTHING;

@@ -17,7 +17,7 @@ import (
 )
 
 func TestIntegrationMergeBase(t *testing.T) {
-	for _, mode := range []string{"merge", "merge only", "review", "conflict", "push rejected", "checkout blocked", "agent error", "restart", "manual publish", "unsafe edit", "up to date"} {
+	for _, mode := range []string{"merge", "merge only", "review", "conflict", "push rejected", "checkout blocked", "agent error", "restart", "manual publish", "unsafe edit", "up to date", "unpublished"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			var current atomic.Pointer[runner.Workspace]
@@ -61,6 +61,22 @@ func TestIntegrationMergeBase(t *testing.T) {
 				t.Fatal(got.Body.String())
 			}
 			switch mode {
+			case "unpublished":
+				path := filepath.Join(space.Path, "README")
+				if err := os.WriteFile(path, []byte("partial"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				setAgentScript(t, s, "echo overwritten > README")
+				failed := executeNext(t, s, "failed")
+				if detail := executionFailure(t, s, failed.ID); !strings.Contains(detail, "without `abi-merge: true`") {
+					t.Fatalf("missing retry instructions: %q", detail)
+				}
+				if head, err := space.RemoteHead(ctx, ""); err != nil || head != task.PublishedSha {
+					t.Fatalf("merged over unpublished work: %s (%v)", head, err)
+				}
+				queueFollowup(t, s, task.ID, "103")
+				setAgentScript(t, s, `test "$(cat README)" = partial`)
+				executeNext(t, s, "publishing")
 			case "restart":
 				claim, err := s.claim(ctx)
 				if err != nil {
@@ -173,7 +189,7 @@ func TestIntegrationMergeBase(t *testing.T) {
 				setAgentScript(t, s, `echo private > .env.production
 git -c user.name=Agent -c user.email=agent@example.invalid commit -am "Private edit"`)
 				executeNext(t, s, "failed")
-				if _, err := publishWithWorkers(t, s, task.ID); err == nil || !strings.Contains(err.Error(), runner.ErrUnsafeChanges.Error()) {
+				if _, err := publishWithWorkers(t, s, task.ID); err == nil || !strings.Contains(err.Error(), "unpublished commit changes a restricted path") {
 					t.Fatalf("unsafe manual publication: %v", err)
 				}
 			default:

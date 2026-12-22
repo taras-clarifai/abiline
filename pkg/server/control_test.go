@@ -999,6 +999,57 @@ func TestIntegrationRestartPreservesInterruptedFiles(t *testing.T) {
 	}
 }
 
+func TestIntegrationFailedShelvingBlocksFollowup(t *testing.T) {
+	for _, control := range []struct {
+		name    string
+		comment string
+		request string
+	}{
+		{"stop", "@abi task-stop", strings.Replace(issueStatus, "status", "stop", 1)},
+		{"restart", "@abi task-restart Use pagination", restartRequest},
+	} {
+		t.Run(control.name, func(t *testing.T) {
+			s := workerFixture(t, controlComment("103", control.comment), emptyPullList)
+			s.cfg.Workspace.GitCommand = []string{"/bin/sh", "-ec", `case " $* " in *" stash "*) exit 1 ;; esac
+exec /usr/bin/git "$@"`, "git"}
+			claim, done := startActiveRun(t, s, "echo stopped > README")
+			queueFollowup(t, s, claim.TaskID, "104")
+			if got := post(s.Handler(), "/tasks/control", "key", control.request); got.Code != 204 {
+				t.Fatal(got.Code, got.Body.String())
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if detail := executionFailure(t, s, claim.ID); !strings.Contains(detail, "reconciliation") {
+				t.Fatal(detail)
+			}
+			reopenFixture(t, s)
+			setAgentScript(t, s, "echo overwritten > README")
+			next := executeNext(t, s, "failed")
+			if detail := executionFailure(t, s, next.ID); !strings.Contains(detail, "reconciliation") {
+				t.Fatal(detail)
+			}
+			path := filepath.Join(s.cfg.WorktreesPath, claim.TaskID)
+			if data, err := os.ReadFile(filepath.Join(path, "README")); err != nil || string(data) != "stopped\n" {
+				t.Fatalf("stopped changes were overwritten: %q (%v)", data, err)
+			}
+			if _, err := s.queueManualPublish(t.Context(), claim.TaskID); !errors.Is(err, errCheckoutHold) {
+				t.Fatalf("manual publication bypassed the hold: %v", err)
+			}
+			fixtureGit(t, path, "restore", "README")
+			if _, _, err := s.prepare(t.Context(), claim.TaskID); err != nil {
+				t.Fatalf("reconciled checkout still blocked: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(path, "README"), []byte("new work"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if state, _, err := s.prepare(t.Context(), claim.TaskID); err != nil || !state.Unpublished() {
+				t.Fatalf("could not resume new work: %v", err)
+			}
+		})
+	}
+}
+
 func TestIntegrationUnsafeRestartRequiresReconciliation(t *testing.T) {
 	service := workerFixture(t, controlComment("103", "@abi task-restart Use pagination"))
 	claim, done := startActiveRun(t, service, "echo partial > README\ngit checkout -qb other")

@@ -278,17 +278,25 @@ func (s *Service) ensureResultComment(ctx context.Context, execution db.ListPend
 	return s.publishComment(ctx, target, text+"\n\n"+marker)
 }
 
+func (s *Service) executionErrorDetail(id string, encrypted []byte) (string, error) {
+	detail, err := s.cipher.Open("executions", id, "error", encrypted)
+	if err != nil {
+		return "", errTaskData
+	}
+	return truncateComment(s.redact(detail), 1000), nil
+}
+
 func (s *Service) resultText(execution db.ListPendingCommentsRow) (string, error) {
 	const reportLimit = 8000
 	const noChecks = "\n\nChecks: none reported."
 
 	text := "Execution " + execution.Status + "."
 	if execution.Error != nil {
-		detail, err := s.cipher.Open("executions", execution.ID, "error", execution.Error)
+		detail, err := s.executionErrorDetail(execution.ID, execution.Error)
 		if err != nil {
-			return "", errTaskData
+			return "", err
 		}
-		text += "\n\n" + truncateComment(s.redact(detail), 1000)
+		text += "\n\n" + detail
 	}
 	if execution.Result == nil {
 		text += noChecks
@@ -321,15 +329,23 @@ func truncateComment(text string, limit int) string {
 }
 
 func (s *Service) redact(text string) string {
-	return redactValues(text, s.secretValues(s.passthroughEnvironment()))
+	return redactValues(text, secretValues(s.serviceSecrets(s.passthroughEnvironment()), nil))
 }
 
-func (s *Service) secretValues(environment map[string]string, excludeNames ...string) []string {
-	secrets := []string{s.cfg.APIKey, os.Getenv("TASK_ENCRYPTION_KEY")}
+func (s *Service) serviceSecrets(passthrough map[string]string) []string {
+	secrets := []string{s.cfg.APIKey}
 	for _, service := range s.controller.services {
 		secrets = append(secrets, service.cfg.GitToken)
 	}
-	for name, value := range environment {
+	for _, value := range passthrough {
+		secrets = append(secrets, value)
+	}
+	return secrets
+}
+
+func secretValues(service []string, setup map[string]string, excludeNames ...string) []string {
+	secrets := append(slices.Clip(service), os.Getenv("TASK_ENCRYPTION_KEY"))
+	for name, value := range setup {
 		if !slices.Contains(excludeNames, name) {
 			secrets = append(secrets, value)
 		}
@@ -360,11 +376,17 @@ func redactValues(text string, secrets []string) string {
 	return strings.NewReplacer(replacements...).Replace(text)
 }
 
-func withAgentReport(outcome, summary string) string {
-	if summary == "" {
-		return outcome
+func (outcome agentOutcome) report(message string) string {
+	if saved := outcome.checkpoint; saved.Ref != "" {
+		message = strings.TrimSpace(message + " Local work before branch repair was saved as `" + saved.Ref + "` (`" + saved.SHA + "`).")
 	}
-	return outcome + "\n\nAgent report:\n\n" + summary
+	if message == "" {
+		return outcome.summary
+	}
+	if outcome.summary == "" {
+		return message
+	}
+	return message + "\n\nAgent report:\n\n" + outcome.summary
 }
 
 func retrySeconds(attempt int64) int64 {

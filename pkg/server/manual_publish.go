@@ -64,8 +64,8 @@ func (s *Service) queueManualPublish(ctx context.Context, taskID string) (string
 		s.logError(ctx, "cannot inspect workspace for manual publication", err)
 		return "", safePhaseError(err, errWorkspace)
 	}
-	if !changed {
-		return "", nil
+	if err := s.checkCheckoutHold(ctx, &task, changed); err != nil || !changed {
+		return "", err
 	}
 	request := manualPublishRequest(task)
 	digest, err := s.submissionDigest(request)
@@ -115,6 +115,9 @@ func (s *Service) executeManualPublish(ctx context.Context, execution db.GetExec
 	if task.SessionID == "" || task.AfterCreateState != "done" {
 		return false, errInitializationUnresolved
 	}
+	if task.RequireCleanCheckout {
+		return false, errCheckoutHold
+	}
 	space, err := s.manualPublishWorkspace(ctx, task)
 	if err != nil {
 		return false, err
@@ -127,7 +130,7 @@ func (s *Service) executeManualPublish(ctx context.Context, execution db.GetExec
 	if err := s.checkExecutionUpdate(ctx, "start manual publication", rows, err); err != nil {
 		return false, err
 	}
-	return s.preparePublication(ctx, execution, space, env, "")
+	return s.preparePublication(ctx, execution, space, runner.WorkspaceState{}, env, agentOutcome{})
 }
 
 // Verify the remote without syncing or replacing a checkout containing the operator's work.
