@@ -67,15 +67,13 @@ The new server rejects direct `jai` commands for OpenCode, Git and hooks that la
 
 ### Optional: Add shared OpenCode skills
 
-Clone [agent-skills](https://github.com/addyosmani/agent-skills) once on the host. Run the following commands in the same Bash shell as the `as_abiline` and `agent` helpers from step 2.
+Install `skills/`, `agents/`, `commands/` and `references/` together from [agent-skills](https://github.com/addyosmani/agent-skills). OpenCode discovers [slash commands](https://opencode.ai/docs/commands) as Markdown. The install block uses Python 3.11+ on the host to convert the upstream TOML commands to `.md` files alongside the originals. Clone the repository once and use the same Bash shell as the `as_abiline` and `agent` helpers from step 2.
 
 ```sh
 git clone https://github.com/addyosmani/agent-skills.git "$HOME/agent-skills"
 ```
 
-The archive already contains `skills/`. Extract it into `/home/abiline/.config/opencode` on the host to install all 26 skills as `skills/<id>/SKILL.md`. To install only selected [skill directories](https://github.com/addyosmani/agent-skills/tree/0.6.19/skills), replace `skills/` after `--` with, for example, `skills/code-review-and-quality skills/test-driven-development`. Extraction overwrites matching files, so keep local skills under different IDs.
-
-If you used the previous instructions, move the old `skills/addyosmani/` group outside the discovery path first to avoid duplicate IDs:
+If an older installation created `skills/addyosmani/`, move it outside the discovery path once to avoid duplicate IDs:
 
 ```bash
 as_abiline bash -ec '
@@ -87,37 +85,67 @@ as_abiline bash -ec '
 '
 ```
 
-Install the skills, then check the files on the host and in the login jail:
+For both installation and updates, set `ref=HEAD` for the latest commit on the remote default branch or `ref=refs/tags/0.6.19` for a [specific release](https://github.com/addyosmani/agent-skills/tags). Each run fetches the selected revision and extracts all four directories directly into `/home/abiline/.config/opencode`. Matching files are overwritten. Keep local files under different names and remove obsolete files separately.
 
 ```bash
 (
   set -eo pipefail
+  ref=HEAD
+  cd "$HOME/agent-skills"
+  git fetch origin "$ref"
+  commit=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+  git log -1 --oneline "$commit"
   config=/home/abiline/.config/opencode
-  git -C "$HOME/agent-skills" archive 0.6.19 -- skills/ |
+  git archive "$commit" -- skills/ agents/ commands/ references/ |
     as_abiline tar -xf - -C "$config"
-  as_abiline ls -1 "$config/skills"
-  agent ls -1 "$config/skills"
+  git ls-tree -r --name-only "$commit" -- commands/ | as_abiline python3 -c '
+import json, sys, tomllib
+from pathlib import Path
+
+for name in sys.stdin:
+    src = Path(sys.argv[1]) / name.rstrip("\n")
+    if src.suffix != ".toml":
+        continue
+    cmd = tomllib.loads(src.read_text(encoding="utf-8"))
+    description = json.dumps(cmd["description"], ensure_ascii=False)
+    text = f"---\ndescription: {description}\n---\n\n" + cmd["prompt"]
+    src.with_suffix(".md").write_text(text, encoding="utf-8")
+' "$config"
+  as_abiline ls -1 "$config"/{skills,agents,commands,references}
+  agent ls -1 "$config"/{skills,agents,commands,references}
   agent env OPENCODE_LOG_LEVEL=DEBUG opencode models --standalone --print-logs 2>&1 |
     grep "skill source loaded.*/opencode/skills"
 )
 ```
 
-Both listings should show the same skill directories. If only the host shows them, check for `rdir .config/opencode` in `/home/abiline/.jai/opencode.conf`. Look for the installed IDs in the `skills` list in the log. Request a [skill](https://opencode.ai/docs/skills) by ID in a comment or in the repository's `AGENTS.md`.
+The host and login jail should list the same files in all four directories. If only the host shows them, check for `rdir .config/opencode` in `/home/abiline/.jai/opencode.conf`. Look for the installed IDs in the `skills` list in the log. Request a [skill](https://opencode.ai/docs/skills) by ID in a comment or in the repository's `AGENTS.md`.
 
-To update, run `git -C "$HOME/agent-skills" fetch --tags origin`, review the [new tag](https://github.com/addyosmani/agent-skills/tags) and rerun the install block with that tag. Remove obsolete files or skills separately.
+Check that both listings include `commands/planning.md` alongside `commands/planning.toml`. In an [interactive OpenCode session](#opencode-session), type `/` and look for `/planning`, `/spec` and `/ship`. Use `/reload` if the session was open during installation. Abiline sends issue comments as prompt text, so ask for the corresponding skill by ID there, for example `@abi Use the planning-and-task-breakdown skill to plan this change.`
 
 ### Optional: Install RTK
 
-To shorten shell command output, download the [RTK v1.3.0 release](https://github.com/rtk-ai/rtk/releases/tag/v1.3.0) for your server and extract `rtk` into `$HOME/Downloads`. Install it alongside OpenCode and configure its hook as the service user on the host:
+RTK shortens shell command output. Install the binary alongside OpenCode and generate its plugin as `abiline` on the host. The login and task jails share `/home/abiline/.config/opencode/plugins/rtk.ts` read-only. RTK history is private to each task.
 
-```sh
-sudo install -o root -g root -m 0755 "$HOME/Downloads/rtk" /opt/abiline/bin/rtk
-as_abiline /opt/abiline/bin/rtk init -g --opencode --hook-only --no-patch
-agent rtk --version
-agent rtk hook opencode --agent build 'git status'
+Run the [official RTK installer](https://github.com/rtk-ai/rtk/blob/master/install.sh) on the server as your own user. It detects the architecture, selects the release asset and verifies its checksum. Use the same block for updates. The installer defaults to the latest release; to pin a version, run `export RTK_VERSION=v1.3.0` first.
+
+```bash
+(
+  set -eo pipefail
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh |
+    RTK_INSTALL_DIR="$tmp" PATH="$tmp:$PATH" sh
+  sudo install -o root -g root -m 0755 "$tmp/rtk" /opt/abiline/bin/rtk
+  as_abiline env PATH=/opt/abiline/bin:/usr/local/bin:/usr/bin:/bin \
+    rtk init -g --opencode --hook-only --no-patch
+  agent rtk --version
+  agent rtk hook opencode --agent build 'git status'
+  agent opencode models --standalone --print-logs 2>&1 |
+    grep 'loading plugin.*/plugins/rtk.ts'
+)
 ```
 
-Expect `rtk 1.3.0` and `{"command":"rtk git status"}`. RTK history is private to each task.
+Expect the installed version, `{"command":"rtk git status"}` and an OpenCode log entry loading `plugins/rtk.ts`. The manual `settings.json` step printed by RTK is for Claude Code only. Abiline starts a new standalone OpenCode process on each run.
 
 ## 3. Configure the server
 
