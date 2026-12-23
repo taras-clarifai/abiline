@@ -556,7 +556,11 @@ func (s *Service) recordPublishedHead(ctx context.Context, taskID, head string) 
 func (s *Service) createDraftPR(ctx context.Context, task db.Task) (*pullRequest, error) {
 	issue := fmt.Sprintf("%s#%d", task.OriginRepository, task.OriginNumber)
 	s.logger.DebugContext(ctx, "creating draft pull request", "branch", task.Branch, "base_branch", task.BaseBranch)
-	pull, err := s.createDraft(ctx, task, "Implement "+issue, "Closes "+issue+"\n\n"+publicationMarker(task.ID))
+	reference := "Closes "
+	if task.KeepOpen {
+		reference = "Related to "
+	}
+	pull, err := s.createDraft(ctx, task, "Implement "+issue, reference+issue+"\n\n"+publicationMarker(task.ID))
 	if !errors.Is(err, errDraftRejected) {
 		return pull, err
 	}
@@ -620,6 +624,18 @@ func (s *Service) recordPublicationResult(ctx context.Context, execution db.List
 		}
 		if execution.Result == nil {
 			outcome.Result = s.cipher.Seal("executions", execution.ID, "result", "Published the validated commit.")
+		}
+		if result.pullClosed && execution.OriginType == targetIssue {
+			if err := q.MarkLinkedPullClosed(ctx, db.MarkLinkedPullClosedParams{
+				ID:               execution.TaskID,
+				SourceRepository: execution.SourceRepository,
+				PullNumber: sql.NullInt64{
+					Int64: int64(result.pullNumber),
+					Valid: true,
+				},
+			}); err != nil {
+				return err
+			}
 		}
 		return s.recordOutcome(ctx, q, execution.TaskID, outcome)
 	})

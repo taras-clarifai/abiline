@@ -13,6 +13,7 @@ import (
 type provider interface {
 	retryable(error) bool
 	issue(context.Context, string, int) (issueInfo, error)
+	verifyIssueEditor(context.Context, issueInfo) error
 	comment(context.Context, common.Target, int64) (commentInfo, error)
 	verifySource(context.Context, *common.IssueSource) error
 	verifyWritableHead(context.Context, string, string, string) error
@@ -73,7 +74,8 @@ func (s *Service) verifiedWorkspaceHead(ctx context.Context, repo, ref, expected
 type issueInfo struct {
 	id, authorID               int64
 	title, body, author, state string
-	bot                        bool
+	nodeID                     string
+	bot, updated               bool
 }
 
 type commentInfo struct {

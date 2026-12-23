@@ -158,26 +158,64 @@ func (s *Service) reserveVerified(ctx context.Context, request common.InitReques
 	if pull != nil {
 		return s.reserveNewPull(ctx, request, pull)
 	}
-	source := request.Source
-	if source == nil {
-		source = request.NewIssueSource
-		if source == nil || !s.validateIssueSource(source, true) {
-			return common.InitResponse{}, reject(errInvalidRequest, "a new issue task requires a valid source repository and optional base branch")
-		}
-	}
-	if err := s.verifySource(ctx, source); err != nil {
+	if err := s.verifyNewIssueSource(ctx, request); err != nil {
 		return common.InitResponse{}, err
 	}
 	lock := s.admissionLock(t)
 	lock.Lock()
 	defer lock.Unlock()
-	if err := s.verifyIssueState(ctx, t.Repository, t.Number, "open"); err != nil {
+	issue, err := s.verifiedIssue(ctx, t.Repository, t.Number, "open")
+	if err != nil {
 		return common.InitResponse{}, err
 	}
-	return s.insertReservation(ctx, request, nil)
+	keepOpen, err := s.reservationKeepOpen(ctx, issue, request.Event.Type)
+	if err != nil {
+		return common.InitResponse{}, err
+	}
+	return s.insertReservation(ctx, request, nil, keepOpen)
 }
 
-func (s *Service) insertReservation(ctx context.Context, request common.InitRequest, pull *pullRequest) (common.InitResponse, error) {
+func (s *Service) reservationKeepOpen(ctx context.Context, issue issueInfo, eventType string) (bool, error) {
+	_, directives, _ := mention.ParseIssueBody(issue.body, s.cfg.ControlBot)
+	if len(directives.KeepOpens) == 0 {
+		return false, nil
+	}
+	if err := s.authorizeIssueDescription(ctx, issue); err != nil {
+		// An independently authorized comment does not grant authority to the issue author.
+		if eventType == eventIssueComment && (errors.Is(err, errNotAllowed) || errors.Is(err, errAutomatedEvent)) {
+			return false, nil
+		}
+		return false, err
+	}
+	keepOpen, err := directives.KeepOpen()
+	if err != nil {
+		return false, reject(errInvalidRequest, err.Error())
+	}
+	return keepOpen, nil
+}
+
+func (s *Service) authorizeIssueDescription(ctx context.Context, issue issueInfo) error {
+	if issue.state != "open" || issue.id <= 0 || issue.bot {
+		return errNotAllowed
+	}
+	if err := s.authorizeTrigger(ctx, issue.authorID, issue.author); err != nil {
+		return err
+	}
+	return s.verifyIssueEditor(ctx, issue)
+}
+
+func (s *Service) verifyNewIssueSource(ctx context.Context, request common.InitRequest) error {
+	if request.Source != nil {
+		return s.verifySource(ctx, request.Source)
+	}
+	source := request.NewIssueSource
+	if source == nil || !s.validateIssueSource(source, true) {
+		return reject(errInvalidRequest, "a new issue task requires a valid source repository and optional base branch")
+	}
+	return s.verifySource(ctx, source)
+}
+
+func (s *Service) reservationParams(request common.InitRequest, pull *pullRequest, keepOpen bool) (db.ReserveTaskParams, error) {
 	params := db.ReserveTaskParams{
 		ID:               "task_" + uuid.NewString(),
 		OriginType:       request.Target.Type,
@@ -189,6 +227,7 @@ func (s *Service) insertReservation(ctx context.Context, request common.InitRequ
 		Submodules:       request.Submodules,
 		Tag:              request.Tag,
 		Effort:           request.Effort,
+		KeepOpen:         keepOpen,
 	}
 	if pull != nil {
 		params.SourceRepository = request.Target.Repository
@@ -210,10 +249,18 @@ func (s *Service) insertReservation(ctx context.Context, request common.InitRequ
 	}
 	tag, err := s.cfg.taskTag(params.Tag, params.SourceRepository)
 	if err != nil {
-		return common.InitResponse{}, err
+		return db.ReserveTaskParams{}, err
 	}
 	params.TagSetup = len(tag.Setup) != 0
 	params.TagCleanup = len(tag.Cleanup) != 0
+	return params, nil
+}
+
+func (s *Service) insertReservation(ctx context.Context, request common.InitRequest, pull *pullRequest, keepOpen bool) (common.InitResponse, error) {
+	params, err := s.reservationParams(request, pull, keepOpen)
+	if err != nil {
+		return common.InitResponse{}, err
+	}
 	var rows int64
 	err = s.queueTransaction(ctx, func(q *db.Queries) error {
 		var err error
@@ -242,11 +289,15 @@ func (s *Service) insertReservation(ctx context.Context, request common.InitRequ
 	return reply, err
 }
 
+func awaitingInitialSubmission(task db.Task) bool {
+	return !task.InitializedAt.Valid && task.Lifecycle == lifecycleOpen && !pastExpiry(task)
+}
+
 func checkTaskEvent(task db.Task, event common.TriggerEvent) error {
 	if task.InitialEventType == event.Type && task.InitialEventID == event.ID {
 		return nil
 	}
-	if !task.InitializedAt.Valid && task.Lifecycle == lifecycleOpen && !pastExpiry(task) {
+	if awaitingInitialSubmission(task) {
 		return reject(errConflict, "task is waiting for its initial submission; rerun the original workflow")
 	}
 	if event.Type == common.EventIssueOpened {
@@ -344,6 +395,9 @@ func (s *Service) issueStart(ctx context.Context, issue issueInfo, event common.
 	}
 	if issue.bot {
 		return "", mention.Directives{}, errAutomatedEvent
+	}
+	if s.cfg.GitLab != nil && issue.updated {
+		return "", mention.Directives{}, errNotAllowed
 	}
 	if err := s.authorizeTrigger(ctx, issue.authorID, issue.author); err != nil {
 		return "", mention.Directives{}, err

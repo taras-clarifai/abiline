@@ -130,4 +130,5 @@ type Task struct {
 	WorkspaceCleanup         bool
 	WorkspaceSecrets         []byte
 	RequireCleanCheckout     bool
+	KeepOpen                 bool
 }

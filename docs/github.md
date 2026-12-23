@@ -97,6 +97,14 @@ From an allowed account, post a new comment on an open test issue:
 
 See [task commands and issue options](tasks.md).
 
+## Schedule a recurring issue
+
+1. Put the [recurring request](tasks.md#recurring-issues) and `abi-keep-open: true` in the description of an existing open issue.
+2. Copy [scheduled.yml](workflows/standalone/scheduled.yml) to `.github/workflows/` in the issue repository. Replace `42` with the issue number and adjust the cron schedule (Mondays at 06:17 UTC by default). Commit to the protected default branch.
+3. To try it now, choose **Actions > Abiline recurring issue > Run workflow** on the default branch from an account in `ABI_ALLOWED_USERS`. Check the issue for the result.
+
+`abi-cli run --issue 42` uses `GITHUB_REPOSITORY`, `GITHUB_RUN_ID` and the existing `abi` environment. The server reads the issue with its own GitHub credentials and uses GraphQL to verify the description and its editor for every new run. Set `github.allowed_usernames` explicitly to restrict who can write recurring requests. For a new task, the source defaults to the issue repository's default branch. Use `abi-repo`, `abi-tag` and `abi-effort` in the issue to configure it.
+
 ## Request changes in a review
 
 Add inline comments, then submit **Comment** or **Request changes** on the latest commit. Start the review body with a request:

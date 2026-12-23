@@ -2,8 +2,8 @@
 INSERT INTO tasks (
     id, origin_type, origin_repository, origin_number,
     source_repository, base_branch, initial_event_type, initial_event_id, expires_at,
-    branch, pull_number, expected_sha, published_sha, submodules, tag, tag_setup, tag_cleanup, effort
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    branch, pull_number, expected_sha, published_sha, submodules, tag, tag_setup, tag_cleanup, effort, keep_open
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT DO NOTHING;
 
 -- name: GetTaskByOrigin :one
@@ -13,7 +13,7 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
        label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup,
-       workspace_secrets, require_clean_checkout
+       workspace_secrets, require_clean_checkout, keep_open
 FROM tasks
 WHERE origin_repository = ? AND origin_type = ? AND origin_number = ?;
 
@@ -24,7 +24,7 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
        label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup,
-       workspace_secrets, require_clean_checkout
+       workspace_secrets, require_clean_checkout, keep_open
 FROM tasks WHERE id = ?;
 
 -- name: GetTaskSession :one
@@ -41,8 +41,24 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
        label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup,
-       workspace_secrets, require_clean_checkout
+       workspace_secrets, require_clean_checkout, keep_open
 FROM tasks WHERE source_repository = ? AND pull_number = ?;
+
+-- name: EnableKeepOpen :exec
+UPDATE tasks SET keep_open = 1 WHERE id = ? AND origin_type = 'issue';
+
+-- Remember the closure while queued work drains. Replacing the linked branch clears the marker.
+-- name: MarkLinkedPullClosed :exec
+UPDATE tasks SET finalization_reason = 'pr_closed'
+WHERE id = ? AND source_repository = ? AND pull_number = ? AND keep_open AND lifecycle = 'open';
+
+-- name: FinalizeClosedPullIfIdle :exec
+UPDATE tasks SET lifecycle = 'finalizing'
+WHERE tasks.id = ? AND lifecycle = 'open' AND keep_open AND finalization_reason = 'pr_closed'
+AND NOT EXISTS (
+    SELECT 1 FROM executions WHERE task_id = tasks.id
+    AND status IN ('queued', 'preparing', 'running', 'publishing', 'reconciling')
+);
 
 -- name: CompleteInitialization :exec
 UPDATE tasks SET initialized_at = unixepoch(), initial_event_type = ?, initial_event_id = ?
@@ -151,7 +167,7 @@ AND EXISTS (SELECT 1 FROM executions WHERE task_id = tasks.id AND status = 'queu
 UPDATE tasks SET branch = ?, session_id = ?, expected_sha = ? WHERE id = ?;
 
 -- name: ReplaceClosedIssueBranch :execrows
-UPDATE tasks SET branch = ?, pull_number = NULL, published_sha = '', expected_sha = ''
+UPDATE tasks SET branch = ?, pull_number = NULL, published_sha = '', expected_sha = '', finalization_reason = NULL
 WHERE id = ? AND origin_type = 'issue' AND pull_number = ? AND session_id = '' AND lifecycle = 'open';
 
 -- name: RecordWorkspaceHead :exec

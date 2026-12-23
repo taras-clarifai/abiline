@@ -178,6 +178,7 @@ func (c *Controller) handler(limit rate.Limit) http.Handler {
 		return common.BearerAuth(s.cfg.APIKey, s.limitRequests(authenticated, nil, logged), denied)
 	}
 	mux := http.NewServeMux()
+	mux.Handle("POST "+common.EndpointTasksRun, protected(c.runIssue))
 	for _, service := range c.services {
 		if host, ok := service.provider.(*gitLabHost); ok {
 			mux.Handle("POST "+common.EndpointEvents, protected(service.gitLabEvent(host)))

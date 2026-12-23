@@ -2,13 +2,16 @@ package abicli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 
 	"github.com/google/go-github/v93/github"
+	"gitlab.com/intmaker/abiline/pkg/common"
 )
 
 var errUsage = errors.New("invalid arguments (see abi-cli --help)")
@@ -19,13 +22,17 @@ func Run(ctx context.Context, args []string, log io.Writer) error {
 
 func run(ctx context.Context, args []string, log io.Writer, gh *github.Client) error {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
-		fmt.Fprintln(log, "Usage: abi-cli <init|submit|finalize|gitlab> [options]")
+		fmt.Fprintln(log, "Usage: abi-cli <init|submit|finalize|gitlab|run> [options]")
+		fmt.Fprintln(log, "       abi-cli run --issue NUMBER [--project-id GITLAB_PROJECT_ID]")
+		fmt.Fprintln(log, "       run uses GITHUB_REPOSITORY and GITHUB_RUN_ID or CI_PROJECT_ID and CI_PIPELINE_ID")
 		return nil
 	}
 	if len(args) == 0 {
 		return errUsage
 	}
 	switch args[0] {
+	case "run":
+		return runIssue(ctx, args[1:], log)
 	case "gitlab":
 		return dispatchGitLab(ctx, args[1:], log)
 	case "init":
@@ -37,6 +44,46 @@ func run(ctx context.Context, args []string, log io.Writer, gh *github.Client) e
 	default:
 		return errUsage
 	}
+}
+
+func runIssue(ctx context.Context, args []string, log io.Writer) error {
+	flags := flag.NewFlagSet("abi-cli run", flag.ContinueOnError)
+	flags.SetOutput(log)
+	var request common.RunRequest
+	flags.IntVar(&request.Issue, "issue", 0, "number of an issue with abi-keep-open: true")
+	project := flags.String("project-id", os.Getenv("CI_PROJECT_ID"), "GitLab tracker project ID (defaults to CI_PROJECT_ID)")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 || request.Issue <= 0 {
+		return errUsage
+	}
+	request.Repository = os.Getenv("GITHUB_REPOSITORY")
+	runID := os.Getenv("GITHUB_RUN_ID")
+	if *project != "" {
+		id, err := strconv.ParseInt(*project, 10, 64)
+		if err != nil || id <= 0 || request.Repository != "" {
+			return errUsage
+		}
+		request.ProjectID = id
+		runID = os.Getenv("CI_PIPELINE_ID")
+	} else if !common.ValidateGitHubRepository(request.Repository) {
+		return errUsage
+	}
+	id, err := strconv.ParseInt(runID, 10, 64)
+	if err != nil || id <= 0 {
+		return errUsage
+	}
+	request.RunID = id
+	client, err := newAPI(log)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(request)
+	if err != nil {
+		return err
+	}
+	return client.submitWithRetry(ctx, common.EndpointTasksRun, body, "")
 }
 
 func finalize(ctx context.Context, args []string, log io.Writer) error {

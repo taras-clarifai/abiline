@@ -100,6 +100,40 @@ func TestIssueStartMarkdownBoundaries(t *testing.T) {
 	}
 }
 
+func TestRecurringIssue(t *testing.T) {
+	const body = "Check links\n\nabi-keep-open: true\nabi-repo: team/code\nabi-effort: easy"
+	message, directives, start := ParseIssueBody(body, "abi")
+	keep, err := directives.KeepOpen()
+	if err != nil || !keep || start || message != "Check links" || !slices.Equal(directives.Repos, []string{"team/code"}) ||
+		!slices.Equal(directives.Efforts, []string{"easy"}) {
+		t.Fatalf("scheduled description: %q %+v start=%t err=%v", message, directives, start, err)
+	}
+	if got, _ := ParseIssueStart(body, "Title", "abi"); got != "" {
+		t.Fatalf("directive alone triggered opening request %q", got)
+	}
+	if got, d := ParseIssueStart("@abi task-start\n"+body, "Title", "abi"); got != "Check links" || len(d.KeepOpens) != 1 {
+		t.Fatalf("explicit start: %q %+v", got, d)
+	}
+	if got := ContextText(body, "abi", true); got != "Check links" {
+		t.Fatalf("directives leaked into context: %q", got)
+	}
+	for _, line := range []string{
+		"abi-keep-open: false", "> abi-keep-open: true", "    abi-keep-open: true",
+		"<!-- abi-keep-open: true -->", "```\nabi-keep-open: true\n```",
+	} {
+		_, d, _ := ParseIssueBody("Check links\n\n"+line, "abi")
+		if keep, err := d.KeepOpen(); keep || err != nil {
+			t.Errorf("%q: keep=%t err=%v", line, keep, err)
+		}
+	}
+	for _, line := range []string{"abi-keep-open: yes", "abi-keep-open: true\nabi-keep-open: false"} {
+		_, d, _ := ParseIssueBody("Check links\n"+line, "abi")
+		if _, err := d.KeepOpen(); err == nil {
+			t.Errorf("accepted %q", line)
+		}
+	}
+}
+
 func TestIssueDirectivesInDescriptionsAndComments(t *testing.T) {
 	for _, body := range []string{
 		"- Fix API\nabi-repo: org/code\nabi-tag: db",

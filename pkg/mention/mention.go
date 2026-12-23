@@ -13,10 +13,11 @@ import (
 const DefaultBot = "abi"
 
 type Directives struct {
-	Repos   []string
-	Tags    []string
-	Efforts []string
-	Merges  []string
+	Repos     []string
+	Tags      []string
+	Efforts   []string
+	Merges    []string
+	KeepOpens []string
 }
 
 var (
@@ -24,16 +25,25 @@ var (
 	errTagDirective    = errors.New("use a single abi-tag: name line to select the task tag")
 	errEffortDirective = errors.New("use a single abi-effort: line with easy, default or hard")
 	errMergeDirective  = errors.New("use a single abi-merge: line with true or false")
+	errKeepOpen        = errors.New("use a single abi-keep-open: line with true or false")
 )
 
 func (d Directives) MergeBase() (bool, error) {
-	if len(d.Merges) == 0 {
+	return boolDirective(d.Merges, errMergeDirective)
+}
+
+func (d Directives) KeepOpen() (bool, error) {
+	return boolDirective(d.KeepOpens, errKeepOpen)
+}
+
+func boolDirective(values []string, invalid error) (bool, error) {
+	if len(values) == 0 {
 		return false, nil
 	}
-	if len(d.Merges) != 1 || d.Merges[0] != "true" && d.Merges[0] != "false" {
-		return false, errMergeDirective
+	if len(values) != 1 || values[0] != "true" && values[0] != "false" {
+		return false, invalid
 	}
-	return d.Merges[0] == "true", nil
+	return values[0] == "true", nil
 }
 
 func (d Directives) Repository(validRepo func(string) bool) (string, error) {
@@ -177,7 +187,7 @@ func ParseIssueStart(body, title, bot string) (string, Directives) {
 }
 
 func ParseIssueBody(body, bot string) (string, Directives, bool) {
-	if !strings.Contains(body, "@") {
+	if !strings.Contains(body, "@") && !strings.Contains(body, "abi-keep-open:") {
 		return PlainText(body), Directives{}, false
 	}
 	if len(body) > MaxInputBytes {
@@ -189,15 +199,15 @@ func ParseIssueBody(body, bot string) (string, Directives, bool) {
 	}
 	omit := make([]bool, len(body))
 	directives, starts := omitIssueLines(body, bot, issueDescription, plain, omit)
-	if starts != 1 {
+	if starts > 1 || starts == 0 && len(directives.KeepOpens) == 0 {
 		return PlainText(body), Directives{}, false
 	}
-	return plainText(body, omit), directives, true
+	return plainText(body, omit), directives, starts == 1
 }
 
 // ContextText removes task command lines without using them to decide what to dispatch.
 func ContextText(body, bot string, issueDescriptionBody bool) string {
-	if !strings.Contains(body, "@") {
+	if !strings.Contains(body, "@") && !(issueDescriptionBody && strings.Contains(body, "abi-keep-open:")) {
 		return PlainText(body)
 	}
 	if len(body) > MaxInputBytes {
@@ -209,8 +219,8 @@ func ContextText(body, bot string, issueDescriptionBody bool) string {
 	}
 	omit := make([]bool, len(body))
 	if issueDescriptionBody {
-		_, starts := omitIssueLines(body, bot, issueDescription, plain, omit)
-		if starts != 1 {
+		d, starts := omitIssueLines(body, bot, issueDescription, plain, omit)
+		if starts != 1 && len(d.KeepOpens) == 0 {
 			clear(omit)
 		}
 	}
@@ -297,6 +307,8 @@ func omitIssueLines(body, bot string, mode issueMode, plain, omit []bool) (Direc
 			directives.Tags = append(directives.Tags, PlainText(value))
 		case ok && key == "abi-effort":
 			directives.Efforts = append(directives.Efforts, PlainText(value))
+		case mode == issueDescription && ok && key == "abi-keep-open":
+			directives.KeepOpens = append(directives.KeepOpens, strings.TrimSpace(value))
 		case mode == issueDescription:
 			if command, _ := taskCommand(line, bot); command != "start" {
 				continue

@@ -361,27 +361,42 @@ func submit(ctx context.Context, args []string, log io.Writer) error {
 }
 
 func (a *api) queue(ctx context.Context, body []byte, taskID string) error {
-	err := a.sendSubmission(ctx, body, taskID)
-	var status responseError
-	if errors.Is(err, errTransport) || errors.Is(err, errInvalidSubmit) ||
-		errors.As(err, &status) && status.status >= 500 {
-		fmt.Fprintln(a.log, "Submission receipt uncertain; replaying the saved request once")
-		err = a.sendSubmission(ctx, body, taskID)
-	}
-	if err != nil {
+	if err := a.submitWithRetry(ctx, common.EndpointTasks, body, taskID); err != nil {
 		return fmt.Errorf("submit %s: %w (the prepared payload is saved in --state)", taskID, err)
 	}
 	return nil
 }
 
-func (a *api) sendSubmission(ctx context.Context, body []byte, taskID string) error {
-	response, err := a.post(ctx, common.EndpointTasks, body, http.StatusAccepted, http.StatusNoContent)
-	if err != nil || response == nil {
+func (a *api) submitWithRetry(ctx context.Context, path string, body []byte, taskID string) error {
+	err := a.sendSubmission(ctx, path, body, taskID)
+	var status responseError
+	if errors.Is(err, errTransport) || errors.Is(err, errInvalidSubmit) ||
+		errors.As(err, &status) && status.status >= 500 {
+		fmt.Fprintln(a.log, "Submission receipt uncertain; replaying the request once")
+		return a.sendSubmission(ctx, path, body, taskID)
+	}
+	return err
+}
+
+func (a *api) sendSubmission(ctx context.Context, path string, body []byte, expectedTaskID string) error {
+	response, err := a.post(ctx, path, body, http.StatusAccepted, http.StatusNoContent)
+	if err != nil {
 		return err
 	}
+	if response == nil {
+		if path == common.EndpointTasksRun {
+			fmt.Fprintln(a.log, "Skipped: no new issue run queued")
+		}
+		return nil
+	}
 	var receipt common.ExecutionReceipt
-	if json.Unmarshal(response, &receipt) != nil || receipt.TaskID != taskID ||
-		!execIDPattern.MatchString(receipt.ExecutionID) || receipt.Status != "queued" {
+	if json.Unmarshal(response, &receipt) != nil || !taskIDPattern.MatchString(receipt.TaskID) {
+		return errInvalidSubmit
+	}
+	if expectedTaskID != "" && receipt.TaskID != expectedTaskID {
+		return errInvalidSubmit
+	}
+	if !execIDPattern.MatchString(receipt.ExecutionID) || receipt.Status != "queued" {
 		return errInvalidSubmit
 	}
 	fmt.Fprintf(a.log, "Task %s: execution %s is %s\n", receipt.TaskID, receipt.ExecutionID, receipt.Status)

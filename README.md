@@ -33,6 +33,7 @@ GitLab pipeline --+
 ## Features
 
 - Start work from an issue or an existing PR or MR, including one you opened yourself.
+- [Schedule a recurring request](docs/tasks.md#recurring-issues) on one issue with `abi-keep-open: true`.
 - Ask OpenCode to address inline feedback in a [GitHub review](docs/github.md#request-changes-in-a-review) or a [GitLab MR comment](docs/gitlab.md#try-it).
 - [Continue a task over SSH](docs/server-installation.md#opencode-session) with `abiline session TASK_ID`. Publish with `abiline publish TASK_ID` or leave the edits for the next `@abi` work request.
 - Choose who can request work separately on GitHub and GitLab, and limit how many tasks can run at once.

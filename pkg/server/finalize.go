@@ -58,14 +58,15 @@ func (s *Service) finalize(w http.ResponseWriter, r *http.Request, request commo
 		return
 	}
 	s.setStoredTaskLogAttrs(ctx, task)
-	if task.OriginType != t.Type {
+	linked := task.OriginType != t.Type
+	if linked && !task.KeepOpen {
 		s.logger.InfoContext(ctx, "ignoring linked pull request closure", common.LogStatus, http.StatusNoContent)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	s.logger.DebugContext(ctx, "checking task for finalization", "reason", request.Reason, "lifecycle", task.Lifecycle)
 	verify := task.Lifecycle == lifecycleOpen
-	if task.Lifecycle == lifecycleFinalizing {
+	if !linked && task.Lifecycle == lifecycleFinalizing {
 		verify, err = s.store.TaskHasQueuedExecution(ctx, task.ID)
 		if err != nil {
 			s.respondError(w, r, err)
@@ -77,13 +78,32 @@ func (s *Service) finalize(w http.ResponseWriter, r *http.Request, request commo
 			s.respondError(w, r, err)
 			return
 		}
-		if err := s.requestFinalization(ctx, task.ID, request.Reason, sql.NullInt64{}); err != nil {
+		if linked {
+			err = s.store.Transaction(ctx, func(q *db.Queries) error {
+				return requestLinkedPullCleanup(ctx, q, task)
+			})
+			s.notify()
+		} else {
+			err = s.requestFinalization(ctx, task.ID, request.Reason, sql.NullInt64{})
+		}
+		if err != nil {
 			s.respondError(w, r, err)
 			return
 		}
 	}
 	s.logger.InfoContext(ctx, "task finalization accepted", common.LogStatus, http.StatusAccepted)
 	w.WriteHeader(http.StatusAccepted)
+}
+
+func requestLinkedPullCleanup(ctx context.Context, q *db.Queries, task db.Task) error {
+	if err := q.MarkLinkedPullClosed(ctx, db.MarkLinkedPullClosedParams{
+		ID:               task.ID,
+		SourceRepository: task.SourceRepository,
+		PullNumber:       task.PullNumber,
+	}); err != nil {
+		return err
+	}
+	return q.FinalizeClosedPullIfIdle(ctx, task.ID)
 }
 
 func (s *Service) admittedTask(ctx context.Context, target common.Target) (db.Task, error) {

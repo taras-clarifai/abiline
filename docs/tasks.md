@@ -24,6 +24,27 @@ Use exactly one trigger line, outside quotes, code blocks and HTML comments. Abi
 
 Keep requests within 8 KiB. Put code containing angle brackets in backticks or fenced code blocks so it isn't stripped as HTML.
 
+## Recurring issues
+
+Put the prompt in the description of an existing issue, with `abi-keep-open: true` on its own unindented line:
+
+```text
+Check README.md for broken relative links. Fix them and verify the new targets.
+
+abi-keep-open: true
+abi-effort: easy
+```
+
+Schedule `abi-cli run --issue 42` using the [GitHub Actions](github.md#schedule-a-recurring-issue) or [GitLab CI](gitlab.md#schedule-a-recurring-issue) example. Replace `42` with your issue number. The directive alone does not start work. Each scheduled run starts a fresh OpenCode conversation using the current description, without comments or previous reports. Editing the description changes the next request. The task keeps its repository, tag and effort settings.
+
+The server checks the issue author and the last reported editor of the exact description against its allowed users. When an allowed user starts a task by comment, Abiline ignores `abi-keep-open` in a description written or edited by someone outside the allowlist. A runner with `ABI_AGENT_API_KEY` can request a run of any eligible issue. The CI run ID prevents duplicate submissions; it does not restrict when a runner can submit.
+
+Abiline posts the result on the issue even when nothing changes. It saves the keep-open setting when it creates a task or accepts a scheduled run on an existing task. New drafts say `Related to owner/repo#42` instead of `Closes owner/repo#42`. Closing or merging the draft allows cleanup and a fresh branch from the current base on the next run. If a draft already exists when you add the directive, remove its `Closes` line manually before merging.
+
+The CI job ends at submission. `POST /tasks/run -> 202` returns the execution receipt, including on retries of an accepted run. A closed issue, busy task or open linked PR or MR skips the run (`204`). Close the issue to pause the schedule, or disable the schedule in CI.
+
+If the linked PR or MR reopens while the run is queued, or the workspace has unpublished edits or commits, Abiline skips the run and explains why on the issue. [Finish the previous work](#continue-unfinished-work) or ask the server operator to set it aside before retrying.
+
 ## Choose a repository, task tag or effort level
 
 Add any of these lines to the issue description or comment that starts the task. Use each at most once, without indentation.
@@ -52,7 +73,7 @@ If a run fails or publication is rejected, post a follow-up such as `@abi Contin
 
 If publication was blocked, check whether the message refers to pending files or unpublished commits. A later commit that removes a file still sends its earlier contents. For a history problem, try `@abi Fix the publication error in the unpublished commits, preserve the other edits and rerun the tests.`
 
-**A successful run can publish all eligible changes, even if OpenCode makes no new edits.** That includes edits from [SSH sessions](server-installation.md#opencode-session) and existing empty commits, such as a commit to rerun CI. Set aside experiments before leaving the workspace.
+**A successful follow-up can publish all eligible changes, even if OpenCode makes no new edits.** That includes edits from [SSH sessions](server-installation.md#opencode-session) and existing empty commits, such as a commit to rerun CI. Set aside experiments before leaving the workspace.
 
 ### If someone pushes to the same branch
 
@@ -131,7 +152,7 @@ Switching repositories keeps the task tag, effort level and submodule setting. I
 
 Abiline cleans up after the idle timeout (48 hours by default) or when the thread where the task started closes:
 
-- **Started on an issue:** Closing the issue triggers cleanup. Abiline adds a line like `Closes owner/tracker#42` to the draft PR or MR description, even when the code is in another repository. By default, GitHub or GitLab closes the issue when you merge into the code repository's default branch. Closing only the linked PR or MR does not trigger cleanup.
+- **Started on an issue:** Closing the issue triggers cleanup. By default Abiline adds a line like `Closes owner/tracker#42` to the draft PR or MR description, even when the code is in another repository. GitHub or GitLab normally closes the issue when you merge into the code repository's default branch. For [keep-open tasks](#recurring-issues), closing the linked PR or MR schedules cleanup after active and queued work finishes.
 - **Started on a PR or MR:** Closing or merging that PR or MR triggers cleanup.
 
 `finalized` in `task-status` means cleanup is complete. Cleanup removes the local checkout, unpublished changes, saved Git refs and task jails. The task ID, settings and request history stay on the server.

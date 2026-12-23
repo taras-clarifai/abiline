@@ -109,6 +109,29 @@ func (q *Queries) CompleteInitialization(ctx context.Context, arg CompleteInitia
 	return err
 }
 
+const enableKeepOpen = `-- name: EnableKeepOpen :exec
+UPDATE tasks SET keep_open = 1 WHERE id = ? AND origin_type = 'issue'
+`
+
+func (q *Queries) EnableKeepOpen(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, enableKeepOpen, id)
+	return err
+}
+
+const finalizeClosedPullIfIdle = `-- name: FinalizeClosedPullIfIdle :exec
+UPDATE tasks SET lifecycle = 'finalizing'
+WHERE tasks.id = ? AND lifecycle = 'open' AND keep_open AND finalization_reason = 'pr_closed'
+AND NOT EXISTS (
+    SELECT 1 FROM executions WHERE task_id = tasks.id
+    AND status IN ('queued', 'preparing', 'running', 'publishing', 'reconciling')
+)
+`
+
+func (q *Queries) FinalizeClosedPullIfIdle(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, finalizeClosedPullIfIdle, id)
+	return err
+}
+
 const finalizeIdleTask = `-- name: FinalizeIdleTask :exec
 UPDATE tasks SET lifecycle = 'finalized', setup_environment = NULL, workspace_secrets = NULL, require_clean_checkout = 0
 WHERE tasks.id = ? AND tasks.lifecycle = 'finalizing'
@@ -158,7 +181,7 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
        label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup,
-       workspace_secrets, require_clean_checkout
+       workspace_secrets, require_clean_checkout, keep_open
 FROM tasks WHERE id = ?
 `
 
@@ -206,6 +229,7 @@ func (q *Queries) GetTaskByID(ctx context.Context, id string) (Task, error) {
 		&i.WorkspaceCleanup,
 		&i.WorkspaceSecrets,
 		&i.RequireCleanCheckout,
+		&i.KeepOpen,
 	)
 	return i, err
 }
@@ -217,7 +241,7 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
        label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup,
-       workspace_secrets, require_clean_checkout
+       workspace_secrets, require_clean_checkout, keep_open
 FROM tasks
 WHERE origin_repository = ? AND origin_type = ? AND origin_number = ?
 `
@@ -272,6 +296,7 @@ func (q *Queries) GetTaskByOrigin(ctx context.Context, arg GetTaskByOriginParams
 		&i.WorkspaceCleanup,
 		&i.WorkspaceSecrets,
 		&i.RequireCleanCheckout,
+		&i.KeepOpen,
 	)
 	return i, err
 }
@@ -283,7 +308,7 @@ SELECT id, origin_type, origin_repository, origin_number, source_repository,
        cleanup_attempts, cleanup_after, cleanup_running, branch, session_id, expected_sha, after_create_state,
        pull_number, published_sha, label_delivered, label_attempted, label_attempts, label_after, hook_in_progress,
        label_pending, label_revision, cleanup_boot_id, cleanup_systemd_invocation, submodules, tag, tag_setup, tag_cleanup, effort, workspace_cleanup,
-       workspace_secrets, require_clean_checkout
+       workspace_secrets, require_clean_checkout, keep_open
 FROM tasks WHERE source_repository = ? AND pull_number = ?
 `
 
@@ -336,6 +361,7 @@ func (q *Queries) GetTaskByPull(ctx context.Context, arg GetTaskByPullParams) (T
 		&i.WorkspaceCleanup,
 		&i.WorkspaceSecrets,
 		&i.RequireCleanCheckout,
+		&i.KeepOpen,
 	)
 	return i, err
 }
@@ -574,6 +600,23 @@ func (q *Queries) ListUnresolvedReservations(ctx context.Context) ([]ListUnresol
 	return items, nil
 }
 
+const markLinkedPullClosed = `-- name: MarkLinkedPullClosed :exec
+UPDATE tasks SET finalization_reason = 'pr_closed'
+WHERE id = ? AND source_repository = ? AND pull_number = ? AND keep_open AND lifecycle = 'open'
+`
+
+type MarkLinkedPullClosedParams struct {
+	ID               string
+	SourceRepository string
+	PullNumber       sql.NullInt64
+}
+
+// Remember the closure while queued work drains. Replacing the linked branch clears the marker.
+func (q *Queries) MarkLinkedPullClosed(ctx context.Context, arg MarkLinkedPullClosedParams) error {
+	_, err := q.db.ExecContext(ctx, markLinkedPullClosed, arg.ID, arg.SourceRepository, arg.PullNumber)
+	return err
+}
+
 const recordAssociatedPull = `-- name: RecordAssociatedPull :exec
 UPDATE tasks SET pull_number = ? WHERE id = ?
 `
@@ -682,7 +725,7 @@ func (q *Queries) RenewExpiry(ctx context.Context, arg RenewExpiryParams) error 
 }
 
 const replaceClosedIssueBranch = `-- name: ReplaceClosedIssueBranch :execrows
-UPDATE tasks SET branch = ?, pull_number = NULL, published_sha = '', expected_sha = ''
+UPDATE tasks SET branch = ?, pull_number = NULL, published_sha = '', expected_sha = '', finalization_reason = NULL
 WHERE id = ? AND origin_type = 'issue' AND pull_number = ? AND session_id = '' AND lifecycle = 'open'
 `
 
@@ -752,8 +795,8 @@ const reserveTask = `-- name: ReserveTask :execrows
 INSERT INTO tasks (
     id, origin_type, origin_repository, origin_number,
     source_repository, base_branch, initial_event_type, initial_event_id, expires_at,
-    branch, pull_number, expected_sha, published_sha, submodules, tag, tag_setup, tag_cleanup, effort
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    branch, pull_number, expected_sha, published_sha, submodules, tag, tag_setup, tag_cleanup, effort, keep_open
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT DO NOTHING
 `
 
@@ -776,6 +819,7 @@ type ReserveTaskParams struct {
 	TagSetup         bool
 	TagCleanup       bool
 	Effort           string
+	KeepOpen         bool
 }
 
 func (q *Queries) ReserveTask(ctx context.Context, arg ReserveTaskParams) (int64, error) {
@@ -798,6 +842,7 @@ func (q *Queries) ReserveTask(ctx context.Context, arg ReserveTaskParams) (int64
 		arg.TagSetup,
 		arg.TagCleanup,
 		arg.Effort,
+		arg.KeepOpen,
 	)
 	if err != nil {
 		return 0, err

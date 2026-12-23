@@ -1063,7 +1063,7 @@ func recordHook(t *testing.T, name string) string {
 }
 
 func TestIntegrationPreparePublication(t *testing.T) {
-	for _, mode := range []string{"ambiguous draft", "closed draft", "rejected draft"} {
+	for _, mode := range []string{"ambiguous draft", "closed draft", "rejected draft", "keep open"} {
 		t.Run(mode, func(t *testing.T) { testDraftPublication(t, mode) })
 	}
 }
@@ -1073,6 +1073,15 @@ func testDraftPublication(t *testing.T, mode string) {
 	var creates atomic.Int32
 	var remote string
 	service := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if mode == "keep open" {
+			if r.URL.Path == "/repos/owner/backend/pulls/12" {
+				fmt.Fprint(w, `{"number":12,"state":"closed","base":{"repo":{"full_name":"owner/backend"}}}`)
+				return true
+			}
+			if githubRecurringIssue(w, r, "Check links\nabi-keep-open: true") {
+				return true
+			}
+		}
 		if r.URL.Path != "/repos/owner/backend/pulls" {
 			return false
 		}
@@ -1092,8 +1101,12 @@ func testDraftPublication(t *testing.T, mode string) {
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || !request.Draft {
 				t.Error("expected draft creation")
 			}
-			if !strings.HasPrefix(request.Body, "Closes owner/tracker#42\n") {
-				t.Errorf("draft should close the original issue: %q", request.Body)
+			prefix := "Closes "
+			if mode == "keep open" {
+				prefix = "Related to "
+			}
+			if !strings.HasPrefix(request.Body, prefix+"owner/tracker#42\n") {
+				t.Errorf("wrong issue reference: %q", request.Body)
 			}
 			sha, err := exec.Command("git", "-C", remote, "rev-parse", "refs/heads/"+request.Head).Output()
 			if err != nil {
@@ -1196,6 +1209,20 @@ func testDraftPublication(t *testing.T, mode string) {
 	text, err := service.resultText(pending[0])
 	if err != nil || !strings.Contains(text, "Checks: passed.") {
 		t.Fatalf("publication lost the agent report: %v", err)
+	}
+	if mode == "keep open" {
+		response := post(service.Handler(), "/tasks/finalize", "key", `{"target":{"repository":"owner/backend","type":"pull_request",
+			"number":12},"reason":"pr_closed"}`)
+		if response.Code != http.StatusAccepted {
+			t.Fatalf("linked review closure: %d %s", response.Code, response.Body)
+		}
+		if err := service.cleanFinalizedTasks(ctx, now+600); err != nil {
+			t.Fatal(err)
+		}
+		task, err := service.store.GetTaskByID(ctx, id)
+		if err != nil || task.Lifecycle != lifecycleFinalized || task.SessionID != "" {
+			t.Fatalf("workspace not cleaned after merge: %s (%v)", task.Lifecycle, err)
+		}
 	}
 }
 

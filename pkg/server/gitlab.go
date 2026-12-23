@@ -325,13 +325,14 @@ func (g *gitLabHost) issue(ctx context.Context, repo string, number int) (issueI
 		issue.IssueType != nil && *issue.IssueType != "" && *issue.IssueType != "issue" {
 		return issueInfo{}, errNotFound
 	}
-	// Owners can restore updated_at. GitLab 19.7+ also reports title and description edits via lock_version.
-	if issue.Author.ID <= 0 || !gitLabOriginal(issue.CreatedAt, issue.UpdatedAt) ||
-		issue.LockVersion != nil && *issue.LockVersion != 0 {
+	if issue.Author.ID <= 0 || issue.CreatedAt == nil || issue.UpdatedAt == nil || issue.CreatedAt.IsZero() {
 		issue.Author.Username = ""
 	}
+	// Owners can restore updated_at. GitLab 19.7+ also reports title and description edits via lock_version.
+	updated := !gitLabOriginal(issue.CreatedAt, issue.UpdatedAt) || issue.LockVersion != nil && *issue.LockVersion != 0
 	return issueInfo{
 		id:       issue.ID,
+		updated:  updated,
 		authorID: issue.Author.ID,
 		author:   issue.Author.Username,
 		bot:      issue.Author.Bot,
@@ -339,6 +340,67 @@ func (g *gitLabHost) issue(ctx context.Context, repo string, number int) (issueI
 		body:     issue.Description,
 		state:    gitLabState(issue.State),
 	}, nil
+}
+
+type gitLabDescriptionWidget struct {
+	Description  string
+	Edited       *bool
+	LastEditedBy *struct{ ID, Username string }
+}
+
+func (g *gitLabHost) issueDescription(ctx context.Context, issueID int64) (gitLabDescriptionWidget, error) {
+	query := gitlab.GraphQLQuery{
+		Query: `query($id: WorkItemID!) {
+			workItem(id: $id) { widgets { ... on WorkItemWidgetDescription {
+				description edited lastEditedBy { id username }
+			} } }
+		}`,
+		Variables: map[string]any{"id": fmt.Sprintf("gid://gitlab/WorkItem/%d", issueID)},
+	}
+	var result struct {
+		Errors []any
+		Data   struct {
+			WorkItem struct {
+				Widgets []gitLabDescriptionWidget
+			}
+		}
+	}
+	if err := gitLabError(g.client.GraphQL.Do(query, &result, gitlab.WithContext(ctx))); err != nil {
+		return gitLabDescriptionWidget{}, err
+	}
+	if len(result.Errors) != 0 {
+		return gitLabDescriptionWidget{}, errGitLab
+	}
+	for _, widget := range result.Data.WorkItem.Widgets {
+		if widget.Edited != nil {
+			return widget, nil
+		}
+	}
+	return gitLabDescriptionWidget{}, errGitLab
+}
+
+// A label change also updates the issue. Verify the editor of the exact description used as the prompt.
+func (g *gitLabHost) verifyIssueEditor(ctx context.Context, issue issueInfo) error {
+	widget, err := g.issueDescription(ctx, issue.id)
+	if err != nil {
+		return err
+	}
+	if widget.Description != issue.body {
+		return errConflict
+	}
+	editor := widget.LastEditedBy
+	if !*widget.Edited && editor == nil {
+		return nil
+	}
+	if editor == nil || g.cfg.authorize(editor.Username) != nil {
+		return errNotAllowed
+	}
+	raw, ok := strings.CutPrefix(editor.ID, "gid://gitlab/User/")
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if !ok || err != nil || id <= 0 {
+		return errGitLab
+	}
+	return g.verifyAuthor(ctx, id, editor.Username)
 }
 
 func gitLabPull(project *gitlab.Project, mr *gitlab.BasicMergeRequest) (*pullRequest, error) {

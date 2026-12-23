@@ -1,0 +1,1 @@
+ALTER TABLE tasks ADD COLUMN keep_open BOOLEAN NOT NULL DEFAULT 0 CHECK (keep_open IN (0, 1));

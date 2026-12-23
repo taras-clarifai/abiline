@@ -181,6 +181,14 @@ Enable **Comments**, **Issues** (or **Work item** events for issues) and **Merge
 3. Leave an unresolved diff comment. A direct `@abi` mention on a diff gets `:eyes:` and `:zzz:` but does not start work. Post `@abi Address the review feedback.` as a **new top-level MR comment**. For large discussions or diffs, include essential details in the request.
 4. Check progress with `@abi task-status`. By default, merging the MR into the default branch closes the original issue and triggers cleanup. If the issue stays open, close it or post `@abi task-finish` to run cleanup. See [task commands and issue options](tasks.md).
 
+## Schedule a recurring issue
+
+1. Put the [recurring request](tasks.md#recurring-issues) and `abi-keep-open: true` in the description of an existing open issue.
+2. In the private dispatch project, use [scheduled.yml](gitlab/scheduled.yml) as `.gitlab-ci.yml`. It handles both webhooks and schedules. In `abi-cli run --project-id 123 --issue 42`, replace `123` with the **issue project's** numeric ID and `42` with the issue number in that project.
+3. Under **Build > Pipeline schedules**, create a [schedule](https://docs.gitlab.com/ci/pipelines/schedules/) targeting the protected default branch. For example, use `17 6 * * 1` and UTC for Mondays at 06:17. Select **Run** to try it now.
+
+The job uses the existing protected `ABI_AGENT_API_KEY` and `CI_PIPELINE_ID`. If the job runs in the issue project itself, `abi-cli run --issue 42` defaults to `CI_PROJECT_ID`. The server checks `gitlab.allowed_groups` and `gitlab.allowed_usernames`. It verifies the description and its editor through the [description widget](https://docs.gitlab.com/api/graphql/reference/objects/#workitemwidgetdescription) for every new run, so the server token needs GraphQL read access to that work item.
+
 ## Troubleshooting
 
 GitLab can start a pipeline for Abiline's own replies. The CLI forwards potential commands by project, target and event ID. The server ignores its own comments using stored note IDs and invisible HTML markers, including when a webhook arrives before the create response. An ignored event returns `204 No Content` without a reaction or reply. If your own command gets no response, check `gitlab.allowed_usernames` and the mention name.

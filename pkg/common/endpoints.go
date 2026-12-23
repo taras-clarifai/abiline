@@ -8,6 +8,7 @@ import (
 const (
 	EndpointEvents        = "/events"
 	EndpointTasksInit     = "/tasks/init"
+	EndpointTasksRun      = "/tasks/run"
 	EndpointTasks         = "/tasks"
 	EndpointTasksControl  = "/tasks/control"
 	EndpointTasksFinalize = "/tasks/finalize"

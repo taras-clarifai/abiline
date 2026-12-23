@@ -78,7 +78,11 @@ func (s *Service) acknowledgeSubmission(ctx context.Context, target common.Targe
 	if target.Type == targetPull {
 		outcome = feedbackWorking
 	} else if verified.initial {
-		detail = s.directiveFeedback(ctx, event, verified.body, "abi-repo:", "abi-tag:", "abi-effort:", "abi-merge:")
+		applied := []string{"abi-repo:", "abi-tag:", "abi-effort:", "abi-merge:"}
+		if event.Type == common.EventIssueOpened {
+			applied = append(applied, "abi-keep-open:")
+		}
+		detail = s.directiveFeedback(ctx, event, verified.body, applied...)
 	} else {
 		detail = s.directiveFeedback(ctx, event, verified.body, "abi-merge:")
 	}

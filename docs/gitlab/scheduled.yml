@@ -1,0 +1,21 @@
+workflow:
+  rules:
+    - if: '($CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "schedule") && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+
+default:
+  tags: [abi]
+
+variables:
+  GIT_STRATEGY: empty
+
+dispatch:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "trigger"'
+  script:
+    - abi-cli gitlab --event "$TRIGGER_PAYLOAD"
+
+run-issue:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+  script:
+    - abi-cli run --project-id 123 --issue 42

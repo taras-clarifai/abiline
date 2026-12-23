@@ -142,12 +142,51 @@ func (s *githubHost) issue(ctx context.Context, repository string, number int) (
 	return issueInfo{
 		state:    issue.GetState(),
 		id:       issue.GetID(),
+		nodeID:   issue.GetNodeID(),
 		authorID: issue.GetUser().GetID(),
 		author:   issue.GetUser().GetLogin(),
 		bot:      strings.EqualFold(issue.GetUser().GetType(), "Bot"),
 		body:     issue.GetBody(),
 		title:    issue.GetTitle(),
 	}, nil
+}
+
+func (s *githubHost) verifyIssueEditor(ctx context.Context, issue issueInfo) error {
+	ctx = context.WithValue(ctx, githubReplayablePost{}, true)
+	req, err := s.github.NewRequest(ctx, http.MethodPost, "graphql", map[string]any{
+		"query":     `query($id: ID!) { node(id: $id) { ... on Issue { body lastEditedAt editor { __typename login } } } }`,
+		"variables": map[string]string{"id": issue.nodeID},
+	})
+	if err != nil {
+		return errGitHub
+	}
+	var result struct {
+		Errors []any
+		Data   struct {
+			Node struct {
+				Body         string
+				LastEditedAt *time.Time
+				Editor       *struct {
+					Type  string `json:"__typename"`
+					Login string
+				}
+			}
+		}
+	}
+	if _, err := s.github.Do(req, &result); err != nil || len(result.Errors) != 0 {
+		return errGitHub
+	}
+	node := result.Data.Node
+	if node.Body == "" || node.Body != issue.body {
+		return errConflict
+	}
+	if node.Editor == nil && node.LastEditedAt == nil {
+		return nil
+	}
+	if node.Editor == nil || node.Editor.Type != "User" {
+		return errNotAllowed
+	}
+	return s.cfg.authorize(node.Editor.Login)
 }
 
 func (s *githubHost) comment(ctx context.Context, t common.Target, id int64) (commentInfo, error) {

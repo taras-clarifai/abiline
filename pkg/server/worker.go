@@ -130,6 +130,8 @@ func (s *Service) execute(ctx context.Context, id string) error {
 			return err
 		}
 		return s.finish(ctx, id, execution.TaskID, "failed", outcome.summary, errUnpublishedWorkspace.Error())
+	case errors.Is(err, errRunUnpublished), errors.Is(err, errRunReviewOpen):
+		return s.finish(ctx, id, execution.TaskID, "cancelled", "", err.Error())
 	case errors.Is(err, errConflict), ctx.Err() != nil:
 		s.logger.DebugContext(ctx, "stopping execution", "error", err, "context_error", ctx.Err())
 		return s.finish(ctx, id, execution.TaskID, "cancelled", outcome.summary, "Execution stopped.")
@@ -196,6 +198,16 @@ func (s *Service) endRun(ctx context.Context, task db.Task, run *activeRun, summ
 
 func (s *Service) prepareExecution(ctx context.Context, execution db.GetExecutionByIDRow) (runner.WorkspaceState, db.Task, error) {
 	s.logger.DebugContext(ctx, "preparing workspace", "repository", execution.SourceRepository)
+	scheduled := execution.EventType == eventIssueRun
+	if scheduled && execution.PullNumber.Valid {
+		task, err := s.loadOpenTask(ctx, execution.TaskID)
+		if err != nil {
+			return runner.WorkspaceState{}, task, err
+		}
+		if err := s.prepareRunBranch(ctx, task); err != nil {
+			return runner.WorkspaceState{}, task, err
+		}
+	}
 	state, task, err := s.prepare(ctx, execution.TaskID)
 	if errors.Is(err, errLinkedPullClosed) && canReplaceClosedReview(task, execution.TargetType) {
 		if err := s.replaceClosedIssueBranch(ctx, task); err != nil {
@@ -206,6 +218,9 @@ func (s *Service) prepareExecution(ctx context.Context, execution db.GetExecutio
 	if err != nil {
 		s.logError(ctx, "workspace preparation failed", err)
 		return state, task, safePhaseError(err, errWorkspace)
+	}
+	if scheduled && state.Unpublished() {
+		return state, task, errRunUnpublished
 	}
 	if execution.TargetType == targetPull && (task.SourceRepository != execution.TargetRepository || task.PullNumber.Int64 != execution.TargetNumber) {
 		return state, task, errConflict
@@ -218,6 +233,9 @@ func (s *Service) prepareExecution(ctx context.Context, execution db.GetExecutio
 		return state, task, err
 	}
 	err = s.syncWorkspace(ctx, &task, head, &state, canRepairBranch(task, execution.EventType, execution.MergeBase))
+	if err == nil && scheduled && !state.Created {
+		err = s.startSession(ctx, s.store.Queries, &task)
+	}
 	return state, task, err
 }
 
@@ -603,6 +621,9 @@ func (s *Service) recordOutcome(ctx context.Context, q *db.Queries, taskID strin
 	if err := q.FinishExecution(ctx, outcome); err != nil {
 		return err
 	}
+	if err := q.FinalizeClosedPullIfIdle(ctx, taskID); err != nil {
+		return err
+	}
 	return s.advanceOpenTask(ctx, q, taskID)
 }
 
@@ -779,8 +800,6 @@ func (s *Service) createWorkspace(ctx context.Context, task db.Task) (runner.Wor
 		return runner.WorkspaceState{}, task, err
 	}
 	task.ExpectedSha = sha
-	task.SessionID = "ses_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	s.logger.InfoContext(ctx, "OpenCode session ID generated", "session_id", task.SessionID)
 	err = s.store.Transaction(ctx, func(q *db.Queries) error {
 		if refresh {
 			if err := q.RecordPushedHead(ctx, db.RecordPushedHeadParams{
@@ -790,17 +809,27 @@ func (s *Service) createWorkspace(ctx context.Context, task db.Task) (runner.Wor
 				return err
 			}
 		}
-		return q.RecordWorkspace(ctx, db.RecordWorkspaceParams{
-			ID:          task.ID,
-			Branch:      task.Branch,
-			SessionID:   task.SessionID,
-			ExpectedSha: task.ExpectedSha,
-		})
+		return s.startSession(ctx, q, &task)
 	})
 	return runner.WorkspaceState{
 		Created:  true,
 		Baseline: sha,
 	}, task, err
+}
+
+func (s *Service) startSession(ctx context.Context, q *db.Queries, task *db.Task) error {
+	task.SessionID = "ses_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	s.logger.InfoContext(ctx, "OpenCode session ID generated", "session_id", task.SessionID)
+	if err := q.RecordWorkspace(ctx, db.RecordWorkspaceParams{
+		ID:          task.ID,
+		Branch:      task.Branch,
+		SessionID:   task.SessionID,
+		ExpectedSha: task.ExpectedSha,
+	}); err != nil {
+		s.logError(ctx, "cannot record workspace session", err)
+		return errExecutionState
+	}
+	return nil
 }
 
 func (s *Service) workspace(task db.Task) runner.Workspace {

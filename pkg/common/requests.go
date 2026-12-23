@@ -15,6 +15,14 @@ type EventReference struct {
 	SkipReason string `json:"skip_reason,omitempty"`
 }
 
+// RunRequest identifies a GitHub repository or a GitLab project and one CI run.
+type RunRequest struct {
+	Repository string `json:"repository,omitempty"`
+	ProjectID  int64  `json:"project_id,omitempty"`
+	Issue      int    `json:"issue"`
+	RunID      int64  `json:"run_id"`
+}
+
 type Target struct {
 	Repository string `json:"repository"`
 	Type       string `json:"type"`

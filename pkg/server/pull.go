@@ -96,7 +96,7 @@ func (s *Service) reserveNewPull(ctx context.Context, request common.InitRequest
 		pull.base != original.base {
 		return common.InitResponse{}, reject(errConflict, "pull request changed during reservation; retry with the current head")
 	}
-	return s.insertReservation(ctx, request, pull)
+	return s.insertReservation(ctx, request, pull, false)
 }
 
 func (s *Service) verifyCurrentPull(ctx context.Context, task db.Task, pull *pullRequest) error {
