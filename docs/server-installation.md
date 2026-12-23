@@ -164,7 +164,7 @@ cat > /etc/abiline/credentials.env <<EOF
 ABI_AGENT_API_KEY=$api
 # Independent 32-byte key: back up separately from SQLite to recover saved tasks.
 TASK_ENCRYPTION_KEY=$key
-# Server only. Omit unused providers.
+# Server only. Omit unused tokens, including GITHUB_PAT when using a GitHub App.
 GITHUB_PAT=
 GITLAB_TOKEN=
 EOF
@@ -173,7 +173,7 @@ SH
 
 Run `sudoedit /etc/abiline/abiline.yaml /etc/abiline/credentials.env`:
 
-1. Configure the token and allowed users for [GitHub](github.md#1-configure-the-server), [GitLab](gitlab.md#server) or [both](#github-and-gitlab-on-one-server). Remove unused provider blocks. With neither block, GitHub is enabled by default.
+1. Configure credentials and allowed users for [GitHub](github.md#1-configure-the-server), [GitLab](gitlab.md#server) or [both](#github-and-gitlab-on-one-server). Remove unused provider blocks. With neither block, GitHub is enabled by default.
 2. Set `agent.effort_levels.default.model` to your tested model, or omit `effort_levels` to let OpenCode choose. See [effort levels](#effort-levels).
 3. Keep the strict jai launchers and the `JAI_` reserved prefix. Do not grant jails access to the state directory, worktree parent or other homes. Strict mode does not restrict networking.
 4. Set `max_concurrent` for running requests (default `2`) and `max_queued` for waiting requests (default `100`). A full queue rejects new work with `409`. Retry once space is available. For rate limits (`429`), `abi-cli` retries up to five times.
@@ -182,7 +182,7 @@ Back up `TASK_ENCRYPTION_KEY` separately from the state directory. Share only `A
 
 ### GitHub and GitLab on one server
 
-Create a [GitHub token](github.md#1-configure-the-server) and a [GitLab token](gitlab.md#gitlab-personal-access-token). Set `GITHUB_PAT` and `GITLAB_TOKEN` in `/etc/abiline/credentials.env`. Include both blocks in `/etc/abiline/abiline.yaml`:
+Configure a [GitHub App or PAT](github.md#1-configure-the-server) and set the [GitLab token](gitlab.md#gitlab-personal-access-token) in `GITLAB_TOKEN` in `/etc/abiline/credentials.env`. Include both blocks in `/etc/abiline/abiline.yaml`. This example uses `GITHUB_PAT`; for an App, add the [app settings](github.md#github-app) under `github` instead of setting `GITHUB_PAT`:
 
 ```yaml
 github:
@@ -322,7 +322,9 @@ environment:
 
 Result comments still redact these values. Controller credentials, passthrough variables, unlisted setup variables and literal credential checks still block publication, even if a listed variable has the same value.
 
-Abiline keeps an encrypted record of the API key, Git tokens and passthrough values used for each workspace until cleanup. If you rotate or remove a value, Abiline still checks for its previous value in outgoing changes and redacts it from agent reports. Remove the value from both files and unpublished commit history before retrying.
+Abiline keeps an encrypted record of the API key, configured personal access tokens and passthrough values used for each workspace until cleanup. If you rotate or remove a value, Abiline still checks for its previous value in outgoing changes and redacts it from agent reports. Remove the value from both files and unpublished commit history before retrying.
+
+Abiline also keeps an encrypted record of GitHub App installation tokens for publication checks and feedback redaction across restarts. It removes expired tokens at startup and when obtaining a new token. Abiline never uses stored tokens for authentication.
 
 ## Troubleshoot the service
 
@@ -440,7 +442,7 @@ Follow `sudo journalctl -fu abiline.service`. After editing YAML or credentials,
 | `hook changed repository files or the workspace could not be verified` | Keep scratch files under `.abiline/`. Hooks must leave other files and the index unchanged. A timeout can also prevent the final Git check and leave `hook_in_progress` set. Check `hooks.timeout_seconds`, verify inactivity and inspect the workspace before reconciling it. |
 | Publication blocked | The message identifies the check without quoting paths or matched values. Abiline automatically stages new files. Keep local artifacts under `.abiline/` or exclude them with Git ignore rules. If the message identifies an unpublished commit, [repair the unpublished history](tasks.md#continue-unfinished-work). Short or common task and passthrough values can also trigger secret checks. See [non-secret CI settings](#non-secret-ci-settings). |
 | Publication size limit or Git output limit | Pending files and individual outgoing Git objects are limited to 1 MiB each. The combined outgoing objects and the Git bundle each have a 64 MiB limit. Reduce generated content across the unpublished commits. If Git output exceeds 1 MiB, check for large lists of changed or untracked files. A large `git status` listing can also block workspace reuse. |
-| Git push rejected | Check the rejection reason and the PR head branch's rules. For a workflow edit, check **Workflows** on the server PAT. Updating the token does not retry an already failed execution. See [recovery](#recovery) to retrieve the commit. |
+| Git push rejected | Check the rejection reason and the PR head branch's rules. For a workflow edit, check **Workflows** on the GitHub App or PAT. Updating permissions does not retry an already failed execution. See [recovery](#recovery) to retrieve the commit. |
 
 ## Recovery
 

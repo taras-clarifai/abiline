@@ -2,19 +2,48 @@
 
 ## 1. Configure the server
 
-During [server installation](server-installation.md#3-configure-the-server), give a dedicated GitHub account or your own account access to the issue and code repositories. A dedicated account lets you review its PRs separately. An allowed user can issue commands even if they own the server token.
+During [server installation](server-installation.md#3-configure-the-server), choose a **GitHub App** to post and open PRs as a bot, or a **personal access token (PAT)** to act as a GitHub user. Keep the private key or PAT and `TASK_ENCRYPTION_KEY` on the server. Both options use the same Actions workflows.
 
-1. Sign in as the chosen account and [create a fine-grained personal access token](https://github.com/settings/personal-access-tokens/new). Choose the repository owner and select the repositories Abiline will use.
-2. Grant **Contents**, **Issues** and **Pull requests** read and write access, and **Metadata** read access. Grant **Workflows** read and write only if Abiline should edit `.github/workflows/`. It does not need **Actions** write access.
-3. Set `GITHUB_PAT` in `/etc/abiline/credentials.env`. Keep it and `TASK_ENCRYPTION_KEY` on the server.
-4. In `/etc/abiline/abiline.yaml`, list the GitHub logins allowed to request work across all selected repositories:
+For either option, grant **Contents**, **Issues** and **Pull requests** read and write access, and **Metadata** read access. Grant **Workflows** read and write only if Abiline should edit `.github/workflows/`. It does not need **Actions** write access.
+
+### GitHub App
+
+1. [Register a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app) with the repository permissions above. Disable webhooks; Actions delivers the requests. Copy the numeric **App ID** from the app settings.
+2. Select **Install App** and install it on the account that owns the repositories. Include the issue and code repositories in the same installation. Open **Configure** for the installation and copy the numeric **installation ID** from the end of the URL (`/settings/installations/78901234`).
+3. In the app settings, select **Generate a private key**. Install the downloaded PEM on the server where only the service and administrators can read it:
+
+```sh
+sudo install -o root -g abiline -m 0640 /path/to/downloaded.private-key.pem /etc/abiline/github-app.pem
+```
+
+4. In `/etc/abiline/abiline.yaml`, replace the example IDs and logins:
+
+```yaml
+github:
+  allowed_usernames: [alice, bob]
+  app:
+    id: 123456
+    installation_id: 78901234
+    private_key_path: /etc/abiline/github-app.pem
+```
+
+Leave `GITHUB_PAT` unset. Abiline obtains a one-hour installation token on demand, reuses it for the GitHub API and Git over HTTPS, and refreshes it before expiry. Restart the service after replacing the PEM.
+
+If both `github.app` and `GITHUB_PAT` are set, Abiline logs an error at startup and uses the App. Even an ignored PAT must be different from the runner API key, encryption key and GitLab token. A blank or null `app` block, missing IDs or an unreadable or invalid key prevent startup. App authentication failures never fall back to the PAT.
+
+### Personal access token
+
+1. Sign in with a dedicated GitHub account or your own account and [create a fine-grained personal access token](https://github.com/settings/personal-access-tokens/new). Choose the repository owner, select the issue and code repositories and grant the permissions above. A dedicated account lets you review its PRs separately.
+2. Set `GITHUB_PAT` in `/etc/abiline/credentials.env`. In `/etc/abiline/abiline.yaml`, omit `github.app` and set the allowed logins:
 
 ```yaml
 github:
   allowed_usernames: [alice, bob]
 ```
 
-An empty or omitted list allows **any verified non-bot GitHub author**. For [both providers](server-installation.md#github-and-gitlab-on-one-server), keep the `gitlab` block too.
+### Allowed users
+
+For either option, `github.allowed_usernames` applies across all selected repositories. An empty or omitted list allows **any verified non-bot GitHub author**. An allowed user can issue commands even if they own the PAT. For [both providers](server-installation.md#github-and-gitlab-on-one-server), keep the `gitlab` block too.
 
 Return to [server configuration](server-installation.md#3-configure-the-server) to finish setup before installing the runner.
 
@@ -102,7 +131,7 @@ The result goes to the issue and the draft PR goes to `my-org/backend`. Put `AGE
 
 ## Use Git submodules
 
-Set `ABI_SUBMODULES=true` before starting the task. Use HTTPS or relative URLs. Abiline also accepts `git@github.com:` URLs. Grant `GITHUB_PAT` read access to private submodules.
+Set `ABI_SUBMODULES=true` before starting the task. Use HTTPS or relative URLs. Abiline also accepts `git@github.com:` URLs. Grant the App installation or PAT read access to private submodules.
 
 Follow-ups pick up changed submodule commits. If a local file or directory blocks a new submodule, move it before retrying. Reconcile moved or removed populated submodules manually.
 

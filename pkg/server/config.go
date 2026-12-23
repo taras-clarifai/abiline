@@ -55,7 +55,7 @@ var (
 	errPRPrompt        = errors.New("invalid agent.pr_prompt template")
 	errMissingAPIKey   = errors.New("ABI_AGENT_API_KEY is required")
 	errSharedToken     = errors.New("ABI_AGENT_API_KEY must be different from the repository token")
-	errMissingPAT      = errors.New("GITHUB_PAT is required")
+	errMissingPAT      = errors.New("GITHUB_PAT or github.app is required")
 	errInvalidKey      = errors.New("TASK_ENCRYPTION_KEY must be an independent 32-byte key encoded in base64")
 	errMissingRoot     = errors.New("an absolute persistent root_directory or STATE_DIRECTORY is required")
 	errUnsafeRoot      = errors.New("the state directory must be owned by the service account and private")
@@ -95,7 +95,25 @@ type Config struct {
 }
 
 type GitHubConfig struct {
-	AllowedUsers []string `yaml:"allowed_usernames"`
+	AllowedUsers []string         `yaml:"allowed_usernames"`
+	App          *GitHubAppConfig `yaml:"app"`
+}
+
+func (g *GitHubConfig) UnmarshalYAML(decode func(any) error) error {
+	// Use the original decoder to retain KnownFields checks and source line numbers.
+	type fields GitHubConfig
+	if err := decode((*fields)(g)); err != nil || g.App != nil {
+		return err
+	}
+	// YAML null skips the App decoder. Only an omitted key selects PAT authentication.
+	var keys map[string]yaml.Node
+	if err := decode(&keys); err != nil {
+		return err
+	}
+	if _, present := keys["app"]; present {
+		return errGitHubAppConfig
+	}
+	return nil
 }
 
 type GitLabConfig struct {
@@ -382,7 +400,7 @@ func LoadConfigs(input io.Reader) ([]*Config, error) {
 			return nil, err
 		}
 	}
-	if len(configs) == 2 && configs[0].GitToken == configs[1].GitToken {
+	if len(configs) == 2 && configs[0].configuredToken() == configs[1].configuredToken() {
 		return nil, errProviderTokens
 	}
 	for name, tag := range cfg.TaskTags {
@@ -526,26 +544,55 @@ func (c *Config) gitBase() string {
 	return "https://github.com"
 }
 
+func (c *Config) githubApp() *GitHubAppConfig {
+	if c.GitHub == nil {
+		return nil
+	}
+	return c.GitHub.App
+}
+
+// An ignored PAT still needs credential separation and redaction.
+func (c *Config) configuredToken() string {
+	if app := c.githubApp(); app != nil {
+		return app.ignoredPAT
+	}
+	return c.GitToken
+}
+
+func (c *Config) loadGitCredentials() error {
+	name, missing := "GITHUB_PAT", errMissingPAT
+	if c.GitLab != nil {
+		name, missing = "GITLAB_TOKEN", errGitLabToken
+	} else if app := c.githubApp(); app != nil {
+		if err := app.loadKey(); err != nil {
+			return err
+		}
+		app.ignoredPAT = os.Getenv("GITHUB_PAT")
+		return nil
+	}
+	c.GitToken = os.Getenv(name)
+	if strings.TrimSpace(c.GitToken) == "" {
+		return missing
+	}
+	return nil
+}
+
 func (c *Config) loadSecrets() error {
 	c.APIKey = os.Getenv("ABI_AGENT_API_KEY")
 	if strings.TrimSpace(c.APIKey) == "" {
 		return errMissingAPIKey
 	}
-	token, missing := "GITHUB_PAT", errMissingPAT
-	if c.GitLab != nil {
-		token, missing = "GITLAB_TOKEN", errGitLabToken
+	if err := c.loadGitCredentials(); err != nil {
+		return err
 	}
-	c.GitToken = os.Getenv(token)
-	if strings.TrimSpace(c.GitToken) == "" {
-		return missing
-	}
-	if c.GitToken == c.APIKey {
+	token := c.configuredToken()
+	if token == c.APIKey {
 		return errSharedToken
 	}
 	raw := os.Getenv("TASK_ENCRYPTION_KEY")
 	key, err := base64.StdEncoding.Strict().DecodeString(raw)
-	if err != nil || len(key) != 32 || raw == c.APIKey || raw == c.GitToken ||
-		string(key) == c.APIKey || string(key) == c.GitToken {
+	if err != nil || len(key) != 32 || raw == c.APIKey || raw == token ||
+		string(key) == c.APIKey || string(key) == token {
 		return errInvalidKey
 	}
 	c.EncryptionKey = key

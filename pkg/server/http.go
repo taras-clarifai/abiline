@@ -64,6 +64,8 @@ type Service struct {
 	feedbackLocks     [64]sync.Mutex
 	runsMu            sync.Mutex
 	runs              map[string]*activeRun
+	tokensMu          sync.Mutex
+	protectedTokens   map[string]int64
 }
 
 // A closure lookup and the final check before reserving the same target must not overlap.
@@ -112,6 +114,12 @@ func newService(cfg *Config, store *db.Store, host provider, logger *slog.Logger
 		runs:              make(map[string]*activeRun),
 		bootID:            strings.TrimSpace(string(boot)),
 		systemdInvocation: currentSystemdInvocation(),
+	}
+	if provider, ok := host.(rotatingTokenProvider); ok {
+		if err := service.restoreProtectedTokens(context.Background()); err != nil {
+			return nil, err
+		}
+		provider.setTokenProtector(service.protectToken)
 	}
 	NewController(service)
 	service.maintenance = []maintenanceJob{

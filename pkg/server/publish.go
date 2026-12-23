@@ -48,7 +48,7 @@ func (s *Service) prepareCandidate(ctx context.Context, executionID string, work
 		return "", false, err
 	}
 	s.logger.DebugContext(ctx, "preparing and validating publication candidate", "expected_sha", workspace.Expected)
-	secrets := secretValues(env.secrets, env.hooks, s.cfg.Environment.PublishableNames...)
+	secrets := s.secretValues(env.secrets, env.hooks, s.cfg.Environment.PublishableNames...)
 	candidate, treeChanged, err := workspace.Candidate(ctx, executionID, s.cfg.GitToken, secrets)
 	if err != nil {
 		s.logError(ctx, "candidate preparation failed", err)

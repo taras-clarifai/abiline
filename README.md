@@ -27,7 +27,7 @@ GitLab pipeline --+
 ```
 
 - **Runner:** Use [GitHub Actions](docs/github.md) or a [GitLab dispatch pipeline](docs/gitlab.md). The job ends when the server accepts the request. Check the original thread for the result.
-- **Server:** Run [one service](docs/server-installation.md) for either or both providers. Keep repository tokens, the encryption key and the OpenCode login on the server. Give trusted runners only `ABI_AGENT_API_KEY`.
+- **Server:** Run [one service](docs/server-installation.md) for either or both providers. GitHub supports a [GitHub App or personal access token](docs/github.md#1-configure-the-server). Keep repository credentials, the encryption key and the OpenCode login on the server. Give trusted runners only `ABI_AGENT_API_KEY`.
 - **Tasks:** Each task has its own checkout and OpenCode conversation. Requests for the same task or branch run in order. Both providers share the queue and concurrency limits.
 
 ## Features

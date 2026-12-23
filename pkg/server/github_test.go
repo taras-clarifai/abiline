@@ -38,6 +38,7 @@ func TestGitHubPullRetryClassification(t *testing.T) {
 		rateLimited, want bool
 		requests          int
 	}{
+		{401, false, false, 1},
 		{404, false, false, 1},
 		{403, false, false, 1},
 		{403, true, true, 1},

@@ -23,7 +23,7 @@ import (
 var errReviewReaction = errors.New("GitHub did not confirm the review reaction")
 var errGitHubPermanent = fmt.Errorf("%w: permanent rejection", errGitHub)
 
-func (*githubHost) retryable(err error) bool {
+func (s *githubHost) retryable(err error) bool {
 	if errors.Is(err, errNotFound) || errors.Is(err, errGitHubPermanent) {
 		return false
 	}
@@ -33,14 +33,33 @@ func (*githubHost) retryable(err error) bool {
 		return true
 	}
 	response, ok := errors.AsType[*github.ErrorResponse](err)
-	return !ok || response.Response == nil || retryableGitHubStatus(response.Response.StatusCode)
+	if !ok || response.Response == nil {
+		return true
+	}
+	// Reconcile writes before trying again with a fresh installation token.
+	status := response.Response.StatusCode
+	return retryableGitHubStatus(status) || status == http.StatusUnauthorized && s.installation != nil
 }
 
 type githubHost struct {
 	github, feedback, reactions *github.Client
 	logger                      *slog.Logger
 	cfg                         *Config
+	installation                *githubInstallation
 	tokenOwnerID                atomic.Int64
+}
+
+func (s *githubHost) gitTokenSource() func(context.Context) (string, error) {
+	if s.installation != nil {
+		return s.installation.token
+	}
+	return nil
+}
+
+func (s *githubHost) setTokenProtector(protect func(context.Context, string, time.Time) error) {
+	if s.installation != nil {
+		s.installation.protect = protect
+	}
 }
 
 func newGitHubHost(cfg *Config, logger *slog.Logger, options ...github.ClientOptionsFunc) (*githubHost, error) {
@@ -48,8 +67,16 @@ func newGitHubHost(cfg *Config, logger *slog.Logger, options ...github.ClientOpt
 	if err != nil {
 		return nil, err
 	}
-	// Keep reaction, comment and task API rate-limit caches independent.
 	transport := cmp.Or(base.Client().Transport, http.DefaultTransport)
+	var installation *githubInstallation
+	if app := cfg.githubApp(); app != nil {
+		if strings.TrimSpace(app.ignoredPAT) != "" {
+			logger.Error("Both github.app and GITHUB_PAT are configured; using GitHub App and ignoring GITHUB_PAT")
+		}
+		installation = newGitHubInstallation(app, base, logger)
+		transport = installation
+	}
+	// Keep reaction, comment and task API rate-limit caches independent.
 	newClient := func() (*github.Client, error) {
 		opts := []github.ClientOptionsFunc{
 			github.WithTimeout(requestTimeout),
@@ -58,7 +85,7 @@ func newGitHubHost(cfg *Config, logger *slog.Logger, options ...github.ClientOpt
 				logger: logger,
 			}),
 		}
-		if cfg.GitToken != "" {
+		if installation == nil && cfg.GitToken != "" {
 			opts = append(opts, github.WithAuthToken(cfg.GitToken))
 		}
 		return base.Clone(opts...)
@@ -76,11 +103,12 @@ func newGitHubHost(cfg *Config, logger *slog.Logger, options ...github.ClientOpt
 		return nil, err
 	}
 	return &githubHost{
-		github:    client,
-		feedback:  feedback,
-		reactions: reactions,
-		logger:    logger,
-		cfg:       cfg,
+		github:       client,
+		feedback:     feedback,
+		reactions:    reactions,
+		logger:       logger,
+		cfg:          cfg,
+		installation: installation,
 	}, nil
 }
 
@@ -145,13 +173,29 @@ func (s *githubHost) comment(ctx context.Context, t common.Target, id int64) (co
 	}, nil
 }
 
-func checkGitHubPushAccess(repo *github.Repository) error {
+func (s *githubHost) checkPushAccess(ctx context.Context, repo *github.Repository) error {
 	switch {
 	case repo.GetArchived():
 		return errRepoArchived
 	case repo.GetDisabled():
 		return errRepoDisabled
-	case !repo.GetPermissions().GetPush():
+	case repo.GetPermissions().GetPush():
+		return nil
+	case s.installation == nil:
+		return errNoPushAccess
+	}
+	// GitHub can omit or report false for user-level push access on an installation token.
+	client, err := s.installation.appClient()
+	if err != nil {
+		return err
+	}
+	owner, name, _ := strings.Cut(repo.GetFullName(), "/")
+	installation, response, err := client.Apps.GetRepositoryInstallation(ctx, owner, name)
+	if err != nil {
+		return s.githubValidationError(ctx, "get repository installation", response, err)
+	}
+	if installation.GetID() != s.installation.app.InstallationID || !installation.GetSuspendedAt().IsZero() ||
+		installation.GetPermissions().GetContents() != "write" {
 		return errNoPushAccess
 	}
 	return nil
@@ -167,7 +211,7 @@ func (s *githubHost) verifySource(ctx context.Context, source *common.IssueSourc
 	if !strings.EqualFold(result.GetFullName(), source.Repository) {
 		return reject(errNotFound, "GitHub returned a different source repository")
 	}
-	if err := checkGitHubPushAccess(result); err != nil {
+	if err := s.checkPushAccess(ctx, result); err != nil {
 		return err
 	}
 	if source.BaseBranch == "" {
@@ -232,7 +276,7 @@ func (s *githubHost) verifyWritableHead(ctx context.Context, repository, ref, ex
 	if !strings.EqualFold(repo.GetFullName(), repository) {
 		return reject(errPublicationInvalid, "GitHub returned a different pull request repository")
 	}
-	if err := checkGitHubPushAccess(repo); err != nil {
+	if err := s.checkPushAccess(ctx, repo); err != nil {
 		return err
 	}
 	if ref == repo.GetDefaultBranch() {
@@ -390,10 +434,21 @@ func (s *githubHost) currentUserID(ctx context.Context) (int64, error) {
 	return id, nil
 }
 
+func (s *githubHost) ownsComment(comment *github.IssueComment, patUserID int64) bool {
+	if s.installation != nil {
+		return comment.GetPerformedViaGithubApp().GetID() == s.installation.app.ID && comment.GetUser().GetType() == "Bot"
+	}
+	return comment.GetUser().GetID() == patUserID
+}
+
 func (s *githubHost) findResultComment(ctx context.Context, t common.Target, marker string, startedAt sql.NullInt64) (postedComment, error) {
-	authorID, err := s.currentUserID(ctx)
-	if err != nil {
-		return postedComment{}, err
+	var patUserID int64
+	if s.installation == nil {
+		var err error
+		patUserID, err = s.currentUserID(ctx)
+		if err != nil {
+			return postedComment{}, err
+		}
 	}
 	owner, repo, _ := strings.Cut(t.Repository, "/")
 	options := &github.IssueListCommentsOptions{
@@ -409,8 +464,7 @@ func (s *githubHost) findResultComment(ctx context.Context, t common.Target, mar
 			return postedComment{}, err
 		}
 		for _, comment := range comments {
-			if comment.GetID() > 0 && comment.GetUser().GetID() == authorID &&
-				common.CommentMarker(comment.GetBody()) == marker {
+			if s.ownsComment(comment, patUserID) && comment.GetID() > 0 && common.CommentMarker(comment.GetBody()) == marker {
 				return githubPostedComment(comment, ""), nil
 			}
 		}

@@ -25,7 +25,7 @@ IFS=' ' read -r local source ref old || exit 1
 
 func (w Workspace) RemoteHead(ctx context.Context, pat string) (string, error) {
 	ref := "refs/heads/" + w.Branch
-	value, err := controllerGit(ctx, "/", w.auth(pat), "ls-remote", "--refs", w.Remote, ref)
+	value, err := w.remoteGit(ctx, "/", pat, "ls-remote", "--refs", w.Remote, ref)
 	if err != nil || value == "" {
 		return value, err
 	}
@@ -160,7 +160,11 @@ func (w Workspace) push(ctx context.Context, pat, candidate, expected string) er
 		return err
 	}
 	ref := "refs/heads/" + w.Branch
-	cmd := controllerCommand(ctx, w.Repository, w.auth(pat), "-c", "core.hooksPath="+hooks, "push", "--porcelain", "--no-follow-tags",
+	auth, err := w.auth(ctx, pat)
+	if err != nil {
+		return err
+	}
+	cmd := controllerCommand(ctx, w.Repository, auth, "-c", "core.hooksPath="+hooks, "push", "--porcelain", "--no-follow-tags",
 		"--recurse-submodules=no", w.Remote, candidate+":"+ref)
 	cmd.Env = append(cmd.Env, "ABILINE_CANDIDATE="+candidate, "ABILINE_PUSH_REF="+ref, "ABILINE_EXPECTED="+expected)
 	diagnostics := &boundedOutput{limit: 32 << 10}

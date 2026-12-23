@@ -22,7 +22,7 @@ var (
 // PendingBaseUpdate checks the base and the intended destination in one remote snapshot.
 func (w Workspace) PendingBaseUpdate(ctx context.Context, pat string) (string, error) {
 	base, branch := "refs/heads/"+w.BaseBranch, "refs/heads/"+w.Branch
-	refs, err := controllerGit(ctx, w.Repository, w.auth(pat), "ls-remote", "--refs", w.Remote, base, branch)
+	refs, err := w.remoteGit(ctx, w.Repository, pat, "ls-remote", "--refs", w.Remote, base, branch)
 	if err != nil {
 		return "", err
 	}
@@ -226,7 +226,7 @@ func (w Workspace) VerifyRepair(ctx context.Context) error {
 	return nil
 }
 
-// SyncHead imports a verified branch tip without giving workspace Git the PAT or access to controller Git.
+// SyncHead imports a verified branch tip without giving workspace Git credentials or access to controller Git.
 func (w Workspace) SyncHead(ctx context.Context, pat string, target SyncTarget) (result error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -288,7 +288,7 @@ func (w Workspace) VerifySyncTarget(ctx context.Context, pat string, target Sync
 }
 
 func (w Workspace) fetchHead(ctx context.Context, pat, branch, expected string) (string, error) {
-	if _, err := controllerGit(ctx, w.Repository, w.auth(pat), "fetch", "--no-tags", "--no-recurse-submodules",
+	if _, err := w.remoteGit(ctx, w.Repository, pat, "fetch", "--no-tags", "--no-recurse-submodules",
 		w.Remote, "+refs/heads/"+branch+":"+IncomingRef); err != nil {
 		return "", errors.Join(ErrRemoteChanged, err)
 	}

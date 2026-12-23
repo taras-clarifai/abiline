@@ -13,9 +13,13 @@ max_concurrent: 2
 max_queued: 100
 
 # Enable either or both providers. GitHub is the default if neither block is present.
-# Set GITHUB_PAT for GitHub. An empty GitHub list allows any verified author.
+# Set GITHUB_PAT or uncomment app below. An empty GitHub list allows any verified non-bot author.
 github:
   allowed_usernames: [your-github-login]
+  # app:
+  #   id: 123456
+  #   installation_id: 78901234
+  #   private_key_path: /etc/abiline/github-app.pem
 # For GitLab, uncomment this block and set GITLAB_TOKEN. Remove github for GitLab alone.
 # gitlab:
 #   url: https://gitlab.com

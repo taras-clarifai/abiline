@@ -325,13 +325,13 @@ func truncateComment(text string, limit int) string {
 }
 
 func (s *Service) redact(text string) string {
-	return redactValues(text, secretValues(s.serviceSecrets(s.passthroughEnvironment()), nil))
+	return redactValues(text, s.secretValues(s.serviceSecrets(s.passthroughEnvironment()), nil))
 }
 
 func (s *Service) serviceSecrets(passthrough map[string]string) []string {
 	secrets := []string{s.cfg.APIKey}
 	for _, service := range s.controller.services {
-		secrets = append(secrets, service.cfg.GitToken)
+		secrets = append(secrets, service.cfg.configuredToken())
 	}
 	for _, value := range passthrough {
 		secrets = append(secrets, value)
@@ -339,8 +339,9 @@ func (s *Service) serviceSecrets(passthrough map[string]string) []string {
 	return secrets
 }
 
-func secretValues(service []string, setup map[string]string, excludeNames ...string) []string {
+func (s *Service) secretValues(service []string, setup map[string]string, excludeNames ...string) []string {
 	secrets := append(slices.Clip(service), os.Getenv("TASK_ENCRYPTION_KEY"))
+	secrets = s.appendProtectedTokens(secrets)
 	for name, value := range setup {
 		if !slices.Contains(excludeNames, name) {
 			secrets = append(secrets, value)

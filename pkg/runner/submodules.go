@@ -22,7 +22,7 @@ func (w Workspace) checkoutSubmodules(ctx context.Context, path, pat string) err
 	if err != nil {
 		return err
 	}
-	_, err = controllerGit(ctx, path, w.auth(pat), "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+	_, err = w.remoteGit(ctx, path, pat, "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
 		"-c", "url."+w.GitBase+"/.insteadOf=git@"+base.Hostname()+":", "submodule", "update", "--init", "--recursive", "--checkout")
 	return err
 }
@@ -66,7 +66,7 @@ func (w Workspace) pinChanges(ctx context.Context, base, head string, outgoing b
 	return changed, nil
 }
 
-// Only a fresh controller checkout may use the PAT. Never trust a reused workspace's Git configuration.
+// Only a fresh controller checkout may use credentials. Never trust a reused workspace's Git configuration.
 func (w Workspace) stageSubmodules(ctx context.Context, pat, head string, update *submoduleUpdate) error {
 	if !w.Submodules {
 		return nil

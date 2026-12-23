@@ -37,6 +37,9 @@ type Workspace struct {
 	Submodules bool
 	GitCommand []string
 	Logger     *slog.Logger
+
+	// TokenSource replaces the static token for each controller Git network operation.
+	TokenSource func(context.Context) (string, error)
 }
 
 func (w Workspace) debug(ctx context.Context, message string, attrs ...any) {
@@ -49,11 +52,26 @@ type gitAuth struct {
 	base, token string
 }
 
-func (w Workspace) auth(token string) *gitAuth {
+func (w Workspace) auth(ctx context.Context, token string) (*gitAuth, error) {
+	if w.TokenSource != nil {
+		var err error
+		token, err = w.TokenSource(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &gitAuth{
 		base:  w.GitBase,
 		token: token,
+	}, nil
+}
+
+func (w Workspace) remoteGit(ctx context.Context, directory, token string, args ...string) (string, error) {
+	auth, err := w.auth(ctx, token)
+	if err != nil {
+		return "", err
 	}
+	return controllerGit(ctx, directory, auth, args...)
 }
 
 func (w Workspace) Create(ctx context.Context, pat string) (_ string, returnErr error) {
@@ -103,7 +121,7 @@ func (w Workspace) create(ctx context.Context, pat string) (string, error) {
 	}
 	base := "refs/heads/" + w.BaseBranch
 	w.debug(ctx, "fetching workspace base", "fetch_branch", w.BaseBranch)
-	if _, err := controllerGit(ctx, w.Repository, w.auth(pat), "fetch", "--no-tags", "--no-recurse-submodules",
+	if _, err := w.remoteGit(ctx, w.Repository, pat, "fetch", "--no-tags", "--no-recurse-submodules",
 		w.Remote, base+":refs/abiline/base"); err != nil {
 		return "", err
 	}

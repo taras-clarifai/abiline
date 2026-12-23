@@ -32,6 +32,12 @@ type sleepingProvider interface {
 	setSleeping(context.Context, common.Target, common.TriggerEvent, bool) error
 }
 
+// Rotating credentials must be protected before the provider uses them.
+type rotatingTokenProvider interface {
+	gitTokenSource() func(context.Context) (string, error)
+	setTokenProtector(func(context.Context, string, time.Time) error)
+}
+
 // Some providers omit bot status from the author embedded in a trigger.
 type authorVerifier interface {
 	verifyAuthor(context.Context, int64, string) error

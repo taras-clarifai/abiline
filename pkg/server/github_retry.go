@@ -55,11 +55,11 @@ func (t *githubRetryTransport) cooldownResponse(req *http.Request) *http.Respons
 	}
 }
 
-func (t *githubRetryTransport) recordRetryAfter(res *http.Response) time.Duration {
+func githubRetryAfter(res *http.Response) (time.Duration, bool) {
 	delay := common.RetryAfter(res.Header.Get("Retry-After"))
 	exhausted := res.Header.Get(github.HeaderRateRemaining) == "0"
 	if !exhausted && res.StatusCode != http.StatusTooManyRequests {
-		return delay
+		return delay, false
 	}
 	// Secondary limits can report a reset time even with primary quota left.
 	if exhausted || delay <= 0 {
@@ -67,8 +67,13 @@ func (t *githubRetryTransport) recordRetryAfter(res *http.Response) time.Duratio
 			delay = max(delay, time.Until(time.Unix(reset, 0)))
 		}
 	}
+	return delay, true
+}
+
+func (t *githubRetryTransport) recordRetryAfter(res *http.Response) time.Duration {
+	delay, limited := githubRetryAfter(res)
 	// The SDK only sees the final response. Share intermediate limits with concurrent requests.
-	if delay > 0 {
+	if limited && delay > 0 {
 		until := time.Now().Add(delay)
 		t.mu.Lock()
 		if until.After(t.cooldown) {

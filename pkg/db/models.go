@@ -84,6 +84,11 @@ type GitlabProject struct {
 	ProjectID int64
 }
 
+type ProtectedToken struct {
+	ID      int64
+	History []byte
+}
+
 type Task struct {
 	ID                       string
 	OriginType               string

@@ -358,7 +358,7 @@ func (s *Service) runAgent(ctx context.Context, session agentSession, state *run
 		outcome.blockedRestart, err = s.shelveStoppedRun(ctx, space, run)
 		return err
 	}
-	secrets := secretValues(env.secrets, env.hooks)
+	secrets := s.secretValues(env.secrets, env.hooks)
 	outcome.summary = strings.TrimSpace(redactValues(summary, secrets))
 	if hookErr := s.hook(ctx, space, "after_run", s.cfg.Hooks.AfterRun, env.hooks); hookErr != nil {
 		return hookErr
@@ -423,7 +423,7 @@ func (s *Service) prepareExecutionEnvironment(ctx context.Context, space runner.
 	return executionEnvironment{
 		hooks:   hooks,
 		agent:   agent,
-		secrets: secrets,
+		secrets: s.appendProtectedTokens(secrets),
 	}, nil
 }
 
@@ -804,7 +804,7 @@ func (s *Service) createWorkspace(ctx context.Context, task db.Task) (runner.Wor
 }
 
 func (s *Service) workspace(task db.Task) runner.Workspace {
-	return runner.Workspace{
+	space := runner.Workspace{
 		TaskID:     task.ID,
 		Path:       filepath.Join(s.cfg.WorktreesPath, task.ID),
 		Repository: filepath.Join(s.cfg.RepositoriesPath, task.ID),
@@ -818,4 +818,8 @@ func (s *Service) workspace(task db.Task) runner.Workspace {
 		GitCommand: s.cfg.Workspace.GitCommand,
 		Logger:     s.logger,
 	}
+	if provider, ok := s.provider.(rotatingTokenProvider); ok {
+		space.TokenSource = provider.gitTokenSource()
+	}
+	return space
 }
