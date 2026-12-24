@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestMergeRequestDirective(t *testing.T) {
@@ -179,5 +180,58 @@ func TestMarkdownBudgets(t *testing.T) {
 	quote := strings.Repeat("> ", maxBlockDepth-1) + "quoted text"
 	if got := PlainText(quote + " <!-- hidden -->"); got != quote {
 		t.Errorf("within-budget quote normalized to %q", got)
+	}
+}
+
+func TestClip(t *testing.T) {
+	if got := Clip(strings.Repeat("a", MaxInputBytes)); len(got) != MaxInputBytes {
+		t.Errorf("input at the budget was modified: len=%d", len(got))
+	}
+	if got := Clip(strings.Repeat("a", MaxInputBytes-1)); len(got) != MaxInputBytes-1 {
+		t.Errorf("input below the budget was modified: len=%d", len(got))
+	}
+	over := strings.Repeat("a", MaxInputBytes+1)
+	clipped := Clip(over)
+	if len(clipped) > MaxInputBytes || len(clipped) == 0 {
+		t.Errorf("Clip(over-budget) len=%d, want (0, %d]", len(clipped), MaxInputBytes)
+	}
+	if !strings.HasPrefix(over, clipped) {
+		t.Error("Clip dropped the input prefix")
+	}
+	// A multi-byte rune straddling the boundary must not be split.
+	multi := strings.Repeat("a", MaxInputBytes-1) + "€" + "tail"
+	clipped = Clip(multi)
+	if strings.HasSuffix(clipped, "\xe2") {
+		t.Errorf("Clip split a multi-byte rune: %q", clipped[len(clipped)-3:])
+	}
+	if !utf8.ValidString(clipped) {
+		t.Errorf("Clip produced invalid UTF-8: %x", clipped[len(clipped)-3:])
+	}
+}
+
+func TestClipRestoresOversizedContext(t *testing.T) {
+	// Before Clip, over-budget bodies vanished from task context because the
+	// fail-closed guard returned "". Callers that clip first must recover text.
+	body := strings.Repeat("a", MaxInputBytes+2048)
+	if got := PlainText(body); got != "" {
+		t.Fatalf("guard still returns text for over-budget input: len=%d", len(got))
+	}
+	if got := ContextText(body, "abi", true); got != "" {
+		t.Fatalf("guard still returns context for over-budget input: len=%d", len(got))
+	}
+	if got := PlainText(Clip(body)); len(got) == 0 {
+		t.Fatal("Clip then PlainText returned nothing for over-budget body")
+	}
+	if got := ContextText(Clip(body), "abi", true); len(got) == 0 {
+		t.Fatal("Clip then ContextText returned nothing for over-budget body")
+	}
+	// A body that exercises the parsing path (mention + hidden HTML) must also
+	// survive clipping instead of being blanked.
+	parsed := "@abi task-start\nFix the API\n<!-- hidden -->\n" + strings.Repeat("a", MaxInputBytes)
+	if got := ContextText(parsed, "abi", true); got != "" {
+		t.Fatalf("over-budget parsed body was not guarded: len=%d", len(got))
+	}
+	if got := ContextText(Clip(parsed), "abi", true); !strings.Contains(got, "Fix the API") {
+		t.Fatalf("clipped parsed body lost the description: %q", got)
 	}
 }

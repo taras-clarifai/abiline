@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/go-github/v93/github"
 	"gitlab.com/intmaker/abiline/pkg/common"
+	"gitlab.com/intmaker/abiline/pkg/mention"
 )
 
 func TestPullDispatch(t *testing.T) {
@@ -283,5 +284,61 @@ func TestForwardedReviewRejectsMismatchedRun(t *testing.T) {
 				t.Fatalf("forwardedReview error = %v; want %v", err, errReviewRun)
 			}
 		})
+	}
+}
+
+// TestPullContextOversizedBody guards against the regression where a PR body
+// over mention.MaxInputBytes was silently blanked instead of truncated.
+func TestPullContextOversizedBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/owner/repo/pulls/12/reviews",
+			"/repos/owner/repo/pulls/12/comments",
+			"/repos/owner/repo/issues/12/comments",
+			"/repos/owner/repo/pulls/12/files":
+			fmt.Fprint(w, "[]")
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	body := "Fix the API\n@abi task-start\n" + strings.Repeat("a", mention.MaxInputBytes)
+	pull := &github.PullRequest{
+		Title: new("Fix API"),
+		Body:  new(body),
+		Base:  &github.PullRequestBranch{Ref: new("main"), Repo: &github.Repository{FullName: new("owner/repo")}},
+		Head:  &github.PullRequestBranch{Ref: new("topic")},
+	}
+	tr := trigger{
+		bot: "abi",
+		target: common.Target{
+			Repository: "owner/repo",
+			Type:       targetPull,
+			Number:     12,
+		},
+		event: common.TriggerEvent{Type: issueCommentEvent, ID: "1"},
+	}
+	content, err := pullContext(t.Context(), githubTestClient(t, server.URL), tr, pull, io.Discard)
+	if err != nil {
+		t.Fatalf("pullContext: %v", err)
+	}
+	rest, ok := strings.CutPrefix(content, "Pull request: owner/repo#12\n")
+	if !ok {
+		t.Fatalf("unexpected header: %q", content)
+	}
+	_, desc, ok := strings.Cut(rest, "\nDescription:\n")
+	if !ok {
+		t.Fatalf("no Description section in %q", content)
+	}
+	if !strings.Contains(desc, "Fix the API") {
+		t.Errorf("oversized PR body lost its description: %q", desc)
+	}
+	if !strings.Contains(desc, "[truncated]") {
+		t.Errorf("oversized PR description was not truncated: len=%d", len(desc))
+	}
+	if strings.Contains(desc, "task-start") {
+		t.Errorf("command leaked into PR description: %q", desc)
 	}
 }
