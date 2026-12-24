@@ -7,7 +7,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -133,5 +136,33 @@ func TestAgentEventDiscardsOversizedReport(t *testing.T) {
 	report, err := (Workspace{}).readAgentEvents(t.Context(), strings.NewReader(stream), "ses_test")
 	if err != nil || report != "" {
 		t.Fatalf("expected an empty report, got %d bytes: %v", len(report), err)
+	}
+}
+
+func TestOpenCodeSessionSupervisesForegroundChild(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := filepath.Join(t.TempDir(), "opencode")
+	const script = `#!/bin/sh
+if [ "$1" = api ]; then
+    printf '{"data":{"id":"%s","location":{"directory":"%s"}}}\n' "${4##*/}" "$PWD"
+    exit 0
+fi
+exec sleep 300
+`
+	if err := os.WriteFile(launcher, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	space := Workspace{Path: dir}
+	cmd, err := space.OpenCodeSession(t.Context(), []string{launcher}, "ses_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmd.SysProcAttr == nil ||
+		cmd.SysProcAttr.Pdeathsig != syscall.SIGKILL ||
+		cmd.SysProcAttr.Setpgid {
+		t.Fatalf("OpenCodeSession must set Pdeathsig=SIGKILL without Setpgid on the TUI command, got %+v", cmd.SysProcAttr)
 	}
 }
