@@ -637,6 +637,18 @@ func (s *Service) recordPublicationResult(ctx context.Context, execution db.List
 				return err
 			}
 		}
+		if !result.pullClosed && result.pullNumber > 0 && execution.OriginType == targetIssue {
+			if err := q.ClearLinkedPullClosed(ctx, db.ClearLinkedPullClosedParams{
+				ID:               execution.TaskID,
+				SourceRepository: execution.SourceRepository,
+				PullNumber: sql.NullInt64{
+					Int64: int64(result.pullNumber),
+					Valid: true,
+				},
+			}); err != nil {
+				return err
+			}
+		}
 		return s.recordOutcome(ctx, q, execution.TaskID, outcome)
 	})
 	if err != nil {

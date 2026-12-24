@@ -150,6 +150,7 @@ func (s *Service) currentTaskHead(ctx context.Context, task db.Task) (string, er
 	if err := s.verifyCurrentPull(ctx, task, pull); err != nil {
 		return "", err
 	}
+	s.clearLinkedPullClosed(ctx, task)
 	return pull.sha, nil
 }
 

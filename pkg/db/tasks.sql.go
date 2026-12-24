@@ -71,6 +71,24 @@ func (q *Queries) BeginCreateHook(ctx context.Context, id string) (int64, error)
 	return result.RowsAffected()
 }
 
+const clearLinkedPullClosed = `-- name: ClearLinkedPullClosed :exec
+UPDATE tasks SET finalization_reason = NULL
+WHERE id = ? AND source_repository = ? AND pull_number = ? AND keep_open AND lifecycle = 'open' AND finalization_reason = 'pr_closed'
+`
+
+type ClearLinkedPullClosedParams struct {
+	ID               string
+	SourceRepository string
+	PullNumber       sql.NullInt64
+}
+
+// Forget the closure when the linked PR is observed open again, so a close-reopen bounce
+// cannot finalize a keep-open task on a stale marker.
+func (q *Queries) ClearLinkedPullClosed(ctx context.Context, arg ClearLinkedPullClosedParams) error {
+	_, err := q.db.ExecContext(ctx, clearLinkedPullClosed, arg.ID, arg.SourceRepository, arg.PullNumber)
+	return err
+}
+
 const completeCleanup = `-- name: CompleteCleanup :exec
 UPDATE tasks SET setup_environment = NULL, workspace_secrets = NULL, require_clean_checkout = 0,
     cleanup_running = 0, cleanup_boot_id = NULL,
