@@ -52,6 +52,12 @@ UPDATE tasks SET keep_open = 1 WHERE id = ? AND origin_type = 'issue';
 UPDATE tasks SET finalization_reason = 'pr_closed'
 WHERE id = ? AND source_repository = ? AND pull_number = ? AND keep_open AND lifecycle = 'open';
 
+-- Forget the closure when the linked PR is observed open again, so a close-reopen bounce
+-- cannot finalize a keep-open task on a stale marker.
+-- name: ClearLinkedPullClosed :exec
+UPDATE tasks SET finalization_reason = NULL
+WHERE id = ? AND source_repository = ? AND pull_number = ? AND keep_open AND lifecycle = 'open' AND finalization_reason = 'pr_closed';
+
 -- name: FinalizeClosedPullIfIdle :exec
 UPDATE tasks SET lifecycle = 'finalizing'
 WHERE tasks.id = ? AND lifecycle = 'open' AND keep_open AND finalization_reason = 'pr_closed'

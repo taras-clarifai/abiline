@@ -227,12 +227,23 @@ func (s *Service) checkRunPull(ctx context.Context, task db.Task) error {
 		return err
 	}
 	if pull.state == "open" {
+		s.clearLinkedPullClosed(ctx, task)
 		return errRunReviewOpen
 	}
 	if pull.state != "closed" {
 		return errConflict
 	}
 	return nil
+}
+
+func (s *Service) clearLinkedPullClosed(ctx context.Context, task db.Task) {
+	if err := s.store.ClearLinkedPullClosed(ctx, db.ClearLinkedPullClosedParams{
+		ID:               task.ID,
+		SourceRepository: task.SourceRepository,
+		PullNumber:       task.PullNumber,
+	}); err != nil {
+		s.logError(ctx, "cannot clear linked pull closure marker", err)
+	}
 }
 
 func (s *Service) prepareRunBranch(ctx context.Context, task db.Task) error {
