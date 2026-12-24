@@ -81,6 +81,119 @@ func TestIntegrationDelayedControlsLeaveNewRunAlone(t *testing.T) {
 	}
 }
 
+func startRunFinishingOnDemand(t *testing.T, service *Service) (db.ClaimExecutionRow, <-chan error) {
+	t.Helper()
+	service.cfg.Agent.TimeoutSeconds = 30
+	queueIssueExecution(t, service)
+	// The script announces startup, then blocks until .git/finish appears, so the test can end the
+	// run on demand while a control event is still pinned to it during remote verification.
+	setAgentScript(t, service, "touch .git/started\nwhile [ ! -f .git/finish ]; do sleep 0.05; done")
+	ctx, cancel := context.WithCancel(t.Context())
+	claim, err := service.claim(ctx)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- service.execute(ctx, claim.ID)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	timeout := time.After(5 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(service.cfg.WorktreesPath, claim.TaskID, ".git/started")); err == nil {
+			return claim, done
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		select {
+		case <-timeout:
+			t.Fatal("OpenCode did not start")
+		case err := <-done:
+			t.Fatalf("unexpected worker exit: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func TestIntegrationStaleRestartAfterRunEnds(t *testing.T) {
+	earlier := time.Now().Add(-time.Minute)
+	var reply atomic.Value
+	entered, release := make(chan struct{}), make(chan struct{})
+	service := workerFixture(t,
+		func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != "/repos/owner/tracker/issues/comments/104" {
+				return false
+			}
+			close(entered)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			fmt.Fprintf(w, `{"id":104,"body":%q,"created_at":%q,"user":{"login":"maintainer"},
+				"issue_url":"https://api.github.com/repos/owner/tracker/issues/42"}`,
+				"@abi task-restart Use pagination", earlier.UTC().Format(time.RFC3339))
+			return true
+		},
+		captureControlReply(t, &reply))
+	claim, _ := startRunFinishingOnDemand(t, service)
+	handler := service.Handler()
+	restart := strings.Replace(restartRequest, "103", "104", 1)
+	code := make(chan int, 1)
+	go func() { code <- post(handler, "/tasks/control", "key", restart).Code }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("stale restart verification did not start")
+	}
+	if run := service.currentRun(claim.TaskID); run == nil {
+		close(release)
+		t.Fatal("stale restart did not pin the active run before verification")
+	}
+	if err := os.WriteFile(filepath.Join(service.cfg.WorktreesPath, claim.TaskID, ".git/finish"), nil, 0600); err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	timeout := time.After(5 * time.Second)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for service.currentRun(claim.TaskID) != nil {
+		select {
+		case <-timeout:
+			close(release)
+			t.Fatal("OpenCode did not end during verification")
+		case <-ticker.C:
+		}
+	}
+	close(release)
+	select {
+	case c := <-code:
+		if c != 204 {
+			t.Fatalf("stale restart: %d", c)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stale restart did not return")
+	}
+	if _, err := service.store.GetExecutionByEvent(t.Context(), db.GetExecutionByEventParams{
+		TargetRepository: "owner/tracker",
+		EventType:        eventIssueComment,
+		EventID:          "104",
+	}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("stale restart queued a replacement: %v", err)
+	}
+	text, _ := reply.Load().(string)
+	if !strings.Contains(text, "newer") || !strings.Contains(text, "task-restart") {
+		t.Fatalf("missing stale restart explanation: %q", text)
+	}
+}
+
 func TestIntegrationControlMustMatchVerifiedBody(t *testing.T) {
 	for _, test := range []struct {
 		body, request string

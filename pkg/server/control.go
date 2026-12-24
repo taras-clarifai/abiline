@@ -59,11 +59,15 @@ func (s *Service) applyControl(ctx context.Context, request common.ControlReques
 	if request.Command == common.ControlStatus {
 		status, err = s.taskStatus(ctx, request.Target)
 	} else {
-		// GitHub timestamps have second precision. Consume stale events without targeting a new run.
-		if pinned != nil && verified.at.Unix() < pinned.started.Unix() {
+		// GitHub timestamps have second precision. A stale event (one whose timestamp predates the
+		// pinned run) is consumed without targeting a new run, even if that run ends during remote
+		// verification: clearing the pin alone would make a stale restart indistinguishable from a
+		// legitimate idle-task restart and re-run the just-finished execution.
+		stale := pinned != nil && verified.at.Unix() < pinned.started.Unix()
+		if stale {
 			pinned = nil
 		}
-		interruption, err = s.interrupt(ctx, task, pinned, request, verified)
+		interruption, err = s.interrupt(ctx, task, pinned, stale, request, verified)
 	}
 	if err != nil {
 		if s.cfg.GitLab == nil {
@@ -175,7 +179,7 @@ func controlDetached(ctx context.Context, q *db.Queries, task db.Task, target co
 	return current.ID != task.ID, nil
 }
 
-func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun, request common.ControlRequest, verified verifiedControl) (interruptResult, error) {
+func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun, stale bool, request common.ControlRequest, verified verifiedControl) (interruptResult, error) {
 	var result interruptResult
 	var targetErr error
 	canRestart := task.InitializedAt.Valid
@@ -211,6 +215,12 @@ func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun
 		case common.ControlStop:
 			result.applied = run != nil && run.ctx.Err() == nil
 		case common.ControlRestart:
+			// A stale event predates the run captured before verification and must never re-trigger
+			// work, regardless of whether that run is still active, has ended, or was replaced.
+			if stale {
+				result.superseded = true
+				return nil
+			}
 			if !canRestart {
 				return nil
 			}
