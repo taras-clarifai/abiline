@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"gitlab.com/intmaker/abiline/pkg/common"
 )
@@ -90,6 +91,7 @@ func (w Workspace) OpenCodeSession(ctx context.Context, prefix []string, session
 			cmd.Env = append(cmd.Env, key+"="+value)
 		}
 	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	return cmd, nil
 }
 
@@ -102,6 +104,7 @@ func (w Workspace) verifyOpenCodeSession(ctx context.Context, env map[string]str
 	output := boundedOutput{limit: 256 << 10}
 	probe.Stdout = &output
 	probe.Stderr = os.Stderr
+	probe.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if err := probe.Run(); err != nil {
 		return errors.Join(errSessionCheck, err)
 	}
