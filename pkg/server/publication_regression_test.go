@@ -552,3 +552,65 @@ func enqueueUnrelatedExecution(t *testing.T, service *Service) string {
 	}
 	return otherID
 }
+
+// TestIntegrationPublicationFailsWhenRepositoryDisallowed verifies that an execution
+// whose repository is no longer allowed by the server config fails terminally instead
+// of being retried forever.
+//
+// loadOpenTask returns errNotAllowed once the config rejects the task's repositories.
+// Before the fix, handlePublicationFailure matched the generic `case stateErr != nil:`
+// branch and rescheduled another attempt, so the execution retried indefinitely,
+// ignoring both the terminal "Publication rejected" case (which already names
+// errNotAllowed) and the maxPublicationAttempts cap.
+func TestIntegrationPublicationFailsWhenRepositoryDisallowed(t *testing.T) {
+	service := workerFixture(t)
+	setAgentScript(t, service, "echo changed > README")
+	execution := executeIssueFixture(t, service)
+	if execution.Status != "publishing" || execution.CandidateSha == "" {
+		t.Fatalf("fixture did not stage a candidate: status %q, SHA %q", execution.Status, execution.CandidateSha)
+	}
+	if !service.cfg.validRepository(execution.SourceRepository) || !service.cfg.validRepository(execution.OriginRepository) {
+		t.Fatalf("fixture repositories must be allowed before disallowing: %q, %q",
+			execution.SourceRepository, execution.OriginRepository)
+	}
+
+	// Simulate a server restart under a config that no longer allows the task's repositories.
+	service.cfg.GitLab = &GitLabConfig{AllowedGroups: []string{"unrelated-group"}}
+	if service.cfg.validRepository(execution.SourceRepository) || service.cfg.validRepository(execution.OriginRepository) {
+		t.Fatalf("disallowed repositories must be rejected by validRepository")
+	}
+
+	ctx := t.Context()
+	now := time.Now().Unix()
+	if err := service.publishPending(ctx, now); err != nil {
+		t.Fatalf("publication sweep should settle the disallowed execution without surfacing an error: %v", err)
+	}
+
+	// The execution must settle as failed with the terminal "Publication rejected" detail.
+	detail := executionFailure(t, service, execution.ID)
+	if detail != "Publication rejected. Changes were preserved." {
+		t.Fatalf("unexpected failure detail: %q", detail)
+	}
+
+	// No retry may be scheduled, even well past the capped (~5 minute) backoff window.
+	pending, err := service.store.ListPendingPublications(ctx, now+3600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range pending {
+		if p.ID == execution.ID {
+			t.Fatalf("disallowed publication was scheduled for retry: %+v", p)
+		}
+	}
+
+	// Repeated scheduler sweeps must not resurrect the terminal execution or grow attempts.
+	for tick := range maxPublicationAttempts + 2 {
+		if err := service.publishPending(ctx, now+int64(tick)*600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	again, err := service.store.GetExecutionByID(ctx, execution.ID)
+	if err != nil || again.Status != "failed" {
+		t.Fatalf("terminal execution was retried after disallow: status %q: %v", again.Status, err)
+	}
+}

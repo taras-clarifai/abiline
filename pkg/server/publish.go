@@ -155,6 +155,8 @@ func (s *Service) handlePublicationFailure(ctx context.Context, execution db.Lis
 			return s.startPublicationReconciliation(ctx, execution, now)
 		}
 		return s.finish(ctx, execution.ID, execution.TaskID, "cancelled", "", "Execution stopped before publication.")
+	case errors.Is(stateErr, errNotAllowed):
+		detail = "Publication rejected. Changes were preserved."
 	case stateErr != nil:
 		return errors.Join(stateErr, s.retryPublication(ctx, execution, now))
 	case errors.Is(err, errHeadNotWritable), errors.Is(err, runner.ErrPushRejected):
