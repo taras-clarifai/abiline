@@ -246,7 +246,7 @@ func (s *Service) resolveGitLabCommand(ctx context.Context, g *gitLabHost, t com
 func (g *gitLabHost) taskContext(ctx context.Context, t common.Target, e common.TriggerEvent, title, body string) (string, error) {
 	var text strings.Builder
 	fmt.Fprintf(&text, "%s/%s/-/%s\n%s\n%s\n", g.cfg.GitLab.URL, t.Repository, gitLabTargetPath(t),
-		mention.PlainText(title), truncateComment(mention.PlainText(body), 8192))
+		mention.PlainText(title), truncateComment(mention.PlainText(mention.Clip(body)), 8192))
 	if e.Type == common.EventIssueOpened {
 		return text.String(), nil
 	}

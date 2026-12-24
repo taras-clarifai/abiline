@@ -14,6 +14,22 @@ func PlainText(input string) string {
 	return plainText(input, nil)
 }
 
+// Clip truncates input to MaxInputBytes at a rune boundary so that PlainText
+// and ContextText normalize it instead of returning nothing. Task-context
+// builders must clip raw issue, pull request and comment bodies before
+// normalization; the fail-closed guards in plainText and parseMarkdown remain
+// untouched, so over-budget content still never reaches the parser.
+func Clip(input string) string {
+	if len(input) <= MaxInputBytes {
+		return input
+	}
+	end := MaxInputBytes
+	for end > 0 && !utf8.RuneStart(input[end]) {
+		end--
+	}
+	return input[:end]
+}
+
 // Omit command lines after tokenizing so multiline HTML stays hidden.
 func plainText(input string, omit []bool) string {
 	if len(input) > MaxInputBytes {

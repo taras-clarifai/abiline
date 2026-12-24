@@ -197,6 +197,46 @@ func TestGitLabDiscussionSkipsOverBudgetNotes(t *testing.T) {
 	}
 }
 
+// TestGitLabTaskContextOversizedBody guards against the regression where an
+// issue/MR body over mention.MaxInputBytes was silently blanked in the task
+// context header instead of being truncated.
+func TestGitLabTaskContextOversizedBody(t *testing.T) {
+	host := gitLabFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v4/projects/7":
+			fmt.Fprint(w, `{"id":7,"path_with_namespace":"team/sub/code","namespace":{"kind":"group"}}`)
+		case "/api/v4/projects/7/issues/5/discussions":
+			fmt.Fprint(w, `[]`)
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			http.NotFound(w, r)
+		}
+	})
+	target := common.Target{
+		Repository: "team/sub/code",
+		Type:       targetIssue,
+		Number:     5,
+	}
+	event := common.TriggerEvent{
+		Type: eventIssueComment,
+		ID:   "123",
+	}
+	body := "Fix the API\n<!-- hidden -->\n" + strings.Repeat("c", mention.MaxInputBytes)
+	text, err := host.taskContext(t.Context(), target, event, "title", body)
+	if err != nil {
+		t.Fatalf("taskContext: %v", err)
+	}
+	if !strings.Contains(text, "Fix the API") {
+		t.Errorf("oversized body lost its description: %q", text)
+	}
+	if !strings.Contains(text, "[truncated]") {
+		t.Errorf("oversized body was not truncated: %q", text)
+	}
+	if strings.Contains(text, "hidden") {
+		t.Errorf("HTML leaked into context: %q", text)
+	}
+}
+
 func TestGitLabBranchPermissions(t *testing.T) {
 	const repo = "team/sub/code"
 	sha := strings.Repeat("b", 40)

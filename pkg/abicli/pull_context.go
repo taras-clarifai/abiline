@@ -39,7 +39,7 @@ func pullContext(ctx context.Context, gh *github.Client, t trigger, pull *github
 		len(discussion), len(reviews), len(currentInline)+len(otherInline), len(files))
 	var text strings.Builder
 	writeHeader(&text, "Pull request", t.target, pull.GetTitle(), pull.GetHTMLURL(), pull.GetUser(), pull.Labels)
-	description := clipText(mention.ContextText(pull.GetBody(), t.bot, false), fieldLimit)
+	description := clipText(mention.ContextText(mention.Clip(pull.GetBody()), t.bot, false), fieldLimit)
 	fmt.Fprintf(&text, "Base: %s\nHead: %s\n\nDescription:\n%s\n", contextField(pull.GetBase().GetRef()),
 		contextField(pull.GetHead().GetRef()), description)
 	writeSection(&text, "Inline comments on this review", currentInline, 6<<10)
