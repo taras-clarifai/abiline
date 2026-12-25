@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 
 	"gitlab.com/intmaker/abiline/pkg/db"
@@ -48,8 +49,17 @@ func (s *Service) issueBranchHead(ctx context.Context, task db.Task) (string, er
 		}
 		return "", errBranchCheck
 	}
-	if pull != nil && (pull.state != "open" || pull.sha != head) {
-		return "", errBranchOwner
+	if pull != nil {
+		if pull.state != "open" {
+			if err := s.adoptClosedPublicationPR(ctx, task, pull); err != nil {
+				s.logError(ctx, "cannot adopt closed publication pull request", err, "branch", task.Branch)
+				return "", errBranchCheck
+			}
+			return "", errLinkedPullClosed
+		}
+		if pull.sha != head {
+			return "", errBranchOwner
+		}
 	}
 	return head, s.verifyWritableHead(ctx, task.SourceRepository, task.Branch, head)
 }
@@ -183,4 +193,29 @@ func (s *Service) completeSync(ctx context.Context, task *db.Task, head string) 
 		return safePhaseError(err, errSyncHead)
 	}
 	return nil
+}
+
+// adoptClosedPublicationPR links a closed/merged publication PR that findPublicationPR
+// identified as the task's own (via identity + marker) so that the existing
+// MarkLinkedPullClosed/FinalizeClosedPullIfIdle recovery machinery can finalize or
+// re-branch the task instead of wedging it behind errBranchOwner.
+func (s *Service) adoptClosedPublicationPR(ctx context.Context, task db.Task, pull *pullRequest) error {
+	record, cancel := recordContext(ctx)
+	defer cancel()
+	return s.store.Transaction(record, func(q *db.Queries) error {
+		if err := q.RecordAssociatedPull(record, db.RecordAssociatedPullParams{
+			ID:         task.ID,
+			PullNumber: sql.NullInt64{Int64: int64(pull.number), Valid: true},
+		}); err != nil {
+			return err
+		}
+		if task.OriginType == targetIssue {
+			return q.MarkLinkedPullClosed(record, db.MarkLinkedPullClosedParams{
+				ID:               task.ID,
+				SourceRepository: task.SourceRepository,
+				PullNumber:       sql.NullInt64{Int64: int64(pull.number), Valid: true},
+			})
+		}
+		return nil
+	})
 }

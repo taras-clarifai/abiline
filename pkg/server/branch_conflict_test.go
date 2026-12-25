@@ -802,3 +802,120 @@ git -C dep checkout --detach FETCH_HEAD`)
 		t.Fatalf("retry outcome: %q %v", result.Status, err)
 	}
 }
+
+func TestIntegrationClosedOwnPublicationPRRecovery(t *testing.T) {
+	for _, keepOpen := range []bool{false, true} {
+		name := "default"
+		if keepOpen {
+			name = "keep_open"
+		}
+		t.Run(name, func(t *testing.T) {
+			var draft atomic.Pointer[db.Task]
+			var prClosed atomic.Bool
+
+			service := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+				if keepOpen && githubRecurringIssue(w, r, "Check links\nabi-keep-open: true") {
+					return true
+				}
+				task := draft.Load()
+				if task == nil || !prClosed.Load() {
+					return false
+				}
+				body := "Closes owner/tracker#42\n\n" + publicationMarker(task.ID)
+				switch r.URL.Path {
+				case "/repos/owner/backend/pulls":
+					if r.Method == http.MethodGet {
+						fmt.Fprintf(w, `[{"number":12,"state":"closed","draft":true,"body":%q,
+							"base":{"ref":%q,"repo":{"full_name":"owner/backend"}},
+							"head":{"ref":%q,"sha":%q,"repo":{"full_name":"owner/backend"}}}]`,
+							body, task.BaseBranch, task.Branch, task.PublishedSha)
+						return true
+					}
+				case "/repos/owner/backend/pulls/12":
+					fmt.Fprintf(w, `{"number":12,"state":"closed","draft":true,"body":%q,
+						"base":{"ref":%q,"repo":{"full_name":"owner/backend"}},
+						"head":{"ref":%q,"sha":%q,"repo":{"full_name":"owner/backend"}}}`,
+						body, task.BaseBranch, task.Branch, task.PublishedSha)
+					return true
+				}
+				return false
+			}, func(w http.ResponseWriter, r *http.Request) bool {
+				task := draft.Load()
+				if task == nil {
+					return false
+				}
+				switch r.URL.Path {
+				case "/repos/owner/backend/pulls":
+					if r.Method == http.MethodGet {
+						fmt.Fprint(w, "[]")
+						return true
+					}
+					fallthrough
+				case "/repos/owner/backend/pulls/12":
+					fmt.Fprintf(w, `{"number":12,"state":"open","draft":true,
+						"base":{"ref":%q,"repo":{"full_name":"owner/backend"}},
+						"head":{"ref":%q,"sha":%q,"repo":{"full_name":"owner/backend"}}}`,
+						task.BaseBranch, task.Branch, task.PublishedSha)
+				case "/repos/owner/backend/branches/" + task.Branch:
+					fmt.Fprintf(w, `{"name":%q,"commit":{"sha":%q}}`, task.Branch, task.PublishedSha)
+				default:
+					return false
+				}
+				return true
+			})
+
+			setAgentScript(t, service, "echo changed > README")
+			execution := executeIssueFixture(t, service)
+
+			ctx := t.Context()
+			task, err := service.store.GetTaskByID(ctx, execution.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			task.PublishedSha = execution.CandidateSha
+			draft.Store(&task)
+
+			if err := service.publishPending(ctx, time.Now().Unix()); err != nil {
+				t.Fatal(err)
+			}
+
+			task, err = service.store.GetTaskByID(ctx, execution.TaskID)
+			if err != nil || !task.PullNumber.Valid || task.PullNumber.Int64 != 12 {
+				t.Fatalf("expected linked PR after publication: %v, %v", task.PullNumber, err)
+			}
+
+			if err := service.store.RecordAssociatedPull(ctx, db.RecordAssociatedPullParams{
+				ID:         task.ID,
+				PullNumber: sql.NullInt64{},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			prClosed.Store(true)
+
+			_, _, err = service.prepareExecution(ctx, db.GetExecutionByIDRow{
+				TaskID:     task.ID,
+				TargetType: targetIssue,
+				EventType:  eventIssueComment,
+			})
+			if !errors.Is(err, errLinkedPullClosed) {
+				t.Fatalf("expected errLinkedPullClosed from closed own PR, got: %v", err)
+			}
+
+			task, err = service.store.GetTaskByID(ctx, task.ID)
+			if err != nil || !task.PullNumber.Valid || task.PullNumber.Int64 != 12 {
+				t.Fatalf("expected PR to be linked after closed-PR recovery: %v, %v", task.PullNumber, err)
+			}
+
+			if keepOpen {
+				if task.FinalizationReason.String != "pr_closed" {
+					t.Fatalf("expected keep_open task to have pr_closed finalization_reason: %v", task.FinalizationReason)
+				}
+			} else {
+				if task.Lifecycle != lifecycleOpen {
+					t.Fatalf("expected non-keep_open task to remain open: %q", task.Lifecycle)
+				}
+			}
+		})
+	}
+}
