@@ -409,7 +409,8 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 			at := time.Now().UTC().Format(time.RFC3339)
 			fmt.Fprintf(w, `{"id":51,"project_id":7,"noteable_iid":5,"noteable_type":"Issue","author":{"id":1,"username":"alice"},"body":"@abi task-restart\n\nabi-effort: high","created_at":%q,"updated_at":%q}`, at, at)
 		case path == "7/issues/5/notes/52":
-			fmt.Fprint(w, `{"id":52,"project_id":7,"noteable_iid":5,"noteable_type":"Issue","author":{"id":1,"username":"alice"},"body":"@abi task-restart\nabi-repo: team/sub/web","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"}`)
+			at := time.Now().UTC().Format(time.RFC3339)
+			fmt.Fprintf(w, `{"id":52,"project_id":7,"noteable_iid":5,"noteable_type":"Issue","author":{"id":1,"username":"alice"},"body":"@abi task-restart\nabi-repo: team/sub/web","created_at":%q,"updated_at":%q}`, at, at)
 		case path == "10" || path == "team/sub/web":
 			fmt.Fprint(w, `{"id":10,"path_with_namespace":"team/sub/web","namespace":{"kind":"group"},"default_branch":"main","permissions":{"group_access":{"access_level":30}}}`)
 		case path == "8" || r.URL.EscapedPath() == "/api/v4/projects/team%2Fsub%2Fcode":

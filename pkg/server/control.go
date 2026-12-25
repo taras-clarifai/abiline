@@ -221,6 +221,17 @@ func (s *Service) interrupt(ctx context.Context, task db.Task, pinned *activeRun
 				result.superseded = true
 				return nil
 			}
+			if pinned == nil && canRestart {
+				if latest, qerr := q.GetTaskExecutionStatus(ctx, db.GetTaskExecutionStatusParams{
+					TaskID:       task.ID,
+					ExcludeEvent: eventManualPublish,
+				}); qerr == nil && verified.at.Unix() < latest.CreatedAt {
+					result.superseded = true
+					return nil
+				} else if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+					return qerr
+				}
+			}
 			if !canRestart {
 				return nil
 			}

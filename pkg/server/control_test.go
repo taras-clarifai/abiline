@@ -194,6 +194,145 @@ func TestIntegrationStaleRestartAfterRunEnds(t *testing.T) {
 	}
 }
 
+func TestIntegrationStaleRestartIdleTask(t *testing.T) {
+	earlier := time.Now().Add(-time.Minute)
+	var reply atomic.Value
+	service := workerFixture(t, controlComment("104", "@abi task-restart Use pagination", earlier),
+		captureControlReply(t, &reply))
+	setAgentScript(t, service, ":")
+	first := executeIssueFixture(t, service)
+	if service.currentRun(first.TaskID) != nil {
+		t.Fatal("expected no active run before stale restart")
+	}
+	handler := service.Handler()
+	restart := strings.Replace(restartRequest, "103", "104", 1)
+	if got := post(handler, "/tasks/control", "key", restart); got.Code != 204 {
+		t.Fatalf("stale idle restart: %d %s", got.Code, got.Body)
+	}
+	if _, err := service.store.GetExecutionByEvent(t.Context(), db.GetExecutionByEventParams{
+		TargetRepository: "owner/tracker",
+		EventType:        eventIssueComment,
+		EventID:          "104",
+	}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("stale idle restart queued a replacement: %v", err)
+	}
+	text, _ := reply.Load().(string)
+	if !strings.Contains(text, "newer") || !strings.Contains(text, "task-restart") {
+		t.Fatalf("missing stale idle restart explanation: %q", text)
+	}
+}
+
+func TestIntegrationStaleRestartRunEndsDuringVerificationNoPin(t *testing.T) {
+	earlier := time.Now().Add(-time.Minute)
+	var reply atomic.Value
+	entered, release := make(chan struct{}), make(chan struct{})
+	service := workerFixture(t,
+		func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != "/repos/owner/tracker/issues/comments/104" {
+				return false
+			}
+			close(entered)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			fmt.Fprintf(w, `{"id":104,"body":%q,"created_at":%q,"user":{"login":"maintainer"},
+				"issue_url":"https://api.github.com/repos/owner/tracker/issues/42"}`,
+				"@abi task-restart Use pagination", earlier.UTC().Format(time.RFC3339))
+			return true
+		},
+		captureControlReply(t, &reply))
+	taskID := queueIssueExecution(t, service)
+	service.cfg.Agent.TimeoutSeconds = 30
+	setAgentScript(t, service, "touch .git/started\nwhile [ ! -f .git/finish ]; do sleep 0.05; done")
+	handler := service.Handler()
+	restart := strings.Replace(restartRequest, "103", "104", 1)
+	code := make(chan int, 1)
+	go func() { code <- post(handler, "/tasks/control", "key", restart).Code }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("stale restart verification did not start")
+	}
+	if run := service.currentRun(taskID); run != nil {
+		close(release)
+		t.Fatal("expected no pinned run before verification")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	claim, err := service.claim(ctx)
+	if err != nil {
+		cancel()
+		close(release)
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- service.execute(ctx, claim.ID); close(done) }()
+	timeout := time.After(5 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(service.cfg.WorktreesPath, claim.TaskID, ".git/started")); err == nil {
+			break
+		} else if !os.IsNotExist(err) {
+			close(release)
+			cancel()
+			t.Fatal(err)
+		}
+		select {
+		case <-timeout:
+			close(release)
+			cancel()
+			t.Fatal("OpenCode did not start during verification")
+		case err := <-done:
+			close(release)
+			cancel()
+			t.Fatalf("unexpected worker exit: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err := os.WriteFile(filepath.Join(service.cfg.WorktreesPath, claim.TaskID, ".git/finish"), nil, 0600); err != nil {
+		close(release)
+		cancel()
+		t.Fatal(err)
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	timeout = time.After(5 * time.Second)
+	for service.currentRun(claim.TaskID) != nil {
+		select {
+		case <-timeout:
+			close(release)
+			cancel()
+			t.Fatal("OpenCode did not end during verification")
+		case <-ticker.C:
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	close(release)
+	select {
+	case c := <-code:
+		if c != 204 {
+			t.Fatalf("stale restart no-pin: %d", c)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stale restart no-pin did not return")
+	}
+	if _, err := service.store.GetExecutionByEvent(t.Context(), db.GetExecutionByEventParams{
+		TargetRepository: "owner/tracker",
+		EventType:        eventIssueComment,
+		EventID:          "104",
+	}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("stale restart no-pin queued a replacement: %v", err)
+	}
+	text, _ := reply.Load().(string)
+	if !strings.Contains(text, "newer") || !strings.Contains(text, "task-restart") {
+		t.Fatalf("missing stale restart no-pin explanation: %q", text)
+	}
+}
+
 func TestIntegrationControlMustMatchVerifiedBody(t *testing.T) {
 	for _, test := range []struct {
 		body, request string
