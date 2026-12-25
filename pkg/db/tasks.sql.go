@@ -89,6 +89,18 @@ func (q *Queries) ClearLinkedPullClosed(ctx context.Context, arg ClearLinkedPull
 	return err
 }
 
+const clearLinkedPullClosedByID = `-- name: ClearLinkedPullClosedByID :exec
+UPDATE tasks SET finalization_reason = NULL
+WHERE id = ? AND keep_open AND lifecycle = 'open' AND finalization_reason = 'pr_closed'
+`
+
+// Forget the closure when a run is skipped because the workspace has unpublished work,
+// so the latched marker cannot finalize and delete the preserved checkout.
+func (q *Queries) ClearLinkedPullClosedByID(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, clearLinkedPullClosedByID, id)
+	return err
+}
+
 const completeCleanup = `-- name: CompleteCleanup :exec
 UPDATE tasks SET setup_environment = NULL, workspace_secrets = NULL, require_clean_checkout = 0,
     cleanup_running = 0, cleanup_boot_id = NULL,

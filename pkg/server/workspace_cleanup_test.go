@@ -175,7 +175,7 @@ func TestIntegrationCleanupUnrecordedCheckout(t *testing.T) {
 	if err := os.MkdirAll(path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.finish(ctx, claim.ID, id, "failed", "", "Interrupted"); err != nil {
+	if err := s.finish(ctx, claim.ID, id, "failed", "", "Interrupted", false); err != nil {
 		t.Fatal(err)
 	}
 	expireForCleanup(t, s)

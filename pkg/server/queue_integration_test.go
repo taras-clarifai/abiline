@@ -108,7 +108,7 @@ func TestIntegrationBothProviders(t *testing.T) {
 	if _, err := gl.claim(ctx); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("GitLab claim while GitHub busy: %v", err)
 	}
-	if err := gh.finish(ctx, first.ID, id, "succeeded", "done", ""); err != nil {
+	if err := gh.finish(ctx, first.ID, id, "succeeded", "done", "", false); err != nil {
 		t.Fatal(err)
 	}
 	if next, err := gl.claim(ctx); err != nil || !strings.Contains(r.Body.String(), next.TaskID) {
