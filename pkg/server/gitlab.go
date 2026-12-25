@@ -298,7 +298,7 @@ func gitLabOriginal(created, updated *time.Time) bool {
 
 func gitLabState(state string) string {
 	switch state {
-	case "opened":
+	case "opened", "locked":
 		return "open"
 	case "closed", "merged":
 		return "closed"
