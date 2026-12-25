@@ -353,6 +353,12 @@ func (s *Service) cleanupAttempt(ctx context.Context, task db.ListPendingCleanup
 		return err
 	})
 	if err != nil {
+		if ctx.Err() == nil {
+			s.logError(ctx, "will retry task cleanup", err, "attempt", task.CleanupAttempts+1)
+		}
+		if retryErr := s.store.RetryCleanup(context.WithoutCancel(ctx), task.ID); retryErr != nil {
+			return errors.Join(err, retryErr)
+		}
 		return err
 	}
 	s.logger.InfoContext(ctx, "task cleanup completed")
