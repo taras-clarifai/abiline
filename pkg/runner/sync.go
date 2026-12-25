@@ -81,7 +81,15 @@ func (w Workspace) ReuseHead(ctx context.Context) (string, error) {
 // Resume never advances the baseline to an unpublished local commit.
 func (w Workspace) Resume(ctx context.Context) (WorkspaceState, error) {
 	state := WorkspaceState{Baseline: w.Expected}
-	if w.Published == "" || w.Expected == w.Published {
+	benign := w.Published == "" || w.Expected == w.Published
+	if !benign {
+		same, err := w.sameTree(ctx, w.Expected, w.Published)
+		if err != nil {
+			return state, err
+		}
+		benign = same
+	}
+	if benign {
 		target, err := w.bareGit(ctx, "for-each-ref", "--format=%(objectname)", syncRef)
 		if err != nil {
 			return state, err
