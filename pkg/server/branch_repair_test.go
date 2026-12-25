@@ -239,11 +239,11 @@ fi`, space.Remote, space.Branch, tip))
 }
 
 func TestIntegrationEmptyBranchRepair(t *testing.T) {
-	for _, mode := range []string{"before run", "during run", "already included", "agent failed", "empty commit"} {
+	for _, mode := range []string{"before run", "during run", "already included", "agent failed", "empty commit", "staged only"} {
 		t.Run(mode, func(t *testing.T) {
 			s, task, tip := concurrentPushFixture(t)
 			space := s.workspace(task)
-			if mode == "before run" || mode == "already included" || mode == "empty commit" {
+			if mode == "before run" || mode == "already included" || mode == "empty commit" || mode == "staged only" {
 				fixtureGit(t, space.Remote, "branch", "-f", task.Branch, tip)
 				content := "local\n"
 				if mode == "already included" {
@@ -254,6 +254,12 @@ func TestIntegrationEmptyBranchRepair(t *testing.T) {
 				}
 				if mode == "empty commit" {
 					fixtureGit(t, space.Path, "-c", "user.name=Dev", "-c", "user.email=d@example.invalid", "commit", "-am", "Work")
+				}
+				if mode == "staged only" {
+					// Stage the edit, then restore the worktree to HEAD so the change survives only in
+					// the index (MM with the worktree at the baseline) when the checkpoint is taken.
+					fixtureGit(t, space.Path, "add", "README")
+					fixtureGit(t, space.Path, "restore", "--source=HEAD", "--worktree", "--", "README")
 				}
 			}
 			afterReset := ":"
@@ -284,7 +290,13 @@ fi`, afterReset, space.Remote, task.Branch, tip)
 				t.Fatal("discarded work was not reported")
 			}
 			if mode != "already included" {
-				data, err := exec.Command("git", "-C", space.Path, "show", ref+":README").Output()
+				// Staged-only work survives in the checkpoint's second parent (the index tree),
+				// not in its main (worktree) tree which matches the baseline.
+				showRef := ref
+				if mode == "staged only" {
+					showRef = ref + "^2"
+				}
+				data, err := exec.Command("git", "-C", space.Path, "show", showRef+":README").Output()
 				if err != nil || string(data) != "local\n" {
 					t.Fatalf("lost local edit: %q (%v)", data, err)
 				}
