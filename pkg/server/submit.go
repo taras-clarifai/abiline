@@ -45,6 +45,9 @@ func (s *Service) submit(ctx context.Context, request common.SubmitRequest, veri
 	if strings.TrimSpace(request.TaskID) == "" || strings.TrimSpace(request.Message) == "" {
 		return common.ExecutionReceipt{}, reject(errInvalidRequest, "submission requires a task ID and nonempty message")
 	}
+	if len(request.Message) > common.MaxMessageBytes || len(request.Context) > common.MaxContextBytes {
+		return common.ExecutionReceipt{}, reject(errInvalidRequest, "submission message or context exceeds the size limit")
+	}
 	s.logger.DebugContext(ctx, "checking submission receipt", "event_type", request.Event.Type, "event_id", request.Event.ID)
 	digest, err := s.submissionDigest(request)
 	if err != nil {
