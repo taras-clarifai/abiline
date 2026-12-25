@@ -58,6 +58,12 @@ WHERE id = ? AND source_repository = ? AND pull_number = ? AND keep_open AND lif
 UPDATE tasks SET finalization_reason = NULL
 WHERE id = ? AND source_repository = ? AND pull_number = ? AND keep_open AND lifecycle = 'open' AND finalization_reason = 'pr_closed';
 
+-- Forget the closure when a run is skipped because the workspace has unpublished work,
+-- so the latched marker cannot finalize and delete the preserved checkout.
+-- name: ClearLinkedPullClosedByID :exec
+UPDATE tasks SET finalization_reason = NULL
+WHERE id = ? AND keep_open AND lifecycle = 'open' AND finalization_reason = 'pr_closed';
+
 -- name: FinalizeClosedPullIfIdle :exec
 UPDATE tasks SET lifecycle = 'finalizing'
 WHERE tasks.id = ? AND lifecycle = 'open' AND keep_open AND finalization_reason = 'pr_closed'

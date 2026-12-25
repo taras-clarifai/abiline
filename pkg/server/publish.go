@@ -154,7 +154,7 @@ func (s *Service) handlePublicationFailure(ctx context.Context, execution db.Lis
 		if execution.PublicationWrite != "" {
 			return s.startPublicationReconciliation(ctx, execution, now)
 		}
-		return s.finish(ctx, execution.ID, execution.TaskID, "cancelled", "", "Execution stopped before publication.")
+		return s.finish(ctx, execution.ID, execution.TaskID, "cancelled", "", "Execution stopped before publication.", false)
 	case errors.Is(stateErr, errNotAllowed):
 		detail = "Publication rejected. Changes were preserved."
 	case stateErr != nil:
@@ -183,7 +183,7 @@ func (s *Service) handlePublicationFailure(ctx context.Context, execution db.Lis
 	default:
 		return s.retryPublication(ctx, execution, now)
 	}
-	return s.finish(ctx, execution.ID, execution.TaskID, "failed", "", detail)
+	return s.finish(ctx, execution.ID, execution.TaskID, "failed", "", detail, false)
 }
 
 func unpublishedConflictMessage(task db.Task, cause error) string {
@@ -217,7 +217,7 @@ func (s *Service) finishBranchConflict(ctx context.Context, execution db.ListPen
 	}
 	detail, err := s.cipher.Open("executions", execution.ID, "error", execution.Error)
 	if err != nil {
-		return s.finish(ctx, execution.ID, task.ID, "failed", "", errTaskData.Error())
+		return s.finish(ctx, execution.ID, task.ID, "failed", "", errTaskData.Error(), false)
 	}
 	status := "failed"
 	if detail == linkedPullClosedReason {
@@ -246,7 +246,7 @@ func (s *Service) finishBranchConflict(ctx context.Context, execution db.ListPen
 			detail += " When the branch is ready, post a new work comment to retry. Mention the saved ref to reapply those changes."
 		}
 	}
-	return s.finish(ctx, execution.ID, task.ID, status, "", detail)
+	return s.finish(ctx, execution.ID, task.ID, status, "", detail, false)
 }
 
 func (s *Service) startPublicationReconciliation(ctx context.Context, execution db.ListPendingPublicationsRow, now int64) error {
@@ -260,7 +260,7 @@ func (s *Service) startPublicationReconciliation(ctx context.Context, execution 
 	if err := s.checkExecutionUpdate(ctx, "start publication reconciliation", rows, err); err != nil {
 		if execution.Error != nil {
 			return errors.Join(err, s.finish(ctx, execution.ID, execution.TaskID, "failed", "",
-				"Could not record the branch conflict. The workspace requires manual reconciliation."))
+				"Could not record the branch conflict. The workspace requires manual reconciliation.", false))
 		}
 		return errors.Join(err, s.retryPublication(ctx, execution, now))
 	}
@@ -286,9 +286,9 @@ func (s *Service) reconcilePublicationAttempt(ctx context.Context, execution db.
 	case ctx.Err() != nil:
 		return s.retryPublication(ctx, execution, now)
 	case errors.Is(err, errConflict):
-		return s.finish(ctx, execution.ID, execution.TaskID, "cancelled", "", "Execution stopped before publication was confirmed.")
+		return s.finish(ctx, execution.ID, execution.TaskID, "cancelled", "", "Execution stopped before publication was confirmed.", false)
 	case errors.Is(err, errPublicationInvalid), errors.Is(err, errPublicationPending) && execution.PublishAttempts+1 >= maxPublicationAttempts:
-		return s.finish(ctx, execution.ID, execution.TaskID, "failed", "", "Publication could not be confirmed. Changes were preserved.")
+		return s.finish(ctx, execution.ID, execution.TaskID, "failed", "", "Publication could not be confirmed. Changes were preserved.", false)
 	default:
 		return s.retryPublication(ctx, execution, now)
 	}
@@ -651,7 +651,7 @@ func (s *Service) recordPublicationResult(ctx context.Context, execution db.List
 				return err
 			}
 		}
-		return s.recordOutcome(ctx, q, execution.TaskID, outcome)
+		return s.recordOutcome(ctx, q, execution.TaskID, outcome, false)
 	})
 	if err != nil {
 		return errors.Join(err, s.retryPublication(ctx, execution, now))

@@ -170,5 +170,5 @@ func (s *Service) recoverExecution(ctx context.Context, execution db.ListInterru
 		s.logger.WarnContext(ctx, "interrupted execution is on hold")
 		return nil
 	}
-	return s.finish(ctx, execution.ID, execution.TaskID, "failed", "", "Interrupted by controller restart.")
+	return s.finish(ctx, execution.ID, execution.TaskID, "failed", "", "Interrupted by controller restart.", false)
 }

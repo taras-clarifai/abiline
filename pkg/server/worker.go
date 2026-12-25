@@ -129,16 +129,18 @@ func (s *Service) execute(ctx context.Context, id string) error {
 		}); err != nil {
 			return err
 		}
-		return s.finish(ctx, id, execution.TaskID, "failed", outcome.summary, errUnpublishedWorkspace.Error())
-	case errors.Is(err, errRunUnpublished), errors.Is(err, errRunReviewOpen):
-		return s.finish(ctx, id, execution.TaskID, "cancelled", "", err.Error())
+		return s.finish(ctx, id, execution.TaskID, "failed", outcome.summary, errUnpublishedWorkspace.Error(), false)
+	case errors.Is(err, errRunUnpublished):
+		return s.finish(ctx, id, execution.TaskID, "cancelled", "", err.Error(), true)
+	case errors.Is(err, errRunReviewOpen):
+		return s.finish(ctx, id, execution.TaskID, "cancelled", "", err.Error(), false)
 	case errors.Is(err, errConflict), ctx.Err() != nil:
 		s.logger.DebugContext(ctx, "stopping execution", "error", err, "context_error", ctx.Err())
-		return s.finish(ctx, id, execution.TaskID, "cancelled", outcome.summary, "Execution stopped.")
+		return s.finish(ctx, id, execution.TaskID, "cancelled", outcome.summary, "Execution stopped.", false)
 	case err != nil:
-		return s.finish(ctx, id, execution.TaskID, "failed", outcome.summary, err.Error())
+		return s.finish(ctx, id, execution.TaskID, "failed", outcome.summary, err.Error(), false)
 	default:
-		return s.finish(ctx, id, execution.TaskID, "succeeded", outcome.summary, "")
+		return s.finish(ctx, id, execution.TaskID, "succeeded", outcome.summary, "", false)
 	}
 }
 
@@ -589,7 +591,7 @@ func recordContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 }
 
-func (s *Service) finish(ctx context.Context, id, taskID, status, result, detail string) error {
+func (s *Service) finish(ctx context.Context, id, taskID, status, result, detail string, clearClosureMarker bool) error {
 	ctx, cancel := recordContext(ctx)
 	defer cancel()
 	params := db.FinishExecutionParams{
@@ -603,7 +605,7 @@ func (s *Service) finish(ctx context.Context, id, taskID, status, result, detail
 		params.Error = s.cipher.Seal("executions", id, "error", detail)
 	}
 	err := s.store.Transaction(ctx, func(q *db.Queries) error {
-		return s.recordOutcome(ctx, q, taskID, params)
+		return s.recordOutcome(ctx, q, taskID, params, clearClosureMarker)
 	})
 	if err == nil {
 		if status == "failed" {
@@ -617,9 +619,14 @@ func (s *Service) finish(ctx context.Context, id, taskID, status, result, detail
 	return err
 }
 
-func (s *Service) recordOutcome(ctx context.Context, q *db.Queries, taskID string, outcome db.FinishExecutionParams) error {
+func (s *Service) recordOutcome(ctx context.Context, q *db.Queries, taskID string, outcome db.FinishExecutionParams, clearClosureMarker bool) error {
 	if err := q.FinishExecution(ctx, outcome); err != nil {
 		return err
+	}
+	if clearClosureMarker {
+		if err := q.ClearLinkedPullClosedByID(ctx, taskID); err != nil {
+			return err
+		}
 	}
 	if err := q.FinalizeClosedPullIfIdle(ctx, taskID); err != nil {
 		return err
