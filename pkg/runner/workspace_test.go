@@ -134,6 +134,75 @@ func TestShelveChangesPropagatesGenuineStashFailure(t *testing.T) {
 	}
 }
 
+// An intent-to-add entry under .abiline/ (e.g. from `git add -N .`) combined with a
+// modified tracked file must not wedge ShelveChanges. stageIntentToAdd stages the
+// scratch ITA entry so git stash push can write its tree; the stash pathspec
+// :(exclude).abiline keeps the scratch file on disk and reset --keep clears the
+// staged entry from the index, leaving the workspace reusable.
+func TestShelveChangesIntentToAddScratch(t *testing.T) {
+	w := shelveFixture(t)
+	if err := os.Mkdir(filepath.Join(w.Path, ".abiline"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	wsWrite(t, w.Path, ".abiline/cache", "scratch\n")
+	wsWrite(t, w.Path, "README", "modified\n")
+	wsGit(t, w.Path, "add", "-N", ".")
+	before := wsGitOut(t, w.Path, "status", "--porcelain")
+	if !strings.Contains(before, " A .abiline/cache") || !strings.Contains(before, " M README") {
+		t.Fatalf("setup status %q does not contain both an ITA scratch entry and a modified README", before)
+	}
+
+	if err := w.ShelveChanges(t.Context(), "exec-ita"); err != nil {
+		t.Fatalf("ShelveChanges returned error: %v", err)
+	}
+	if head := strings.TrimSpace(wsGitOut(t, w.Path, "rev-parse", "HEAD")); head != w.Expected {
+		t.Errorf("HEAD = %s, want %s", head, w.Expected)
+	}
+	if _, err := exec.Command("git", "-C", w.Path, "rev-parse", "--verify", "refs/stash").CombinedOutput(); err != nil {
+		t.Errorf("expected a stash to be recorded: %v", err)
+	}
+	// The README change must be preserved in the stash for recovery.
+	stashTree := wsGitOut(t, w.Path, "stash", "show", "--name-only")
+	if !strings.Contains(stashTree, "README") {
+		t.Errorf("stash did not preserve the README change: %q", stashTree)
+	}
+	// The scratch file must remain on disk (not cleaned up by the stash).
+	if _, err := os.Stat(filepath.Join(w.Path, ".abiline", "cache")); err != nil {
+		t.Errorf("scratch file removed after shelve: %v", err)
+	}
+	changed, err := w.HasChanges(t.Context())
+	if err != nil || changed {
+		t.Errorf("HasChanges after shelve = (%t, %v), want (false, <nil>)", changed, err)
+	}
+}
+
+// An intent-to-add entry outside .abiline/ combined with a modified tracked file must
+// still be staged and shelved correctly (regression guard for non-scratch ITA entries).
+func TestShelveChangesIntentToAddOutsideScratch(t *testing.T) {
+	w := shelveFixture(t)
+	wsWrite(t, w.Path, "newfile.txt", "new\n")
+	wsWrite(t, w.Path, "README", "modified\n")
+	wsGit(t, w.Path, "add", "-N", "newfile.txt")
+	before := wsGitOut(t, w.Path, "status", "--porcelain")
+	if !strings.Contains(before, " A newfile.txt") || !strings.Contains(before, " M README") {
+		t.Fatalf("setup status %q does not contain both an ITA entry and a modified README", before)
+	}
+
+	if err := w.ShelveChanges(t.Context(), "exec-ita-outside"); err != nil {
+		t.Fatalf("ShelveChanges returned error: %v", err)
+	}
+	if head := strings.TrimSpace(wsGitOut(t, w.Path, "rev-parse", "HEAD")); head != w.Expected {
+		t.Errorf("HEAD = %s, want %s", head, w.Expected)
+	}
+	if _, err := exec.Command("git", "-C", w.Path, "rev-parse", "--verify", "refs/stash").CombinedOutput(); err != nil {
+		t.Errorf("expected a stash to be recorded: %v", err)
+	}
+	changed, err := w.HasChanges(t.Context())
+	if err != nil || changed {
+		t.Errorf("HasChanges after shelve = (%t, %v), want (false, <nil>)", changed, err)
+	}
+}
+
 func shelveFixture(t *testing.T) Workspace {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
