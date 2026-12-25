@@ -51,6 +51,53 @@ func TestRepairCheckpointPreservesWorkspace(t *testing.T) {
 	}
 }
 
+// VerifyEmptyRepair must catch staged-only local work — where the worktree was restored to the
+// baseline but the index still holds new content (MM status) — that an empty repair would discard.
+// The checkpoint stores the staged tree as its second parent (checkpoint^2); verifying only the
+// main (worktree) tree misses such edits, so the incoming tip is never checked against the staged
+// versions and the data loss goes unreported.
+func TestVerifyEmptyRepairStagedOnly(t *testing.T) {
+	w := shelveFixture(t)
+	baseline := strings.TrimSpace(wsGitOut(t, w.Path, "rev-parse", "HEAD"))
+	// Stage new README content, then restore the worktree to the baseline so the edit survives
+	// only in the index (MM with the worktree matching HEAD).
+	wsWrite(t, w.Path, "README", "staged\n")
+	wsGit(t, w.Path, "add", "README")
+	wsWrite(t, w.Path, "README", "base\n")
+	if status := wsGitOut(t, w.Path, "status", "--porcelain"); status != "MM README\n" {
+		t.Fatalf("status: %q, want %q", status, "MM README\n")
+	}
+	checkpoint, err := w.CheckpointRepair(t.Context(), "exec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The staged content survives only in the checkpoint's second parent; the main tree matches
+	// the baseline because the worktree was restored.
+	if got := wsGitOut(t, w.Path, "show", checkpoint.SHA+"^2:README"); got != "staged\n" {
+		t.Fatalf("checkpoint^2:README = %q, want %q", got, "staged\n")
+	}
+	if got := wsGitOut(t, w.Path, "show", checkpoint.SHA+":README"); got != "base\n" {
+		t.Fatalf("checkpoint:README = %q, want %q", got, "base\n")
+	}
+
+	// An incoming tip without the staged content would discard local work on an empty repair:
+	// verification must fail so the execution is reported with errRepairEmpty.
+	w.Expected = baseline
+	if err := w.VerifyEmptyRepair(t.Context(), baseline, checkpoint.SHA); err == nil {
+		t.Fatal("VerifyEmptyRepair accepted staged-only work missing from the incoming tip")
+	}
+
+	// When the incoming tip already contains the staged content, verification must pass so a safe
+	// empty repair is not rejected.
+	stagedTree := strings.TrimSpace(wsGitOut(t, w.Path, "rev-parse", checkpoint.SHA+"^2^{tree}"))
+	incoming := strings.TrimSpace(wsGitOut(t, w.Path, "-c", "user.name=Fixture",
+		"-c", "user.email=fixture@example.invalid", "commit-tree", stagedTree, "-p", baseline, "-m", "Incoming"))
+	w.Expected = incoming
+	if err := w.VerifyEmptyRepair(t.Context(), baseline, checkpoint.SHA); err != nil {
+		t.Fatalf("VerifyEmptyRepair rejected staged-only work already in the incoming tip: %v", err)
+	}
+}
+
 // git rm --cached on an unmodified file leaves the file on disk as untracked; the
 // index reports a staged deletion while the worktree reports an untracked file with
 // identical content. git stash push --include-untracked creates the stash and cleans

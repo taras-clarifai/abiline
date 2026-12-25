@@ -56,14 +56,25 @@ func (w Workspace) CheckpointRepair(ctx context.Context, execution string) (Repa
 }
 
 // An empty repair is safe when the incoming tip already has the local versions of all changed paths.
+// The checkpoint's main tree captures the worktree snapshot, and its second parent (checkpoint^2)
+// preserves the staged index tree. Both are verified because staged-only edits are invisible in the
+// worktree snapshot but survive in checkpoint^2: an empty repair can discard index-only content even
+// when the worktree matches the baseline.
 func (w Workspace) VerifyEmptyRepair(ctx context.Context, baseline, checkpoint string) error {
+	if err := w.verifyRepairTree(ctx, baseline, checkpoint); err != nil {
+		return err
+	}
+	return w.verifyRepairTree(ctx, baseline, checkpoint+"^2")
+}
+
+func (w Workspace) verifyRepairTree(ctx context.Context, baseline, tree string) error {
 	paths, err := w.localGit(ctx, "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
-		"--name-only", "-z", baseline, checkpoint, "--")
+		"--name-only", "-z", baseline, tree, "--")
 	if err != nil || paths == "" {
 		return err
 	}
 	changedPaths := strings.Split(strings.TrimSuffix(paths, "\x00"), "\x00")
-	args := []string{"diff", "--quiet", "--no-ext-diff", "--ignore-submodules=none", w.Expected, checkpoint, "--"}
+	args := []string{"diff", "--quiet", "--no-ext-diff", "--ignore-submodules=none", w.Expected, tree, "--"}
 	_, err = w.localGit(ctx, append(args, changedPaths...)...)
 	return err
 }
