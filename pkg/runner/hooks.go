@@ -17,6 +17,11 @@ var (
 	ErrHookChanges  = errors.New("hook changed repository files or the workspace could not be verified")
 )
 
+// unbornHeadSentinel substitutes for the missing commit SHA of a nested
+// repository whose HEAD is unborn (a bare `git init` with no commits), so the
+// hook snapshot stays deterministic without masking genuine repository errors.
+const unbornHeadSentinel = "unborn"
+
 func (w Workspace) Hook(ctx context.Context, prefix []string, path string, variables map[string]string) error {
 	script, err := os.Open(path)
 	if err != nil {
@@ -96,6 +101,20 @@ func (w Workspace) hashWorktree(ctx context.Context, rel string, root *os.Root, 
 	// snapshot deterministic for detached submodules without changing the
 	// workspace hash: both forms print "refs/heads/<branch>" for the branched
 	// top-level workspace.
+	//
+	// A nested repository with an unborn HEAD (the stable state left by a bare
+	// `git init` with no commits, where `rev-parse HEAD` and
+	// `rev-parse --symbolic-full-name HEAD` both exit 128 because HEAD points
+	// at a branch with no commits yet) must not fail the snapshot. An agent
+	// scaffolding a new project inside the workspace creates exactly this
+	// state, and failing here permanently blocks every hook phase for the
+	// task with a misleading "unresolved Git conflicts" message. isUnbornHead
+	// distinguishes it from a corrupt or detached HEAD so genuine repository
+	// errors still surface; the sentinel keeps the snapshot deterministic,
+	// while write-tree (the empty index) and the recursive status walk still
+	// detect any subsequent mutation. The top-level workspace always has
+	// commits, so this only applies to nested worktrees (rel != "").
+	var unborn bool
 	for _, args := range [][]string{
 		{"rev-parse", "HEAD"},
 		{"write-tree"},
@@ -103,7 +122,12 @@ func (w Workspace) hashWorktree(ctx context.Context, rel string, root *os.Root, 
 	} {
 		value, err := w.localGit(ctx, gitArgs(args...)...)
 		if err != nil {
-			return err
+			if rel != "" && isHeadRevParse(args) && (unborn || w.isUnbornHead(ctx, rel)) {
+				unborn = true
+				value = unbornHeadSentinel
+			} else {
+				return err
+			}
 		}
 		io.WriteString(hash, value+"\x00")
 	}
@@ -161,6 +185,37 @@ func (w Workspace) hashWorktree(ctx context.Context, rel string, root *os.Root, 
 func isSubmoduleWorktree(root *os.Root, entry string) bool {
 	info, err := root.Lstat(entry + "/.git")
 	return err == nil && (info.Mode().IsRegular() || info.IsDir())
+}
+
+// isHeadRevParse reports whether args is a `rev-parse ... HEAD` invocation,
+// the only commands above that fail for a repository with an unborn HEAD:
+// both resolve HEAD to a commit and exit 128 when no commit exists yet,
+// while write-tree succeeds because it hashes the (possibly empty) index.
+func isHeadRevParse(args []string) bool {
+	return len(args) >= 2 && args[0] == "rev-parse" && args[len(args)-1] == "HEAD"
+}
+
+// isUnbornHead reports whether the git repository at rel (relative to w.Path)
+// is initialized but has no commits: an unborn HEAD. This is the stable state
+// left by a bare `git init`, where `rev-parse HEAD` exits 128. It is
+// distinguished from a corrupt or detached HEAD so genuine repository errors
+// still surface: the repository must be valid (rev-parse --git-dir succeeds),
+// HEAD must resolve to a symbolic branch reference (symbolic-ref succeeds),
+// and that branch must have no commit yet (rev-parse --verify HEAD fails).
+// Callers gate on rel != "" because the top-level workspace always has
+// commits.
+func (w Workspace) isUnbornHead(ctx context.Context, rel string) bool {
+	run := func(args ...string) error {
+		_, err := w.localGit(ctx, append([]string{"-C", rel}, args...)...)
+		return err
+	}
+	if run("rev-parse", "--git-dir") != nil {
+		return false
+	}
+	if run("symbolic-ref", "--quiet", "HEAD") != nil {
+		return false
+	}
+	return run("rev-parse", "--verify", "-q", "HEAD") != nil
 }
 
 func hashHookFile(root *os.Root, name string, info os.FileInfo, hash io.Writer, remaining *int64) error {
