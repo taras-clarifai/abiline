@@ -42,7 +42,7 @@ func TagSetup(ctx context.Context, argv []string, taskID string) (map[string]str
 
 func runSupervised(ctx context.Context, cmd *exec.Cmd) error {
 	superviseProcess(cmd)
-	err := cmd.Run()
+	err := RunWithWatchdog(cmd)
 	return errors.Join(err, verifyInactive(ctx, cmd))
 }
 

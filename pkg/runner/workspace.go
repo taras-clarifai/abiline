@@ -378,7 +378,7 @@ func gitOutput(ctx context.Context, cmd *exec.Cmd, operation string) (string, er
 	superviseProcess(cmd)
 	output := &boundedOutput{limit: 1 << 20}
 	cmd.Stdout = output
-	err := cmd.Run()
+	err := RunWithWatchdog(cmd)
 	if output.truncated {
 		return "", errors.Join(fmt.Errorf("%w: %s: %w", errGitCommand, operation, ErrGitOutputLimit), verifyInactive(ctx, cmd))
 	}

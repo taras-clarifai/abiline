@@ -107,7 +107,7 @@ func RunSession(ctx context.Context, input io.Reader, taskID string, stdin io.Re
 			return err
 		}
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, os.Stderr
-		return cmd.Run()
+		return runner.RunWithWatchdog(cmd)
 	}
 	return errSessionNotFound
 }

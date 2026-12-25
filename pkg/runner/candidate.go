@@ -262,7 +262,7 @@ func (w Workspace) importBundle(ctx context.Context, head string) error {
 	}
 	cmd.Stdout = output
 	superviseProcess(cmd)
-	writeErr := cmd.Run()
+	writeErr := RunWithWatchdog(cmd)
 	if err := errors.Join(writeErr, bundle.Close()); err != nil {
 		// A broken pipe can hide the writer's limit error behind Git's exit status.
 		cause := errBundle
@@ -356,6 +356,7 @@ func (w Workspace) scanOutgoingObjects(ctx context.Context, objects string, secr
 	if err := cmd.Start(); err != nil {
 		return errObjectScan
 	}
+	defer armParentDeathWatchdog(cmd)()
 	stop := context.AfterFunc(ctx, func() { stdout.Close() })
 	defer stop()
 	inspectErr := scanGitObjects(bufio.NewReader(stdout), strings.Fields(objects), secrets)

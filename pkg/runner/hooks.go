@@ -33,7 +33,7 @@ func (w Workspace) Hook(ctx context.Context, prefix []string, path string, varia
 	}
 	cmd.Stdin = script
 	superviseProcess(cmd)
-	runErr := cmd.Run()
+	runErr := RunWithWatchdog(cmd)
 	w.debug(ctx, "workspace hook process exited", "exit_code", cmd.ProcessState.ExitCode())
 	if err := verifyInactive(ctx, cmd); err != nil {
 		return err

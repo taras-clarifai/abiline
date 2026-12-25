@@ -105,7 +105,7 @@ func (w Workspace) verifyOpenCodeSession(ctx context.Context, env map[string]str
 	probe.Stdout = &output
 	probe.Stderr = os.Stderr
 	probe.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-	if err := probe.Run(); err != nil {
+	if err := RunWithWatchdog(probe); err != nil {
 		return errors.Join(errSessionCheck, err)
 	}
 	var response struct {
@@ -139,7 +139,7 @@ func (w Workspace) RunOpenCode(runCtx context.Context, prefix []string, model, s
 	cmd.Stdout = writer
 	exited := make(chan error, 1)
 	go func() {
-		err := cmd.Run()
+		err := RunWithWatchdog(cmd)
 		writer.Close()
 		exited <- err
 	}()
