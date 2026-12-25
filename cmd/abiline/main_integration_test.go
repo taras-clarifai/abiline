@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -55,6 +57,51 @@ func TestIntegrationSocketDirectory(t *testing.T) {
 		if _, err := listenUnix(t.Context(), cfg); !errors.Is(err, want) {
 			t.Fatalf("directory mode %04o: got %v, want %v", mode, err, want)
 		}
+	}
+}
+
+func TestIntegrationUnixSocketReplacedAfterCrash(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "abi.sock")
+	// A socket file left by a crash: bound, but no live listener holds it.
+	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	if err := syscall.Bind(fd, &syscall.SockaddrUnix{Name: path}); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("stale socket not created: %v, %v", info, err)
+	}
+	cfg := server.NetworkConfig{UnixSocket: path}
+	listener, err := listenUnix(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("listenUnix did not replace a stale socket: %v", err)
+	}
+	defer listener.Close()
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatalf("fresh listener does not accept connections: %v", err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIntegrationUnixSocketPreservesRegularFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "abi.sock")
+	if err := os.WriteFile(path, []byte("not a socket"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := server.NetworkConfig{UnixSocket: path}
+	if _, err := listenUnix(t.Context(), cfg); err == nil {
+		t.Fatal("listenUnix replaced a non-socket file")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "not a socket" {
+		t.Fatalf("non-socket file was modified: %v, %q", err, data)
 	}
 }
 

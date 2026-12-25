@@ -136,6 +136,16 @@ func listenUnix(ctx context.Context, cfg server.NetworkConfig) (net.Listener, er
 		// Linux requires write permission on the socket to connect.
 		mode |= 0002
 	}
+	// The controller lock is held, so a socket left by a crash can be replaced safely.
+	info, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err == nil && info.Mode()&os.ModeSocket != 0 {
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
+	}
 	return listenSocket(ctx, path, mode)
 }
 
