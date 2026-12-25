@@ -287,7 +287,7 @@ func (w Workspace) stageIntentToAdd(ctx context.Context) error {
 	}
 	var paths []string
 	for _, file := range files {
-		if name, ok := strings.CutPrefix(file, " A "); ok && !scratchPath(name) {
+		if name, ok := strings.CutPrefix(file, " A "); ok {
 			paths = append(paths, name)
 		}
 	}
