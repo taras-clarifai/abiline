@@ -1,6 +1,6 @@
 # Test Abiline locally
 
-Run from the checkout on Linux with Make, Go 1.26 and Git. The Make targets need no repository tokens, CI runner or running Abiline server.
+Run from the checkout on Linux with Make, Go 1.26 and Git. The integration tests also use `setpriv` from util-linux to simulate a setuid launch without root. The Make targets need no repository tokens, CI runner or running Abiline server.
 
 | Command | What it exercises | Model requests |
 |---|---|---|

@@ -60,9 +60,17 @@ func TestIntegrationSocketDirectory(t *testing.T) {
 	}
 }
 
-func TestIntegrationUnixSocketReplacedAfterCrash(t *testing.T) {
+func testUnixSocketPath(t *testing.T) string {
+	t.Helper()
 	dir := t.TempDir()
-	path := filepath.Join(dir, "abi.sock")
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, "abi.sock")
+}
+
+func TestIntegrationUnixSocketReplacedAfterCrash(t *testing.T) {
+	path := testUnixSocketPath(t)
 	// A socket file left by a crash: bound, but no live listener holds it.
 	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
 	if err != nil {
@@ -91,14 +99,13 @@ func TestIntegrationUnixSocketReplacedAfterCrash(t *testing.T) {
 }
 
 func TestIntegrationUnixSocketPreservesRegularFile(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "abi.sock")
+	path := testUnixSocketPath(t)
 	if err := os.WriteFile(path, []byte("not a socket"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg := server.NetworkConfig{UnixSocket: path}
-	if _, err := listenUnix(t.Context(), cfg); err == nil {
-		t.Fatal("listenUnix replaced a non-socket file")
+	if _, err := listenUnix(t.Context(), cfg); !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("listenUnix with a regular file: got %v, want EADDRINUSE", err)
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != "not a socket" {
 		t.Fatalf("non-socket file was modified: %v, %q", err, data)

@@ -10,18 +10,8 @@ import (
 	"time"
 )
 
-// TestReproClosureDestroysRetainedEdits reproduces the bug where a latched pr_closed
-// marker (from a close webhook delivered while a run is queued) causes the skip path
-// to finalize and delete a workspace that admission deliberately retained because it
-// held unpublished work.
-//
-// The test composes the setups of TestIntegrationRunPreservesEditsAfterMerge (dirty
-// checkout retained at admission) and TestIntegrationRunBusyClosure (closure webhook
-// posted while a run is queued). Before the fix, the latched marker survives the skip
-// drain, FinalizeClosedPullIfIdle fires in recordOutcome, and cleanFinalizedTasks
-// deletes the worktree — destroying the "previous-edits" that the skip comment tells
-// the user to finish or set aside.
-func TestReproClosureDestroysRetainedEdits(t *testing.T) {
+// A close webhook received while a run is queued must not trigger cleanup of retained edits when the run skips.
+func TestIntegrationQueuedRunClosurePreservesEdits(t *testing.T) {
 	s, draft, closed := recurringDraftFixture(t)
 	queueFollowup(t, s, draft.ID, "103")
 	setAgentScript(t, s, "echo previous-edits > README\nexit 1")

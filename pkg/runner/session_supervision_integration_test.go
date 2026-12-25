@@ -3,9 +3,8 @@
 package runner
 
 import (
-	"context"
 	"errors"
-	"io"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,112 +15,35 @@ import (
 	"time"
 )
 
-// TestIntegrationSessionParentDeath verifies that the interactive OpenCode TUI
-// spawned by OpenCodeSession is killed when the CLI process dies (SIGKILL),
-// so the per-task flock release and the TUI's death coincide. The watchdog
-// complements Pdeathsig, which Linux clears on setuid exec.
 func TestIntegrationSessionParentDeath(t *testing.T) {
-	if pidFile := os.Getenv("ABILINE_SESSION_PID_FILE"); pidFile != "" {
-		launcher := os.Getenv("ABILINE_SESSION_LAUNCHER")
-		runSessionParentHelper(pidFile, launcher)
-		return
-	}
-
-	runSessionParentDeathTest(t, "")
+	runSessionParentDeathTest(t, false)
 }
 
-// TestIntegrationSetuidParentDeath verifies the watchdog kills the child
-// through a setuid exec, which clears PR_SET_PDEATHSIG. This reproduces
-// the production shape: abiline-jai (bash) -> exec jai (setuid) -> payload.
+// Simulate the signal reset on setuid exec so only the watchdog can kill the TUI.
 func TestIntegrationSetuidParentDeath(t *testing.T) {
-	if pidFile := os.Getenv("ABILINE_SETUID_PID_FILE"); pidFile != "" {
-		launcher := os.Getenv("ABILINE_SESSION_LAUNCHER")
-		runSessionParentHelper(pidFile, launcher)
+	runSessionParentDeathTest(t, true)
+}
+
+func runSessionParentDeathTest(t *testing.T, clearSignal bool) {
+	t.Helper()
+	if pidFile := os.Getenv("ABILINE_SESSION_PID_FILE"); pidFile != "" {
+		runSessionParentHelper(t, pidFile, clearSignal)
 		return
 	}
 
-	setuidHelper := buildSetuidHelper(t)
-	defer os.Remove(setuidHelper)
-
-	launcher := filepath.Join(t.TempDir(), "opencode")
-	script := `#!/bin/sh
-if [ "$1" = api ]; then
-    printf '{"data":{"id":"%s","location":{"directory":"%s"}}}\n' "${4##*/}" "$PWD"
-    exit 0
-fi
-exec SETUID_HELPER sleep 300
-`
-	script = strings.ReplaceAll(script, "SETUID_HELPER", setuidHelper)
-	if err := os.WriteFile(launcher, []byte(script), 0700); err != nil {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	runSetuidParentDeathTest(t, launcher)
-}
-
-func buildSetuidHelper(t *testing.T) string {
-	t.Helper()
-	src := `#include <unistd.h>
-int main(int argc, char *argv[]) {
-    if (argc < 2) return 2;
-    execvp(argv[1], &argv[1]);
-    return 1;
-}
-`
-	srcPath := filepath.Join(t.TempDir(), "setuid_exec.c")
-	if err := os.WriteFile(srcPath, []byte(src), 0644); err != nil {
-		t.Fatal(err)
-	}
-	binPath := filepath.Join(t.TempDir(), "setuid_exec")
-	if err := exec.Command("cc", "-o", binPath, srcPath).Run(); err != nil {
-		t.Fatalf("cannot compile setuid helper (cc required): %v", err)
-	}
-	if err := os.Chown(binPath, 65534, 65534); err != nil {
-		t.Fatalf("cannot chown setuid helper: %v", err)
-	}
-	if err := os.Chmod(binPath, 04755); err != nil {
-		t.Fatalf("cannot chmod setuid helper: %v", err)
-	}
-	return binPath
-}
-
-func runSessionParentDeathTest(t *testing.T, launcher string) {
-	t.Helper()
-	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	pidFile := filepath.Join(dir, "child.pid")
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	helper := exec.Command(executable,
-		"-test.run=^TestIntegrationSessionParentDeath$",
-		"-test.timeout=60s")
+	helper := exec.Command(executable, "-test.run=^"+t.Name()+"$", "-test.timeout=60s")
 	helper.Env = append(os.Environ(), "ABILINE_SESSION_PID_FILE="+pidFile)
-	if launcher != "" {
-		helper.Env = append(helper.Env, "ABILINE_SESSION_LAUNCHER="+launcher)
-	}
-	runParentDeathHelper(t, helper, pidFile)
-}
-
-func runSetuidParentDeathTest(t *testing.T, launcher string) {
-	t.Helper()
-	pidFile := filepath.Join(t.TempDir(), "child.pid")
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	helper := exec.Command(executable,
-		"-test.run=^TestIntegrationSetuidParentDeath$",
-		"-test.timeout=60s")
-	helper.Env = append(os.Environ(),
-		"ABILINE_SETUID_PID_FILE="+pidFile,
-		"ABILINE_SESSION_LAUNCHER="+launcher)
-	runParentDeathHelper(t, helper, pidFile)
-}
-
-func runParentDeathHelper(t *testing.T, helper *exec.Cmd, pidFile string) {
-	t.Helper()
-	helper.Stdout = io.Discard
-	helper.Stderr = io.Discard
+	helper.Stdout = os.Stderr
+	helper.Stderr = os.Stderr
 	if err := helper.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +74,10 @@ func runParentDeathHelper(t *testing.T, helper *exec.Cmd, pidFile string) {
 	if err := helper.Process.Signal(syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
-	helper.Wait()
+	var exitErr *exec.ExitError
+	if err := helper.Wait(); !errors.As(err, &exitErr) || exitErr.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatalf("expected session parent to die from SIGKILL, got %v", err)
+	}
 
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -165,47 +90,35 @@ func runParentDeathHelper(t *testing.T, helper *exec.Cmd, pidFile string) {
 	t.Fatalf("TUI child %d survived parent death; watchdog not effective", childPID)
 }
 
-func runSessionParentHelper(pidFile string, launcherPath string) {
-	report := func(message string) {
-		os.WriteFile(pidFile, []byte(message), 0600)
-	}
-
-	tempDir, err := os.MkdirTemp("", "abiline-session-*")
-	if err != nil {
-		report("error: " + err.Error())
-		return
-	}
-	dir, err := filepath.EvalSymlinks(tempDir)
-	if err != nil {
-		report("error: " + err.Error())
-		return
-	}
-
-	launcher := launcherPath
-	if launcher == "" {
-		launcherDir, err := os.MkdirTemp("", "abiline-launcher-*")
-		if err != nil {
-			report("error: " + err.Error())
-			return
-		}
-		launcher = filepath.Join(launcherDir, "opencode")
-		const script = `#!/bin/sh
+func runSessionParentHelper(t *testing.T, pidFile string, clearSignal bool) {
+	const script = `
 if [ "$1" = api ]; then
     printf '{"data":{"id":"%s","location":{"directory":"%s"}}}\n' "${4##*/}" "$PWD"
     exit 0
 fi
+echo ready
 exec sleep 300
 `
-		if err := os.WriteFile(launcher, []byte(script), 0700); err != nil {
-			report("error: " + err.Error())
-			return
+	launcher := []string{"/bin/sh", "-c", script, "opencode"}
+	if clearSignal {
+		launcher = append([]string{"setpriv", "--pdeathsig", "clear"}, launcher...)
+	}
+	report := func(message string) {
+		if err := os.WriteFile(pidFile, []byte(message), 0600); err != nil {
+			t.Fatal(err)
 		}
 	}
 
-	space := Workspace{Path: dir}
-	cmd, err := space.OpenCodeSession(context.Background(), []string{launcher}, "ses_test")
+	space := Workspace{Path: filepath.Dir(pidFile)}
+	cmd, err := space.OpenCodeSession(t.Context(), launcher, "ses_test")
 	if err != nil {
 		report("error: OpenCodeSession: " + err.Error())
+		return
+	}
+	cmd.Stderr = os.Stderr
+	ready, err := cmd.StdoutPipe()
+	if err != nil {
+		report("error: " + err.Error())
 		return
 	}
 	if err := cmd.Start(); err != nil {
@@ -213,6 +126,12 @@ exec sleep 300
 		return
 	}
 	defer armParentDeathWatchdog(cmd)()
-	os.WriteFile(pidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0600)
+	// Do not kill the parent until setpriv has cleared the signal and the watchdog is armed.
+	var marker string
+	if _, err := fmt.Fscanln(ready, &marker); err != nil || marker != "ready" {
+		report(fmt.Sprintf("error: TUI startup: %q (%v)", marker, err))
+		return
+	}
+	report(strconv.Itoa(cmd.Process.Pid))
 	cmd.Wait()
 }
