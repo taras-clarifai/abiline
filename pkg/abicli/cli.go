@@ -70,6 +70,12 @@ func runIssue(ctx context.Context, args []string, log io.Writer) error {
 		runID = os.Getenv("CI_PIPELINE_ID")
 	} else if !common.ValidateGitHubRepository(request.Repository) {
 		return errUsage
+	} else {
+		var err error
+		request.Submodules, err = submodulesFromEnv()
+		if err != nil {
+			return err
+		}
 	}
 	id, err := strconv.ParseInt(runID, 10, 64)
 	if err != nil || id <= 0 {

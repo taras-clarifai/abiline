@@ -3,6 +3,7 @@ package abicli
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,14 +15,15 @@ import (
 
 func TestRunIssue(t *testing.T) {
 	for _, tt := range []struct {
-		name, repo, project, body string
-		args                      []string
+		name, repo, project, submodules, body string
+		args                                  []string
 	}{
-		{"GitHub", "owner/repo", "", `{"repository":"owner/repo","issue":42,"run_id":91}`, nil},
-		{"GitHub auto-merge", "owner/repo", "", `{"repository":"owner/repo","issue":42,"run_id":91,"auto_merge":true}`, []string{"--auto-merge"}},
-		{"GitLab", "", "7", `{"project_id":7,"issue":42,"run_id":91}`, nil},
-		{"GitLab auto-merge", "", "9", `{"project_id":7,"issue":42,"run_id":91,"auto_merge":true}`, []string{"--project-id", "7", "--auto-merge"}},
-		{"GitLab dispatch project", "", "9", `{"project_id":7,"issue":42,"run_id":91}`, []string{"--project-id", "7"}},
+		{"GitHub", "owner/repo", "", "", `{"repository":"owner/repo","issue":42,"run_id":91}`, nil},
+		{"GitHub submodules", "owner/repo", "", " TRUE ", `{"repository":"owner/repo","issue":42,"run_id":91,"submodules":true}`, nil},
+		{"GitHub auto-merge", "owner/repo", "", "false", `{"repository":"owner/repo","issue":42,"run_id":91,"auto_merge":true}`, []string{"--auto-merge"}},
+		{"GitLab", "", "7", "true", `{"project_id":7,"issue":42,"run_id":91}`, nil},
+		{"GitLab auto-merge", "", "9", "", `{"project_id":7,"issue":42,"run_id":91,"auto_merge":true}`, []string{"--project-id", "7", "--auto-merge"}},
+		{"GitLab dispatch project", "", "9", "", `{"project_id":7,"issue":42,"run_id":91}`, []string{"--project-id", "7"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var calls atomic.Int32
@@ -43,6 +45,7 @@ func TestRunIssue(t *testing.T) {
 			t.Setenv("ABI_AGENT_API_KEY", "key")
 			t.Setenv("GITHUB_REPOSITORY", tt.repo)
 			t.Setenv("GITHUB_RUN_ID", "91")
+			t.Setenv("ABI_SUBMODULES", tt.submodules)
 			t.Setenv("CI_PROJECT_ID", tt.project)
 			t.Setenv("CI_PIPELINE_ID", "91")
 			var log bytes.Buffer
@@ -59,6 +62,15 @@ func TestRunIssue(t *testing.T) {
 				t.Errorf("got %d requests", calls.Load())
 			}
 		})
+	}
+}
+
+func TestRunIssueRejectsInvalidSubmodules(t *testing.T) {
+	t.Setenv("GITHUB_REPOSITORY", "owner/repo")
+	t.Setenv("CI_PROJECT_ID", "")
+	t.Setenv("ABI_SUBMODULES", "ture")
+	if err := Run(t.Context(), []string{"run", "--issue", "42"}, io.Discard); err != errSubmodules {
+		t.Fatalf("invalid ABI_SUBMODULES: %v", err)
 	}
 }
 

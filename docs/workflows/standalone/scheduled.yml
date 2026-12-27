@@ -21,4 +21,5 @@ jobs:
         env:
           ABI_AGENT_API_KEY: ${{ secrets.ABI_AGENT_API_KEY }}
           ABI_SERVER_URL: ${{ vars.ABI_SERVER_URL }}
+          ABI_SUBMODULES: ${{ vars.ABI_SUBMODULES }}
         run: abi-cli run --issue 42

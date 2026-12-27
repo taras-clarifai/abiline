@@ -125,6 +125,29 @@ func TestIntegrationRunIssue(t *testing.T) {
 	}
 }
 
+func TestIntegrationRunIssueSubmodules(t *testing.T) {
+	s := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+		return githubRecurringIssue(w, r, "Check dependencies\nabi-keep-open: true\nabi-repo: owner/backend")
+	})
+	source := buildSubmoduleSourceFixture(t)
+	s.remoteURL = func(string) string { return source }
+	allowFixtureSubmodules(t)
+	setAgentScript(t, s, `test -f dep/dep/README`)
+	for _, body := range []string{
+		`{"repository":"owner/tracker","issue":42,"run_id":90,"submodules":true}`,
+		githubRun,
+	} {
+		if r := post(s.routes(), "/tasks/run", "key", body); r.Code != 202 {
+			t.Fatalf("run: %d %s", r.Code, r.Body)
+		}
+		run := executeNext(t, s, "succeeded")
+		task, err := s.store.GetTaskByID(t.Context(), run.TaskID)
+		if err != nil || !task.Submodules {
+			t.Fatalf("stored submodule setting: %t %v", task.Submodules, err)
+		}
+	}
+}
+
 func TestIntegrationRunPreservesUnpublishedWork(t *testing.T) {
 	s := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
 		return githubRecurringIssue(w, r, "Check links\nabi-keep-open: true\nabi-repo: owner/backend")

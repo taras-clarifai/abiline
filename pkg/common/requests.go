@@ -22,6 +22,7 @@ type RunRequest struct {
 	Issue      int    `json:"issue"`
 	RunID      int64  `json:"run_id"`
 	AutoMerge  bool   `json:"auto_merge,omitempty"`
+	Submodules bool   `json:"submodules,omitempty"`
 }
 
 type Target struct {

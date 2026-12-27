@@ -131,14 +131,20 @@ func parseInitOptions(args []string, log io.Writer) (initOptions, error) {
 	if options.tag != "" && !common.ValidateTaskTag(options.tag) {
 		return options, errTaskTag
 	}
+	var err error
+	options.submodules, err = submodulesFromEnv()
+	return options, err
+}
+
+func submodulesFromEnv() (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("ABI_SUBMODULES"))) {
 	case "true":
-		options.submodules = true
+		return true, nil
 	case "", "false":
+		return false, nil
 	default:
-		return options, errSubmodules
+		return false, errSubmodules
 	}
-	return options, nil
 }
 
 type resolvedDispatch struct {

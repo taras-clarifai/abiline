@@ -143,7 +143,7 @@ The result goes to the issue and the draft PR goes to `my-org/backend`. Put `AGE
 
 ## Use Git submodules
 
-Set `ABI_SUBMODULES=true` before starting the task. Use HTTPS or relative URLs. Abiline also accepts `git@github.com:` URLs. Grant the App installation or PAT read access to private submodules.
+Set `ABI_SUBMODULES=true` before starting the task, including when the first request comes from [scheduled.yml](workflows/standalone/scheduled.yml). If you installed an older scheduled workflow, add `ABI_SUBMODULES: ${{ vars.ABI_SUBMODULES }}` to the step's `env`. Existing tasks keep their original setting even after cleanup. Use HTTPS or relative URLs. Abiline also accepts `git@github.com:` URLs. Grant the App installation or PAT read access to private submodules.
 
 Follow-ups pick up changed submodule commits. If a local file or directory blocks a new submodule, move it before retrying. Reconcile moved or removed populated submodules manually.
 

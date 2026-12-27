@@ -124,16 +124,12 @@ func (s *Service) runIssue(ctx context.Context, run common.RunRequest) (common.E
 		Target:  target,
 		Event:   event,
 		Message: message,
-	}, directives, run.AutoMerge)
+	}, directives, run)
 }
 
 // Existing tasks keep their settings. Only a new task needs a reservation.
-func (s *Service) runReservation(ctx context.Context, task db.Task, request common.SubmitRequest, directives mention.Directives) (db.ReserveTaskParams, error) {
+func (s *Service) runReservation(ctx context.Context, task db.Task, reservation common.InitRequest, directives mention.Directives) (db.ReserveTaskParams, error) {
 	var empty db.ReserveTaskParams
-	reservation := common.InitRequest{
-		Target: request.Target,
-		Event:  request.Event,
-	}
 	if s.cfg.GitLab != nil {
 		reservation.Submodules = s.cfg.GitLab.Submodules
 	}
@@ -158,15 +154,19 @@ func (s *Service) runReservation(ctx context.Context, task db.Task, request comm
 	return s.reservationParams(reservation, nil, true)
 }
 
-func (s *Service) queueIssueRun(ctx context.Context, task db.Task, request common.SubmitRequest, directives mention.Directives, autoMerge bool) (common.ExecutionReceipt, error) {
+func (s *Service) queueIssueRun(ctx context.Context, task db.Task, request common.SubmitRequest, directives mention.Directives, run common.RunRequest) (common.ExecutionReceipt, error) {
 	var empty common.ExecutionReceipt
 	verified := verifiedControl{
-		autoMerge: autoMerge,
+		autoMerge: run.AutoMerge,
 	}
 	if err := verified.applyExecutionDirectives(directives); err != nil {
 		return empty, err
 	}
-	params, err := s.runReservation(ctx, task, request, directives)
+	params, err := s.runReservation(ctx, task, common.InitRequest{
+		Target:     request.Target,
+		Event:      request.Event,
+		Submodules: run.Submodules,
+	}, directives)
 	if err != nil {
 		return empty, err
 	}
