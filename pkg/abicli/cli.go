@@ -23,7 +23,7 @@ func Run(ctx context.Context, args []string, log io.Writer) error {
 func run(ctx context.Context, args []string, log io.Writer, gh *github.Client) error {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		fmt.Fprintln(log, "Usage: abi-cli <init|submit|finalize|gitlab|run> [options]")
-		fmt.Fprintln(log, "       abi-cli run --issue NUMBER [--project-id GITLAB_PROJECT_ID]")
+		fmt.Fprintln(log, "       abi-cli run --issue NUMBER [--project-id GITLAB_PROJECT_ID] [--auto-merge]")
 		fmt.Fprintln(log, "       run uses GITHUB_REPOSITORY and GITHUB_RUN_ID or CI_PROJECT_ID and CI_PIPELINE_ID")
 		return nil
 	}
@@ -51,6 +51,7 @@ func runIssue(ctx context.Context, args []string, log io.Writer) error {
 	flags.SetOutput(log)
 	var request common.RunRequest
 	flags.IntVar(&request.Issue, "issue", 0, "number of an issue with abi-keep-open: true")
+	flags.BoolVar(&request.AutoMerge, "auto-merge", false, "open a ready PR or MR and request provider auto-merge for this run")
 	project := flags.String("project-id", os.Getenv("CI_PROJECT_ID"), "GitLab tracker project ID (defaults to CI_PROJECT_ID)")
 	if err := flags.Parse(args); err != nil {
 		return err

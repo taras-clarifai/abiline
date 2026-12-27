@@ -653,7 +653,7 @@ func safePhaseError(cause, summary error) error {
 		return nil
 	}
 	for _, safe := range []error{runner.ErrProcessActive, errConflict, errHookUnresolved, errCheckoutHold,
-		runner.ErrGitOutputLimit, errUnpublishedWorkspace, runner.ErrConflictingIndex, runner.ErrUnexpectedDirectory,
+		errAutoMergeActive, runner.ErrGitOutputLimit, errUnpublishedWorkspace, runner.ErrConflictingIndex, runner.ErrUnexpectedDirectory,
 		runner.ErrSubmoduleRemoval, runner.ErrDirtySubmodule, runner.ErrPinConfig,
 		runner.ErrPinUnavailable, runner.ErrSubmodules, runner.ErrMergeConflict,
 		runner.ErrBranchTaken, runner.ErrBranchReplaced} {

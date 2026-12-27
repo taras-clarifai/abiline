@@ -349,6 +349,7 @@ type verifiedControl struct {
 	reviewID      string
 	restartSource common.IssueSource
 	mergeBase     bool
+	autoMerge     bool
 	initial       bool
 }
 

@@ -179,6 +179,7 @@ func (s *Service) enqueue(ctx context.Context, q *db.Queries, request common.Sub
 		RestartRepository: verified.restartSource.Repository,
 		RestartBaseBranch: verified.restartSource.BaseBranch,
 		MergeBase:         verified.mergeBase,
+		AutoMerge:         verified.autoMerge,
 	}
 	if err := q.EnqueueExecution(ctx, execution); err != nil {
 		return reply, false, err

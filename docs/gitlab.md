@@ -189,6 +189,8 @@ Enable **Comments**, **Issues** (or **Work item** events for issues) and **Merge
 
 The job uses the existing protected `ABI_AGENT_API_KEY` and `CI_PIPELINE_ID`. If the job runs in the issue project itself, `abi-cli run --issue 42` defaults to `CI_PROJECT_ID`. The server checks `gitlab.allowed_groups` and `gitlab.allowed_usernames`. It verifies the description and its editor through the [description widget](https://docs.gitlab.com/api/graphql/reference/objects/#workitemwidgetdescription) for every new run, so the server token needs GraphQL read access to that work item.
 
+For [auto-merge](tasks.md#auto-merge), use `abi-cli run --project-id 123 --issue 42 --auto-merge`. Use a GitLab version that supports [`auto_merge` in the merge API](https://docs.gitlab.com/api/merge_requests/#merge-a-merge-request). Give the server account permission to merge into the target branch and grant **Merge Request > Merge** on fine-grained tokens. Configure a [pipeline for each MR](https://docs.gitlab.com/user/project/merge_requests/auto_merge/) in the code project and enable **Pipelines must succeed**. The dispatch pipeline only submits the request.
+
 ## Troubleshooting
 
 GitLab can start a pipeline for Abiline's own replies. The CLI forwards potential commands by project, target and event ID. The server ignores its own comments using stored note IDs and invisible HTML markers, including when a webhook arrives before the create response. An ignored event returns `204 No Content` without a reaction or reply. If your own command gets no response, check `gitlab.allowed_usernames` and the mention name.

@@ -17,20 +17,31 @@ var (
 	errCandidate          = errors.New("Could not prepare or verify the changes for publication. Check the workspace and server logs before retrying.")
 	errPublicationPending = errors.New("publication state has not settled")
 	errPublicationInvalid = errors.New("publication identities no longer match")
-	errDraftRejected      = errors.New("provider rejected draft creation")
+	errPullRejected       = errors.New("provider rejected PR or MR creation")
 )
 
 const (
 	maxPublicationAttempts = 5
 	publicationPush        = "push"
-	publicationDraft       = "draft"
+	publicationPull        = "draft" // Persisted name for PR/MR creation, including ready requests.
 	linkedPullClosedReason = "linked_pull_closed"
 	branchMovedReason      = "The remote branch changed during publication."
 )
 
 type publicationResult struct {
-	pullNumber int
-	pullClosed bool
+	pullNumber         int
+	pullClosed         bool
+	autoMergeConfirmed bool
+}
+
+func (result publicationResult) failureReason(autoMerge bool) string {
+	if result.pullNumber == 0 {
+		return "The branch was pushed; no pull request was confirmed."
+	}
+	if autoMerge && !result.autoMergeConfirmed {
+		return autoMergeUnconfirmed
+	}
+	return ""
 }
 
 func (s *Service) prepareCandidate(ctx context.Context, executionID string, workspace runner.Workspace,
@@ -120,6 +131,9 @@ func (s *Service) publishAttempt(ctx context.Context, execution db.ListPendingPu
 	if execution.Status == "reconciling" {
 		return s.reconcilePublicationAttempt(ctx, execution, now)
 	}
+	if execution.AutoMergeAttempted {
+		return s.startPublicationReconciliation(ctx, execution, now)
+	}
 	previousWrite := execution.PublicationWrite
 	attempt, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	result, err := s.publish(attempt, &execution)
@@ -134,6 +148,9 @@ func (s *Service) handlePublicationFailure(ctx context.Context, execution db.Lis
 	s.logPublicationError(ctx, "publication attempt failed", execution, err)
 	if errors.Is(err, runner.ErrProcessActive) {
 		return nil
+	}
+	if execution.AutoMergeAttempted && !errors.Is(err, errAutoMergeTarget) {
+		return s.startPublicationReconciliation(ctx, execution, now)
 	}
 	if errors.Is(err, errLinkedPullClosed) {
 		return s.startConflictRecovery(ctx, execution, now, linkedPullClosedReason)
@@ -159,17 +176,19 @@ func (s *Service) handlePublicationFailure(ctx context.Context, execution db.Lis
 		detail = "Publication rejected. Changes were preserved."
 	case stateErr != nil:
 		return errors.Join(stateErr, s.retryPublication(ctx, execution, now))
+	case errors.Is(err, errAutoMergeTarget):
+		detail = errAutoMergeTarget.Error()
 	case errors.Is(err, errHeadNotWritable), errors.Is(err, runner.ErrPushRejected):
 		detail = err.Error() + ". Changes were preserved."
-	case errors.Is(err, errDraftRejected) && previousWrite != publicationDraft:
-		detail = "Draft creation was rejected. Changes were preserved."
-	case execution.PublicationWrite == publicationDraft &&
-		(errors.Is(err, errDraftRejected) || errors.Is(err, runner.ErrRemoteChanged)):
+	case errors.Is(err, errPullRejected) && previousWrite != publicationPull:
+		detail = "PR or MR creation was rejected. Changes were preserved."
+	case execution.PublicationWrite == publicationPull &&
+		(errors.Is(err, errPullRejected) || errors.Is(err, runner.ErrRemoteChanged)):
 		return s.startPublicationReconciliation(ctx, execution, now)
 	case pushed && errors.Is(err, errLinkedPullMissing):
 		detail = "The branch was pushed but " + errLinkedPullMissing.Error() + "."
 	case pushed && branchConflict:
-		detail = "The branch changed after the push succeeded. The draft could not be confirmed."
+		detail = "The branch changed after the push succeeded. The PR or MR could not be confirmed."
 	case branchConflict:
 		return s.startConflictRecovery(ctx, execution, now, unpublishedConflictMessage(task, err))
 	case errors.Is(err, errPublicationInvalid), errors.Is(err, errStaleReview), errors.Is(err, errNotAllowed),
@@ -287,7 +306,10 @@ func (s *Service) reconcilePublicationAttempt(ctx context.Context, execution db.
 		return s.retryPublication(ctx, execution, now)
 	case errors.Is(err, errConflict):
 		return s.finish(ctx, execution.ID, execution.TaskID, "cancelled", "", "Execution stopped before publication was confirmed.", false)
-	case errors.Is(err, errPublicationInvalid), errors.Is(err, errPublicationPending) && execution.PublishAttempts+1 >= maxPublicationAttempts:
+	case errors.Is(err, errPublicationInvalid), execution.PublishAttempts+1 >= maxPublicationAttempts:
+		if execution.AutoMergeAttempted {
+			return s.finish(ctx, execution.ID, execution.TaskID, "failed", "", autoMergeUnconfirmed, false)
+		}
 		return s.finish(ctx, execution.ID, execution.TaskID, "failed", "", "Publication could not be confirmed. Changes were preserved.", false)
 	default:
 		return s.retryPublication(ctx, execution, now)
@@ -340,18 +362,21 @@ func (s *Service) publish(ctx context.Context, execution *db.ListPendingPublicat
 	if err != nil {
 		return publicationResult{}, err
 	}
+	if execution.AutoMerge && pull != nil && execution.PublicationWrite != publicationPull {
+		return publicationResult{}, errPublicationInvalid
+	}
 	needsPush := task.PublishedSha != candidate
-	s.logger.DebugContext(ctx, "publication target verified", "needs_push", needsPush, "needs_draft", pull == nil)
+	s.logger.DebugContext(ctx, "publication target verified", "needs_push", needsPush, "needs_pull", pull == nil)
 	if needsPush {
 		if err := s.pushCandidate(ctx, task, execution); err != nil {
 			return publicationResult{}, err
 		}
 	}
 	if pull == nil {
-		if err := s.authorizePublicationWrite(ctx, execution, publicationDraft); err != nil {
+		if err := s.authorizePublicationWrite(ctx, execution, publicationPull); err != nil {
 			return publicationResult{}, err
 		}
-		pull, err = s.createDraftPR(ctx, task)
+		pull, err = s.createPublicationPR(ctx, task, !execution.AutoMerge)
 	} else if needsPush && pull.sha != candidate {
 		s.logger.DebugContext(ctx, "refreshing pull request after push")
 		pull, err = s.getPull(ctx, task.SourceRepository, pull.number)
@@ -359,7 +384,13 @@ func (s *Service) publish(ctx context.Context, execution *db.ListPendingPublicat
 	if err != nil {
 		return publicationResult{}, err
 	}
-	return confirmedPullResult(task, pull, candidate)
+	result, err := confirmedPullResult(task, pull, execution)
+	if err != nil || !execution.AutoMerge || result.autoMergeConfirmed || !pull.readyForAutoMerge() {
+		return result, err
+	}
+	result.pullClosed, err = s.requestAutoMerge(ctx, task, execution, pull)
+	result.autoMergeConfirmed = err == nil
+	return result, err
 }
 
 func (s *Service) verifiedPublicationTarget(ctx context.Context, task db.Task, candidate string) (*pullRequest, error) {
@@ -451,7 +482,7 @@ func (s *Service) reconcilePublication(ctx context.Context, execution db.ListPen
 		}
 		return publicationResult{}, errPublicationPending
 	}
-	if !task.PullNumber.Valid && execution.PublicationWrite != publicationDraft {
+	if !task.PullNumber.Valid && execution.PublicationWrite != publicationPull {
 		return publicationResult{}, nil
 	}
 	pull, err := s.findPublicationPR(ctx, task)
@@ -462,19 +493,28 @@ func (s *Service) reconcilePublication(ctx context.Context, execution db.ListPen
 		}
 		return publicationResult{}, err
 	}
-	return confirmedPullResult(task, pull, candidate)
+	result, err := confirmedPullResult(task, pull, &execution)
+	if err == nil && execution.AutoMergeAttempted && !result.autoMergeConfirmed && pull.readyForAutoMerge() && pull.sha == candidate {
+		result.autoMergeConfirmed, err = s.autoMergeActive(ctx, pull)
+	}
+	return result, err
 }
 
-func confirmedPullResult(task db.Task, pull *pullRequest, candidate string) (publicationResult, error) {
-	if pull != nil && !matchesPullIdentity(task, pull) {
+func confirmedPullResult(task db.Task, pull *pullRequest, execution *db.ListPendingPublicationsRow) (publicationResult, error) {
+	if pull == nil {
+		return publicationResult{}, errPublicationPending
+	}
+	if !matchesPullIdentity(task, pull) {
 		return publicationResult{}, errPublicationInvalid
 	}
-	if pull == nil || pull.sha != candidate {
+	sameHead := pull.sha == execution.CandidateSha
+	if !sameHead && !execution.AutoMerge {
 		return publicationResult{}, errPublicationPending
 	}
 	return publicationResult{
-		pullNumber: pull.number,
-		pullClosed: pull.state == "closed",
+		pullNumber:         pull.number,
+		pullClosed:         pull.state == "closed",
+		autoMergeConfirmed: sameHead && pull.autoMergeConfirmed(),
 	}, nil
 }
 
@@ -499,7 +539,7 @@ func (s *Service) verifyPublicationHead(ctx context.Context, task db.Task, pull 
 		if task.PublishedSha != candidate {
 			return s.verifyWritableHead(ctx, task.SourceRepository, task.Branch, task.PublishedSha)
 		}
-		// A draft retry still needs the branch to point at the confirmed push.
+		// A creation retry still needs the branch to point at the confirmed push.
 		head, err := s.workspace(task).RemoteHead(ctx, s.cfg.GitToken)
 		if err == nil && head != candidate {
 			return runner.ErrRemoteChanged
@@ -526,6 +566,13 @@ func (s *Service) verifyPublicationHead(ctx context.Context, task db.Task, pull 
 			return errPublicationInvalid
 		}
 		return errBranchMoved
+	}
+	active, err := s.autoMergeActive(ctx, pull)
+	if err != nil {
+		return err
+	}
+	if active {
+		return errAutoMergeActive
 	}
 	return s.verifyWritableHead(ctx, task.SourceRepository, pull.branch, pull.sha)
 }
@@ -555,22 +602,22 @@ func (s *Service) recordPublishedHead(ctx context.Context, taskID, head string) 
 	return nil
 }
 
-func (s *Service) createDraftPR(ctx context.Context, task db.Task) (*pullRequest, error) {
+func (s *Service) createPublicationPR(ctx context.Context, task db.Task, draft bool) (*pullRequest, error) {
 	issue := fmt.Sprintf("%s#%d", task.OriginRepository, task.OriginNumber)
-	s.logger.DebugContext(ctx, "creating draft pull request", "branch", task.Branch, "base_branch", task.BaseBranch)
+	s.logger.DebugContext(ctx, "creating pull request", "branch", task.Branch, "base_branch", task.BaseBranch, "draft", draft)
 	reference := "Closes "
 	if task.KeepOpen {
 		reference = "Related to "
 	}
-	pull, err := s.createDraft(ctx, task, "Implement "+issue, reference+issue+"\n\n"+publicationMarker(task.ID))
-	if !errors.Is(err, errDraftRejected) {
+	pull, err := s.createPull(ctx, task, "Implement "+issue, reference+issue+"\n\n"+publicationMarker(task.ID), draft)
+	if !errors.Is(err, errPullRejected) {
 		return pull, err
 	}
 	// A previous request may have created the pull before returning.
-	s.logError(ctx, "draft creation rejected, checking for existing pull request", err)
+	s.logError(ctx, "creation rejected, checking for existing pull request", err)
 	pull, err = s.findPublicationPR(ctx, task)
 	if err == nil && pull == nil {
-		return nil, errDraftRejected
+		return nil, errPullRejected
 	}
 	return pull, err
 }
@@ -607,10 +654,14 @@ func (s *Service) recordPublicationResult(ctx context.Context, execution db.List
 		Status: "succeeded",
 	}
 	err := s.store.Transaction(ctx, func(q *db.Queries) error {
+		pullNumber := sql.NullInt64{
+			Int64: int64(result.pullNumber),
+			Valid: true,
+		}
 		if result.pullNumber > 0 {
 			if err := q.RecordAssociatedPull(ctx, db.RecordAssociatedPullParams{
 				ID:         execution.TaskID,
-				PullNumber: sql.NullInt64{Int64: int64(result.pullNumber), Valid: true},
+				PullNumber: pullNumber,
 			}); err != nil {
 				return err
 			}
@@ -620,36 +671,31 @@ func (s *Service) recordPublicationResult(ctx context.Context, execution db.List
 				return err
 			}
 		}
-		if result.pullNumber == 0 {
+		if reason := result.failureReason(execution.AutoMerge); reason != "" {
 			outcome.Status = "failed"
-			outcome.Error = s.cipher.Seal("executions", execution.ID, "error", "The branch was pushed; no pull request was confirmed.")
+			outcome.Error = s.cipher.Seal("executions", execution.ID, "error", reason)
 		}
 		if execution.Result == nil {
 			outcome.Result = s.cipher.Seal("executions", execution.ID, "result", "Published the validated commit.")
 		}
-		if result.pullClosed && execution.OriginType == targetIssue {
-			if err := q.MarkLinkedPullClosed(ctx, db.MarkLinkedPullClosedParams{
+		var err error
+		switch {
+		case execution.OriginType == targetIssue && result.pullClosed:
+			err = q.MarkLinkedPullClosed(ctx, db.MarkLinkedPullClosedParams{
 				ID:               execution.TaskID,
 				SourceRepository: execution.SourceRepository,
-				PullNumber: sql.NullInt64{
-					Int64: int64(result.pullNumber),
-					Valid: true,
-				},
-			}); err != nil {
-				return err
-			}
+				PullNumber:       pullNumber,
+			})
+		case execution.OriginType == targetIssue && result.pullNumber > 0 && !execution.AutoMerge:
+			// A close event can arrive while the provider processes the auto-merge request.
+			err = q.ClearLinkedPullClosed(ctx, db.ClearLinkedPullClosedParams{
+				ID:               execution.TaskID,
+				SourceRepository: execution.SourceRepository,
+				PullNumber:       pullNumber,
+			})
 		}
-		if !result.pullClosed && result.pullNumber > 0 && execution.OriginType == targetIssue {
-			if err := q.ClearLinkedPullClosed(ctx, db.ClearLinkedPullClosedParams{
-				ID:               execution.TaskID,
-				SourceRepository: execution.SourceRepository,
-				PullNumber: sql.NullInt64{
-					Int64: int64(result.pullNumber),
-					Valid: true,
-				},
-			}); err != nil {
-				return err
-			}
+		if err != nil {
+			return err
 		}
 		return s.recordOutcome(ctx, q, execution.TaskID, outcome, false)
 	})
@@ -658,7 +704,7 @@ func (s *Service) recordPublicationResult(ctx context.Context, execution db.List
 	}
 	if outcome.Status == "failed" {
 		s.logger.ErrorContext(ctx, "publication recorded", common.LogExecutionStatus, outcome.Status,
-			"error", "branch pushed but no pull request confirmed", "candidate_sha", execution.CandidateSha)
+			"pull_number", result.pullNumber, "auto_merge", execution.AutoMerge, "candidate_sha", execution.CandidateSha)
 	} else {
 		s.logger.InfoContext(ctx, "publication recorded", common.LogExecutionStatus, outcome.Status, "candidate_sha", execution.CandidateSha)
 	}

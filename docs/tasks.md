@@ -39,11 +39,31 @@ Schedule `abi-cli run --issue 42` using the [GitHub Actions](github.md#schedule-
 
 The server checks the issue author and the last reported editor of the exact description against its allowed users. When an allowed user starts a task by comment, Abiline ignores `abi-keep-open` in a description written or edited by someone outside the allowlist. A runner with `ABI_AGENT_API_KEY` can request a run of any eligible issue. The CI run ID prevents duplicate submissions; it does not restrict when a runner can submit.
 
-Abiline posts the result on the issue even when nothing changes. It saves the keep-open setting when it creates a task or accepts a scheduled run on an existing task. New drafts say `Related to owner/repo#42` instead of `Closes owner/repo#42`. Closing or merging the draft allows cleanup and a fresh branch from the current base on the next run. If a draft already exists when you add the directive, remove its `Closes` line manually before merging.
+Abiline posts the result on the issue even when nothing changes. It saves the keep-open setting when it creates a task or accepts a scheduled run on an existing task. New PRs and MRs say `Related to owner/repo#42` instead of `Closes owner/repo#42`. Closing or merging the PR or MR allows cleanup and a fresh branch from the current base on the next run. If a draft already exists when you add the directive, remove its `Closes` line manually before merging.
 
 The CI job ends at submission. `POST /tasks/run -> 202` returns the execution receipt, including on retries of an accepted run. A closed issue, busy task or open linked PR or MR skips the run (`204`). Close the issue to pause the schedule, or disable the schedule in CI.
 
 If the linked PR or MR reopens while the run is queued, or the workspace has unpublished edits or commits, Abiline skips the run and explains why on the issue. [Finish the previous work](#continue-unfinished-work) or ask the server operator to set it aside before retrying.
+
+### Auto-merge
+
+By default, scheduled runs open drafts. To let [GitHub](github.md#schedule-a-recurring-issue) or [GitLab](gitlab.md#schedule-a-recurring-issue) merge changes after required checks and approvals pass, add `--auto-merge` to the trusted CI job:
+
+```sh
+abi-cli run --issue 42 --auto-merge
+```
+
+Keep `abi-keep-open: true` in the issue. Only the CI request can opt in. Anyone with `ABI_AGENT_API_KEY` can request auto-merge for any eligible issue. Restrict runner access and the server's allowed users to people you trust to choose the prompt and code repository. Require CI checks on the target branch and avoid granting the server account permission to bypass them.
+
+If there are changes, Abiline opens a ready PR or MR targeting the task's base branch and requests auto-merge for the published commit SHA. Check the issue for confirmation and the linked PR or MR for the final outcome. While it stays open, later scheduled runs skip the issue.
+
+Abiline checks the head commit and both branches before requesting auto-merge and verifies the provider's response. A changed head stops activation and leaves the link available for review. Both APIs accept an expected head SHA, but neither can lock the target branch during the request. Avoid retargeting the PR or MR. Give the server account merge access only on intended branches.
+
+If Abiline loses the response or restarts during activation, it checks the provider's status without sending the merge request again. Only an explicit temporary rejection allows another attempt. If Abiline cannot confirm activation, it reports a failure on the issue. Check the linked PR or MR before taking further action: the provider may still merge it.
+
+The flag applies to one run. A retry with the same CI run ID and a different setting returns `409`. Abiline also rejects auto-merge if an earlier run pushed a branch without a linked PR or MR. Finish that work without the flag first.
+
+Follow-ups and restarts do not request auto-merge. Abiline blocks pushes while the provider reports active auto-merge or GitHub merge queue membership. This also applies to `abi-merge: true` and `abiline publish`. Disable auto-merge or remove the PR from the queue before requesting changes. If a push was blocked, [continue the preserved work](#continue-unfinished-work). Closing the issue or disabling the schedule only stops future runs.
 
 ## Choose a repository, task tag or effort level
 

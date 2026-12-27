@@ -105,6 +105,10 @@ See [task commands and issue options](tasks.md).
 
 `abi-cli run --issue 42` uses `GITHUB_REPOSITORY`, `GITHUB_RUN_ID` and the existing `abi` environment. The server reads the issue with its own GitHub credentials and uses GraphQL to verify the description and its editor for every new run. Set `github.allowed_usernames` explicitly to restrict who can write recurring requests. For a new task, the source defaults to the issue repository's default branch. Use `abi-repo`, `abi-tag` and `abi-effort` in the issue to configure it.
 
+For [auto-merge](tasks.md#auto-merge), change the workflow command to `abi-cli run --issue 42 --auto-merge`. In the code repository, enable **Settings > General > Pull Requests > Allow auto-merge**, require checks on the base branch and give the App or PAT permission to merge. Abiline prefers squash, then a merge commit, then rebase. A required merge queue controls its own merge method.
+
+GitHub can [refuse auto-merge](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/automatically-merging-a-pull-request) if the PR is already mergeable, for example when there are no required checks. Abiline leaves the PR for manual review in that case.
+
 ## Request changes in a review
 
 Add inline comments, then submit **Comment** or **Request changes** on the latest commit. Start the review body with a request:
@@ -203,7 +207,7 @@ Expect `204`. To test a full task and [restart recovery](testing.md#check-failur
 
 If the server rejects a request, `abi-cli` prints the reason in the Actions log alongside the HTTP status and request ID. Check the HTTP status: `400` invalid input, `401` invalid key, `403` denied author or tag, `404` unknown target or event, `409` conflicting task, stale review, protected branch or full queue. Once the server accepts a request, check the issue or PR for the execution result.
 
-When GitHub returns `408`, `409`, `429` or `5xx`, the server retries safe requests up to five times, waiting 500 ms, 1 s, 2 s, 4 s and 4 s. It respects GitHub's rate-limit cooldowns and stops retrying within the request if the next wait would reach the deadline or exceed 4 s. Comment and draft PR creation use separate recovery steps because GitHub may have saved the write without confirming it. Abiline checks for an existing reply or draft before posting again and verifies the task is still open before creating a draft.
+When GitHub returns `408`, `409`, `429` or `5xx`, the server retries safe requests up to five times, waiting 500 ms, 1 s, 2 s, 4 s and 4 s. It respects GitHub's rate-limit cooldowns and stops retrying within the request if the next wait would reach the deadline or exceed 4 s. Abiline checks for an existing reply or PR before posting again. After an uncertain [auto-merge](tasks.md#auto-merge) request, it checks the PR and merge queue without re-enabling auto-merge. This preserves a maintainer's cancellation.
 
 If someone pushes to the PR branch while Abiline is working, OpenCode can [reconcile the changes](tasks.md#if-someone-pushes-to-the-same-branch) once before publication. Abiline never force-pushes. If the reply reports a saved commit and suggests `@abi continue`, post that as your next work comment. To retry a specific saved commit, use the exact ref from the reply, for example:
 

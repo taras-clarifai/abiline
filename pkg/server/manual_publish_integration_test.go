@@ -52,7 +52,7 @@ func liveDraftHead(t *testing.T, current *atomic.Pointer[runner.Workspace]) func
 			fmt.Fprintf(w, `{"name":%q,"commit":{"sha":%q}}`, space.Branch, sha)
 			return true
 		}
-		fmt.Fprintf(w, `{"number":12,"state":"open","base":{"ref":"main","repo":{"full_name":"owner/backend"}},
+		fmt.Fprintf(w, `{"number":12,"state":"open","draft":true,"base":{"ref":"main","repo":{"full_name":"owner/backend"}},
 			"head":{"ref":%q,"sha":%q,"repo":{"full_name":"owner/backend"}}}`, space.Branch, sha)
 		return true
 	}

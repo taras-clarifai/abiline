@@ -18,6 +18,7 @@ import (
 )
 
 const githubRun = `{"repository":"Owner/Tracker","issue":42,"run_id":91}`
+const githubAutoRun = `{"repository":"Owner/Tracker","issue":42,"run_id":91,"auto_merge":true}`
 
 func githubRecurringIssue(w http.ResponseWriter, r *http.Request, body string) bool {
 	switch r.URL.Path {
@@ -201,6 +202,35 @@ func TestIntegrationRunIssueAdmission(t *testing.T) {
 	}
 	if count, err := store.CountQueuedExecutions(t.Context()); count != 0 || err != nil {
 		t.Fatalf("unexpected queue: %d %v", count, err)
+	}
+}
+
+func TestIntegrationRunAutoMergeReceipt(t *testing.T) {
+	s := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+		return githubRecurringIssue(w, r, "Check links\nabi-keep-open: true\nabi-repo: owner/backend")
+	})
+	h := s.routes()
+	first := post(h, "/tasks/run", "key", githubAutoRun)
+	if first.Code != 202 {
+		t.Fatalf("run: %d %s", first.Code, first.Body)
+	}
+	reopenFixture(t, s)
+	if retry := post(h, "/tasks/run", "key", githubAutoRun); retry.Code != 202 || retry.Body.String() != first.Body.String() {
+		t.Fatalf("retry: %d %s", retry.Code, retry.Body)
+	}
+	if changed := post(h, "/tasks/run", "key", githubRun); changed.Code != 409 {
+		t.Fatalf("changed auto-merge: %d %s", changed.Code, changed.Body)
+	}
+	setAgentScript(t, s, "true")
+	executeNext(t, s, "succeeded")
+	if next := post(h, "/tasks/run", "key", strings.Replace(githubRun, "91", "92", 1)); next.Code != 202 {
+		t.Fatalf("next run: %d %s", next.Code, next.Body)
+	}
+	setAgentScript(t, s, "echo updated > README")
+	executeNext(t, s, "publishing")
+	pending, err := s.store.ListPendingPublications(t.Context(), time.Now().Unix())
+	if err != nil || len(pending) != 1 || pending[0].AutoMerge {
+		t.Fatalf("auto-merge carried to next run: %+v %v", pending, err)
 	}
 }
 

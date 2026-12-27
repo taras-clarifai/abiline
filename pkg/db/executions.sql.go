@@ -10,6 +10,19 @@ import (
 	"database/sql"
 )
 
+const allowAutoMergeRetry = `-- name: AllowAutoMergeRetry :execrows
+UPDATE executions SET auto_merge_attempted = 0
+WHERE id = ? AND status = 'publishing' AND auto_merge_attempted
+`
+
+func (q *Queries) AllowAutoMergeRetry(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, allowAutoMergeRetry, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const authorizePublicationWrite = `-- name: AuthorizePublicationWrite :execrows
 UPDATE executions SET publication_write = ?
 WHERE executions.id = ? AND executions.status = 'publishing'
@@ -23,6 +36,28 @@ type AuthorizePublicationWriteParams struct {
 
 func (q *Queries) AuthorizePublicationWrite(ctx context.Context, arg AuthorizePublicationWriteParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, authorizePublicationWrite, arg.PublicationWrite, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const beginAutoMerge = `-- name: BeginAutoMerge :execrows
+UPDATE executions SET auto_merge_attempted = 1
+WHERE executions.id = ?1 AND status = 'publishing' AND auto_merge AND NOT auto_merge_attempted
+AND publication_write = 'draft' AND EXISTS (
+    SELECT 1 FROM tasks AS t WHERE t.id = executions.task_id AND t.lifecycle = 'open' AND t.keep_open
+    AND t.finalization_reason IS NULL AND t.pull_number = ?2 AND t.published_sha = executions.candidate_sha
+)
+`
+
+type BeginAutoMergeParams struct {
+	ExecutionID string
+	PullNumber  sql.NullInt64
+}
+
+func (q *Queries) BeginAutoMerge(ctx context.Context, arg BeginAutoMergeParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, beginAutoMerge, arg.ExecutionID, arg.PullNumber)
 	if err != nil {
 		return 0, err
 	}
@@ -165,8 +200,8 @@ func (q *Queries) CountQueuedExecutions(ctx context.Context) (int64, error) {
 const enqueueExecution = `-- name: EnqueueExecution :exec
 INSERT INTO executions (
     id, task_id, target_repository, target_type, target_number, event_type,
-    event_id, reviewed_sha, receipt, message, context, restart_repository, restart_base_branch, merge_base
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    event_id, reviewed_sha, receipt, message, context, restart_repository, restart_base_branch, merge_base, auto_merge
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type EnqueueExecutionParams struct {
@@ -184,6 +219,7 @@ type EnqueueExecutionParams struct {
 	RestartRepository string
 	RestartBaseBranch string
 	MergeBase         bool
+	AutoMerge         bool
 }
 
 func (q *Queries) EnqueueExecution(ctx context.Context, arg EnqueueExecutionParams) error {
@@ -202,6 +238,7 @@ func (q *Queries) EnqueueExecution(ctx context.Context, arg EnqueueExecutionPara
 		arg.RestartRepository,
 		arg.RestartBaseBranch,
 		arg.MergeBase,
+		arg.AutoMerge,
 	)
 	return err
 }
@@ -240,7 +277,7 @@ func (q *Queries) FinishExecution(ctx context.Context, arg FinishExecutionParams
 }
 
 const getExecutionByEvent = `-- name: GetExecutionByEvent :one
-SELECT e.id, e.task_id, e.target_type, e.target_number, e.receipt, e.message, e.status, e.comment_state,
+SELECT e.id, e.task_id, e.target_type, e.target_number, e.receipt, e.message, e.status, e.comment_state, e.auto_merge,
        t.origin_repository, t.origin_type, t.origin_number, t.source_repository, t.pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id
 WHERE e.target_repository = ? AND e.event_type = ? AND e.event_id = ?
@@ -261,6 +298,7 @@ type GetExecutionByEventRow struct {
 	Message          []byte
 	Status           string
 	CommentState     string
+	AutoMerge        bool
 	OriginRepository string
 	OriginType       string
 	OriginNumber     int64
@@ -280,6 +318,7 @@ func (q *Queries) GetExecutionByEvent(ctx context.Context, arg GetExecutionByEve
 		&i.Message,
 		&i.Status,
 		&i.CommentState,
+		&i.AutoMerge,
 		&i.OriginRepository,
 		&i.OriginType,
 		&i.OriginNumber,
@@ -462,6 +501,32 @@ func (q *Queries) GetTaskExecutionStatus(ctx context.Context, arg GetTaskExecuti
 	return i, err
 }
 
+const linkAutoMergePull = `-- name: LinkAutoMergePull :execrows
+UPDATE tasks SET pull_number = ?1
+WHERE tasks.id = ?2 AND lifecycle = 'open' AND keep_open AND finalization_reason IS NULL
+AND (pull_number IS NULL OR pull_number = ?1)
+AND EXISTS (
+    SELECT 1 FROM executions AS e WHERE e.id = ?3 AND e.task_id = tasks.id
+    AND e.status = 'publishing' AND e.auto_merge AND NOT e.auto_merge_attempted
+    AND e.publication_write = 'draft' AND e.candidate_sha = tasks.published_sha
+)
+`
+
+type LinkAutoMergePullParams struct {
+	PullNumber  sql.NullInt64
+	TaskID      string
+	ExecutionID string
+}
+
+// Link the new PR before enabling auto-merge so an immediate close event can find the task.
+func (q *Queries) LinkAutoMergePull(ctx context.Context, arg LinkAutoMergePullParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, linkAutoMergePull, arg.PullNumber, arg.TaskID, arg.ExecutionID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const listInterruptedExecutions = `-- name: ListInterruptedExecutions :many
 SELECT e.id, e.task_id, e.boot_id, e.status, e.publish_boot_id, e.publish_after, e.systemd_invocation,
        t.origin_repository, t.origin_type, t.origin_number, t.source_repository, t.pull_number
@@ -522,7 +587,7 @@ func (q *Queries) ListInterruptedExecutions(ctx context.Context) ([]ListInterrup
 
 const listPendingComments = `-- name: ListPendingComments :many
 SELECT e.id, e.task_id, e.target_repository, e.target_type, e.target_number, e.status, e.comment_attempts, e.comment_started_at,
-       e.result, e.error, t.origin_repository, t.origin_type, t.origin_number,
+       e.result, e.error, e.auto_merge, t.origin_repository, t.origin_type, t.origin_number,
        e.result_repository AS source_repository, e.result_pull_number AS pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id
 WHERE e.comment_state = 'pending' AND e.comment_after <= ?
@@ -540,6 +605,7 @@ type ListPendingCommentsRow struct {
 	CommentStartedAt sql.NullInt64
 	Result           []byte
 	Error            []byte
+	AutoMerge        bool
 	OriginRepository string
 	OriginType       string
 	OriginNumber     int64
@@ -567,6 +633,7 @@ func (q *Queries) ListPendingComments(ctx context.Context, commentAfter int64) (
 			&i.CommentStartedAt,
 			&i.Result,
 			&i.Error,
+			&i.AutoMerge,
 			&i.OriginRepository,
 			&i.OriginType,
 			&i.OriginNumber,
@@ -588,7 +655,8 @@ func (q *Queries) ListPendingComments(ctx context.Context, commentAfter int64) (
 
 const listPendingPublications = `-- name: ListPendingPublications :many
 SELECT e.id, e.task_id, e.candidate_sha, e.publish_attempts, e.target_repository, e.target_number,
-       e.event_type, e.event_id, e.reviewed_sha, e.merge_base, e.result, e.error, e.status, e.publication_write,
+       e.event_type, e.event_id, e.reviewed_sha, e.merge_base, e.auto_merge, e.auto_merge_attempted,
+       e.result, e.error, e.status, e.publication_write,
        t.origin_repository, t.origin_type, t.origin_number, t.source_repository, t.pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id
 WHERE e.status IN ('publishing', 'reconciling') AND e.publish_after <= ? AND e.publish_boot_id IS NULL
@@ -596,25 +664,27 @@ ORDER BY e.publish_after, e.sequence LIMIT 8
 `
 
 type ListPendingPublicationsRow struct {
-	ID               string
-	TaskID           string
-	CandidateSha     string
-	PublishAttempts  int64
-	TargetRepository string
-	TargetNumber     int64
-	EventType        string
-	EventID          string
-	ReviewedSha      string
-	MergeBase        bool
-	Result           []byte
-	Error            []byte
-	Status           string
-	PublicationWrite string
-	OriginRepository string
-	OriginType       string
-	OriginNumber     int64
-	SourceRepository string
-	PullNumber       sql.NullInt64
+	ID                 string
+	TaskID             string
+	CandidateSha       string
+	PublishAttempts    int64
+	TargetRepository   string
+	TargetNumber       int64
+	EventType          string
+	EventID            string
+	ReviewedSha        string
+	MergeBase          bool
+	AutoMerge          bool
+	AutoMergeAttempted bool
+	Result             []byte
+	Error              []byte
+	Status             string
+	PublicationWrite   string
+	OriginRepository   string
+	OriginType         string
+	OriginNumber       int64
+	SourceRepository   string
+	PullNumber         sql.NullInt64
 }
 
 func (q *Queries) ListPendingPublications(ctx context.Context, publishAfter int64) ([]ListPendingPublicationsRow, error) {
@@ -637,6 +707,8 @@ func (q *Queries) ListPendingPublications(ctx context.Context, publishAfter int6
 			&i.EventID,
 			&i.ReviewedSha,
 			&i.MergeBase,
+			&i.AutoMerge,
+			&i.AutoMergeAttempted,
 			&i.Result,
 			&i.Error,
 			&i.Status,
@@ -744,7 +816,7 @@ func (q *Queries) StartExecution(ctx context.Context, id string) (int64, error) 
 }
 
 const startPublicationReconciliation = `-- name: StartPublicationReconciliation :execrows
-UPDATE executions SET status = 'reconciling', publish_attempts = 0, error = ?1
+UPDATE executions SET status = 'reconciling', publish_attempts = 1, error = ?1
 WHERE id = ?2 AND status = 'publishing'
 `
 

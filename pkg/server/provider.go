@@ -19,7 +19,9 @@ type provider interface {
 	verifyWritableHead(context.Context, string, string, string) error
 	getPull(context.Context, string, int) (*pullRequest, error)
 	findPull(context.Context, db.Task) (*pullRequest, error)
-	createDraft(context.Context, db.Task, string, string) (*pullRequest, error)
+	createPull(context.Context, db.Task, string, string, bool) (*pullRequest, error)
+	autoMergeActive(context.Context, *pullRequest) (bool, error)
+	enableAutoMerge(ctx context.Context, pull *pullRequest, authorize func() error) (merged bool, err error)
 	pullLink(string, int64) string
 	postComment(context.Context, common.Target, string) (postedComment, error)
 	editFeedback(context.Context, common.Target, int64, string) error
@@ -94,7 +96,8 @@ type postedComment struct {
 type pullRequest struct {
 	title, body              string
 	number                   int
+	nodeID                   string
 	state, branch, base, sha string
 	headRepo, baseRepo       string
-	draft                    bool
+	draft, autoMerge, merged bool
 }

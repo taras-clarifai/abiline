@@ -18,7 +18,9 @@ func TestRunIssue(t *testing.T) {
 		args                      []string
 	}{
 		{"GitHub", "owner/repo", "", `{"repository":"owner/repo","issue":42,"run_id":91}`, nil},
+		{"GitHub auto-merge", "owner/repo", "", `{"repository":"owner/repo","issue":42,"run_id":91,"auto_merge":true}`, []string{"--auto-merge"}},
 		{"GitLab", "", "7", `{"project_id":7,"issue":42,"run_id":91}`, nil},
+		{"GitLab auto-merge", "", "9", `{"project_id":7,"issue":42,"run_id":91,"auto_merge":true}`, []string{"--project-id", "7", "--auto-merge"}},
 		{"GitLab dispatch project", "", "9", `{"project_id":7,"issue":42,"run_id":91}`, []string{"--project-id", "7"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

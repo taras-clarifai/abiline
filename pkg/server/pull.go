@@ -25,6 +25,7 @@ var (
 	errNoPushAccess    = reject(errHeadNotWritable, "missing repository push permission")
 	errDefaultBranch   = reject(errHeadNotWritable, "pull request branch is the default branch")
 	errProtectedBranch = reject(errHeadNotWritable, "pull request branch is protected")
+	errAutoMergeActive = reject(errHeadNotWritable, "Disable auto-merge or remove the PR or MR from the merge queue before publishing")
 )
 
 func taskForTarget(ctx context.Context, q *db.Queries, t common.Target) (db.Task, error) {

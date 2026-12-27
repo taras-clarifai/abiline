@@ -797,6 +797,8 @@ func TestIntegrationExistingPRPublicationHead(t *testing.T) {
 	published := strings.Repeat("a", 40)
 	service, _, _ := newIssueFixture(t, nil, func(w http.ResponseWriter, r *http.Request) bool {
 		switch r.URL.Path {
+		case "/graphql":
+			githubQueueStatus(w, "topic", published, false)
 		case "/repos/owner/backend":
 			fmt.Fprint(w, `{"full_name":"owner/backend","default_branch":"main","permissions":{"push":true}}`)
 		case "/repos/owner/backend/branches/topic":
@@ -814,6 +816,7 @@ func TestIntegrationExistingPRPublicationHead(t *testing.T) {
 	}
 	pull := &pullRequest{
 		number:   12,
+		nodeID:   "pr12",
 		state:    "open",
 		branch:   task.Branch,
 		base:     task.BaseBranch,

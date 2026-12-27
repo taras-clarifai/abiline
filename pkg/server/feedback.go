@@ -317,6 +317,9 @@ func (s *Service) resultText(execution db.ListPendingCommentsRow) (string, error
 	}
 	if execution.PullNumber.Valid {
 		text += "\n\n" + s.pullLink(execution.SourceRepository, execution.PullNumber.Int64)
+		if execution.AutoMerge && execution.Status == "succeeded" {
+			text += "\n\nRequested auto-merge. Check the link above for the current status."
+		}
 	}
 	return strings.ToValidUTF8(text, string(utf8.RuneError)), nil
 }

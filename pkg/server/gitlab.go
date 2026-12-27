@@ -411,16 +411,18 @@ func gitLabPull(project *gitlab.Project, mr *gitlab.BasicMergeRequest) (*pullReq
 		return nil, reject(errConflict, "fork merge requests are unsupported")
 	}
 	return &pullRequest{
-		title:    mr.Title,
-		body:     mr.Description,
-		number:   int(mr.IID),
-		state:    gitLabState(mr.State),
-		branch:   mr.SourceBranch,
-		base:     mr.TargetBranch,
-		sha:      mr.SHA,
-		draft:    mr.Draft,
-		headRepo: project.PathWithNamespace,
-		baseRepo: project.PathWithNamespace,
+		title:     mr.Title,
+		body:      mr.Description,
+		number:    int(mr.IID),
+		state:     gitLabState(mr.State),
+		branch:    mr.SourceBranch,
+		base:      mr.TargetBranch,
+		sha:       mr.SHA,
+		draft:     mr.Draft,
+		autoMerge: mr.MergeWhenPipelineSucceeds,
+		merged:    mr.State == "merged",
+		headRepo:  project.PathWithNamespace,
+		baseRepo:  project.PathWithNamespace,
 	}, nil
 }
 
@@ -472,13 +474,16 @@ func (g *gitLabHost) findPull(ctx context.Context, task db.Task) (*pullRequest, 
 	return matched, nil
 }
 
-func (g *gitLabHost) createDraft(ctx context.Context, task db.Task, title, body string) (*pullRequest, error) {
+func (g *gitLabHost) createPull(ctx context.Context, task db.Task, title, body string, draft bool) (*pullRequest, error) {
 	project, err := g.repository(ctx, task.SourceRepository)
 	if err != nil {
 		return nil, err
 	}
+	if draft {
+		title = "Draft: " + title
+	}
 	mr, err := gitLabResult(g.client.MergeRequests.CreateMergeRequest(project.ID, &gitlab.CreateMergeRequestOptions{
-		Title:        new("Draft: " + title),
+		Title:        &title,
 		Description:  &body,
 		SourceBranch: &task.Branch,
 		TargetBranch: &task.BaseBranch,
@@ -487,10 +492,43 @@ func (g *gitLabHost) createDraft(ctx context.Context, task db.Task, title, body 
 	case nil:
 		return gitLabPull(project, &mr.BasicMergeRequest)
 	case gitLabStatus(400), gitLabStatus(409), gitLabStatus(422):
-		return nil, errDraftRejected
+		return nil, errPullRejected
 	default:
 		return nil, err
 	}
+}
+
+func (*gitLabHost) autoMergeActive(_ context.Context, pull *pullRequest) (bool, error) {
+	return pull.autoMerge, nil
+}
+
+func (g *gitLabHost) enableAutoMerge(ctx context.Context, pull *pullRequest, authorize func() error) (bool, error) {
+	project, err := g.verifiedProject(ctx, pull.baseRepo)
+	if err != nil {
+		return false, err
+	}
+	if err := authorize(); err != nil {
+		return false, err
+	}
+	mr, err := gitLabResult(g.client.MergeRequests.AcceptMergeRequest(project.ID, int64(pull.number), &gitlab.AcceptMergeRequestOptions{
+		AutoMerge: new(true),
+		SHA:       &pull.sha,
+	}, gitlab.WithContext(ctx)))
+	if err == gitLabStatus(http.StatusMethodNotAllowed) || err == gitLabStatus(http.StatusTooManyRequests) {
+		// GitLab may still be preparing the MR and its pipeline.
+		return false, errAutoMergeRetry
+	}
+	if err != nil {
+		return false, err
+	}
+	updated, err := gitLabPull(project, &mr.BasicMergeRequest)
+	if err != nil || updated.number != pull.number || updated.branch != pull.branch || updated.base != pull.base || updated.sha != pull.sha {
+		return false, errAutoMergeTarget
+	}
+	if !updated.autoMergeConfirmed() {
+		return false, errConflict
+	}
+	return updated.merged, nil
 }
 
 func (g *gitLabHost) pullLink(repo string, number int64) string {

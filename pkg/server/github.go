@@ -117,16 +117,19 @@ func fromGitHub(p *github.PullRequest) *pullRequest {
 		return nil
 	}
 	return &pullRequest{
-		number:   p.GetNumber(),
-		title:    p.GetTitle(),
-		body:     p.GetBody(),
-		state:    p.GetState(),
-		draft:    p.GetDraft(),
-		branch:   p.GetHead().GetRef(),
-		base:     p.GetBase().GetRef(),
-		sha:      p.GetHead().GetSHA(),
-		headRepo: p.GetHead().GetRepo().GetFullName(),
-		baseRepo: p.GetBase().GetRepo().GetFullName(),
+		number:    p.GetNumber(),
+		nodeID:    p.GetNodeID(),
+		title:     p.GetTitle(),
+		body:      p.GetBody(),
+		state:     p.GetState(),
+		draft:     p.GetDraft(),
+		autoMerge: p.AutoMerge != nil,
+		merged:    p.GetMerged() || p.MergedAt != nil,
+		branch:    p.GetHead().GetRef(),
+		base:      p.GetBase().GetRef(),
+		sha:       p.GetHead().GetSHA(),
+		headRepo:  p.GetHead().GetRepo().GetFullName(),
+		baseRepo:  p.GetBase().GetRepo().GetFullName(),
 	}
 }
 
@@ -343,20 +346,156 @@ func (s *githubHost) verifyWritableHead(ctx context.Context, repository, ref, ex
 	return nil
 }
 
-func (s *githubHost) createDraft(ctx context.Context, task db.Task, title, body string) (*pullRequest, error) {
+func (s *githubHost) createPull(ctx context.Context, task db.Task, title, body string, draft bool) (*pullRequest, error) {
 	owner, repo, _ := strings.Cut(task.SourceRepository, "/")
 	pull, _, err := s.github.PullRequests.Create(ctx, owner, repo, github.CreatePullRequest{
 		Title: github.Ptr(title),
 		Body:  github.Ptr(body),
 		Base:  task.BaseBranch,
 		Head:  task.Branch,
-		Draft: github.Ptr(true),
+		Draft: github.Ptr(draft),
 	})
 	response, ok := errors.AsType[*github.ErrorResponse](err)
 	if !ok || response.Response == nil || response.Response.StatusCode != http.StatusUnprocessableEntity {
 		return fromGitHub(pull), err
 	}
-	return nil, errDraftRejected
+	return nil, errPullRejected
+}
+
+const githubAutoMergeFields = `id baseRefName headRefName headRefOid merged isInMergeQueue autoMergeRequest { enabledAt }`
+
+type githubAutoMergeStatus struct {
+	ID, BaseRefName, HeadRefName, HeadRefOid string
+	Merged                                   bool
+	IsInMergeQueue                           *bool
+	AutoMergeRequest                         *struct{}
+}
+
+func (pr githubAutoMergeStatus) matches(pull *pullRequest) bool {
+	return pr.ID == pull.nodeID && pr.BaseRefName == pull.base && pr.HeadRefName == pull.branch && pr.HeadRefOid == pull.sha
+}
+
+func (pr githubAutoMergeStatus) active() bool {
+	return pr.AutoMergeRequest != nil || pr.IsInMergeQueue != nil && *pr.IsInMergeQueue
+}
+
+func (s *githubHost) autoMergeActive(ctx context.Context, pull *pullRequest) (bool, error) {
+	if pull.autoMerge || pull.draft {
+		return pull.autoMerge, nil
+	}
+	if pull.nodeID == "" {
+		return false, errGitHub
+	}
+	// REST's auto_merge field does not describe membership in a merge queue.
+	ctx = context.WithValue(ctx, githubReplayablePost{}, true)
+	req, err := s.github.NewRequest(ctx, http.MethodPost, "graphql", map[string]any{
+		"query":     `query($id: ID!) { node(id: $id) { ... on PullRequest { ` + githubAutoMergeFields + ` } } }`,
+		"variables": map[string]string{"id": pull.nodeID},
+	})
+	if err != nil {
+		return false, errGitHub
+	}
+	var result struct {
+		Errors []any
+		Data   struct{ Node githubAutoMergeStatus }
+	}
+	if _, err := s.github.Do(req, &result); err != nil {
+		return false, err
+	}
+	pr := result.Data.Node
+	if len(result.Errors) != 0 || !pr.matches(pull) || pr.IsInMergeQueue == nil {
+		return false, errGitHub
+	}
+	if pr.Merged {
+		return false, errPublicationPending
+	}
+	return pr.active(), nil
+}
+
+func (s *githubHost) autoMergeMethod(ctx context.Context, repository string) (string, error) {
+	owner, name, _ := strings.Cut(repository, "/")
+	repo, response, err := s.github.Repositories.Get(ctx, owner, name)
+	if err != nil {
+		return "", s.githubValidationError(ctx, "get merge methods", response, err)
+	}
+	if !strings.EqualFold(repo.GetFullName(), repository) {
+		return "", errGitHubPermanent
+	}
+	if repo.GetAllowSquashMerge() {
+		return "SQUASH", nil
+	}
+	if !repo.GetAllowMergeCommit() && repo.GetAllowRebaseMerge() {
+		return "REBASE", nil
+	}
+	return "MERGE", nil
+}
+
+func (s *githubHost) enableAutoMerge(ctx context.Context, pull *pullRequest, authorize func() error) (bool, error) {
+	if pull.nodeID == "" {
+		return false, errGitHubPermanent
+	}
+	method, err := s.autoMergeMethod(ctx, pull.baseRepo)
+	if err != nil {
+		return false, err
+	}
+	req, err := s.github.NewRequest(ctx, http.MethodPost, "graphql", map[string]any{
+		"query": `mutation($input: EnablePullRequestAutoMergeInput!) {
+			enablePullRequestAutoMerge(input: $input) {
+				pullRequest { ` + githubAutoMergeFields + ` }
+			}
+		}`,
+		"variables": map[string]any{"input": map[string]string{
+			"pullRequestId":   pull.nodeID,
+			"expectedHeadOid": pull.sha,
+			"mergeMethod":     method,
+		}},
+	})
+	if err != nil {
+		return false, errGitHub
+	}
+	var result githubAutoMergeResponse
+	if err := authorize(); err != nil {
+		return false, err
+	}
+	if response, err := s.github.Do(req, &result); err != nil {
+		if response != nil && (response.StatusCode == http.StatusTooManyRequests ||
+			response.StatusCode == http.StatusUnauthorized && s.installation != nil) {
+			return false, errAutoMergeRetry
+		}
+		return false, err
+	}
+	return result.outcome(pull)
+}
+
+type githubAutoMergeResponse struct {
+	Errors []struct{ Type string }
+	Data   struct {
+		EnablePullRequestAutoMerge struct {
+			PullRequest githubAutoMergeStatus
+		}
+	}
+}
+
+func (result *githubAutoMergeResponse) outcome(pull *pullRequest) (merged bool, err error) {
+	pr := result.Data.EnablePullRequestAutoMerge.PullRequest
+	if len(result.Errors) == 1 && pr.ID == "" {
+		switch result.Errors[0].Type {
+		case "RATE_LIMITED":
+			return false, errAutoMergeRetry
+		case "FORBIDDEN", "UNPROCESSABLE", "NOT_FOUND":
+			return false, errGitHubPermanent
+		}
+	}
+	if len(result.Errors) != 0 {
+		return false, errGitHub
+	}
+	if !pr.matches(pull) {
+		return false, errAutoMergeTarget
+	}
+	if !pr.Merged && !pr.active() {
+		return false, errConflict
+	}
+	return pr.Merged, nil
 }
 
 func (s *githubHost) findPull(ctx context.Context, task db.Task) (*pullRequest, error) {

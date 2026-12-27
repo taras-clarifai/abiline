@@ -1240,9 +1240,15 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 				Query     string
 				Variables struct{ ID string }
 			}
-			if err := json.NewDecoder(r.Body).Decode(&reaction); err != nil ||
-				reaction.Variables.ID != "review-node" || !strings.Contains(reaction.Query, "EYES") {
-				t.Errorf("review reaction: %+v %v", reaction, err)
+			if err := json.NewDecoder(r.Body).Decode(&reaction); err != nil {
+				t.Error(err)
+			}
+			if reaction.Variables.ID == "pr12" && strings.Contains(reaction.Query, "isInMergeQueue") {
+				githubQueueStatus(w, "topic", sha, false)
+				return true
+			}
+			if reaction.Variables.ID != "review-node" || !strings.Contains(reaction.Query, "EYES") {
+				t.Errorf("review reaction: %+v", reaction)
 			}
 			reactions.Add(1)
 			fmt.Fprint(w, `{"data":{"addReaction":{"reaction":{"id":"reaction-node"}}}}`)
@@ -1268,7 +1274,7 @@ func TestIntegrationReservePullRequest(t *testing.T) {
 			if fork {
 				source, number = "contributor/backend", 13
 			}
-			fmt.Fprintf(w, `{"number":%d,"state":"open","head":{"ref":"topic","sha":%q,"repo":{"full_name":%q}},
+			fmt.Fprintf(w, `{"number":%d,"node_id":"pr12","state":"open","head":{"ref":"topic","sha":%q,"repo":{"full_name":%q}},
 				"base":{"ref":"main","repo":{"full_name":"owner/backend"}}}`, number, sha, source)
 		case "/repos/owner/backend":
 			fmt.Fprint(w, `{"full_name":"owner/backend","default_branch":"main","permissions":{"push":true}}`)

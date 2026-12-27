@@ -32,6 +32,42 @@ func githubRetryFixture(t *testing.T, cfg *Config, transport githubTestTransport
 	return host
 }
 
+func TestGitHubAutoMergeStatus(t *testing.T) {
+	for _, tt := range []struct {
+		name, nodeID, base, head, status string
+		active, invalid                  bool
+	}{
+		{"inactive", "pr12", "main", "head", `"isInMergeQueue":false`, false, false},
+		{"queued", "pr12", "main", "head", `"isInMergeQueue":true`, true, false},
+		{"enabled", "pr12", "main", "head", `"isInMergeQueue":false,"autoMergeRequest":{}`, true, false},
+		{"missing node ID", "", "main", "head", `"isInMergeQueue":false`, false, true},
+		{"missing status", "pr12", "main", "head", `"autoMergeRequest":null`, false, true},
+		{"changed base", "pr12", "release", "head", `"isInMergeQueue":false`, false, true},
+		{"changed head", "pr12", "main", "other", `"isInMergeQueue":true`, false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			host := githubRetryFixture(t, &Config{}, func(req *http.Request) (*http.Response, error) {
+				defer req.Body.Close()
+				rec := httptest.NewRecorder()
+				fmt.Fprintf(rec, `{"data":{"node":{"id":"pr12","baseRefName":%q,"headRefName":"topic","headRefOid":%q,%s}}}`,
+					tt.base, tt.head, tt.status)
+				res := rec.Result()
+				res.Request = req
+				return res, nil
+			})
+			active, err := host.autoMergeActive(t.Context(), &pullRequest{
+				nodeID: tt.nodeID,
+				base:   "main",
+				branch: "topic",
+				sha:    "head",
+			})
+			if (err != nil) != tt.invalid || active != tt.active {
+				t.Fatalf("auto-merge active: %v, error: %v", active, err)
+			}
+		})
+	}
+}
+
 func TestGitHubPullRetryClassification(t *testing.T) {
 	for _, tt := range []struct {
 		status            int

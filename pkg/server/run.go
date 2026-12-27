@@ -86,6 +86,9 @@ func (s *Service) runIssue(ctx context.Context, run common.RunRequest) (common.E
 	// A CI job retry refers to the accepted request even if the description has changed.
 	prior, err := s.store.GetExecutionByEvent(ctx, eventKey(target, event))
 	if err == nil {
+		if prior.AutoMerge != run.AutoMerge {
+			return empty, reject(errConflict, "this CI run was already accepted with a different auto-merge setting")
+		}
 		return queuedReceipt(prior.TaskID, prior.ID), nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -106,6 +109,9 @@ func (s *Service) runIssue(ctx context.Context, run common.RunRequest) (common.E
 	if err := s.authorizeIssueDescription(ctx, issue); err != nil {
 		return empty, err
 	}
+	if run.AutoMerge && hasUnlinkedBranch(task) {
+		return empty, reject(errConflict, "a previous run pushed a branch without a linked PR or MR; review that work before using auto-merge")
+	}
 	message, directives, _ := mention.ParseIssueBody(issue.body, s.cfg.ControlBot)
 	keepOpen, err := directives.KeepOpen()
 	if err != nil || !keepOpen || message == "" {
@@ -118,7 +124,7 @@ func (s *Service) runIssue(ctx context.Context, run common.RunRequest) (common.E
 		Target:  target,
 		Event:   event,
 		Message: message,
-	}, directives)
+	}, directives, run.AutoMerge)
 }
 
 // Existing tasks keep their settings. Only a new task needs a reservation.
@@ -152,9 +158,11 @@ func (s *Service) runReservation(ctx context.Context, task db.Task, request comm
 	return s.reservationParams(reservation, nil, true)
 }
 
-func (s *Service) queueIssueRun(ctx context.Context, task db.Task, request common.SubmitRequest, directives mention.Directives) (common.ExecutionReceipt, error) {
+func (s *Service) queueIssueRun(ctx context.Context, task db.Task, request common.SubmitRequest, directives mention.Directives, autoMerge bool) (common.ExecutionReceipt, error) {
 	var empty common.ExecutionReceipt
-	var verified verifiedControl
+	verified := verifiedControl{
+		autoMerge: autoMerge,
+	}
 	if err := verified.applyExecutionDirectives(directives); err != nil {
 		return empty, err
 	}
