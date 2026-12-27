@@ -3,10 +3,12 @@ package runner
 import (
 	"context"
 	"errors"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 var (
@@ -86,8 +88,37 @@ func (w Workspace) stageSubmodules(ctx context.Context, pat, head string, update
 	if err := w.fetchPins(ctx, pat, head, update); err != nil {
 		return err
 	}
-	update.pins, err = w.changedPins(ctx, update.stage)
+	update.pins, err = w.changedPins(ctx, update.stage, false)
 	return err
+}
+
+// InitializeSubmodules populates a clean, previously non-recursive checkout without authenticating workspace Git.
+func (w Workspace) InitializeSubmodules(ctx context.Context, pat string) (result error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	w.Submodules = true
+	var update submoduleUpdate
+	defer func() { result = update.cleanup(result) }()
+	if err := w.fetchPins(ctx, pat, w.Expected, &update); err != nil {
+		return err
+	}
+	update.pins, result = w.changedPins(ctx, update.stage, true)
+	if result != nil {
+		return result
+	}
+	if err := w.requireCleanCheckout(ctx); err != nil {
+		return err
+	}
+	if err := w.installSubmodules(ctx, update); err != nil {
+		return err
+	}
+	if err := w.verifySubmodules(ctx); err != nil {
+		return err
+	}
+	if err := w.importSubmoduleBranches(ctx, update.stage); err != nil {
+		return err
+	}
+	return w.cacheSubmoduleRefs(update.stage)
 }
 
 func (w Workspace) verifyOutgoingPins(ctx context.Context, pat, base, head string) (result error) {
@@ -160,7 +191,7 @@ func controllerPins(ctx context.Context, stage string) ([]submodulePin, error) {
 	return parsePins(incoming)
 }
 
-func (w Workspace) changedPins(ctx context.Context, stage string) ([]submodulePin, error) {
+func (w Workspace) changedPins(ctx context.Context, stage string, initializing bool) ([]submodulePin, error) {
 	local, err := w.localGit(ctx, listPins...)
 	if err != nil {
 		return nil, err
@@ -182,8 +213,8 @@ func (w Workspace) changedPins(ctx context.Context, stage string) ([]submodulePi
 		previous := old[pin.path]
 		delete(old, pin.path)
 		if previous == "" {
-			if _, err := os.Lstat(filepath.Join(w.Path, pin.path)); !errors.Is(err, os.ErrNotExist) {
-				return nil, errors.Join(ErrUnpublishedWorkspace, err)
+			if err := w.checkSubmoduleDestination(pin.path, initializing); err != nil {
+				return nil, err
 			}
 		}
 		if previous != pin.sha {
@@ -195,6 +226,26 @@ func (w Workspace) changedPins(ctx context.Context, stage string) ([]submodulePi
 		return nil, ErrSubmoduleRemoval
 	}
 	return changed, nil
+}
+
+func (w Workspace) checkSubmoduleDestination(path string, initializing bool) error {
+	info, err := os.Lstat(filepath.Join(w.Path, path))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	// Only a previously non-recursive checkout may already have empty gitlink directories.
+	if err != nil || !initializing || !info.IsDir() {
+		return errors.Join(ErrUnpublishedWorkspace, err)
+	}
+	dir, err := os.OpenInRoot(w.Path, path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if _, err := dir.Readdirnames(1); !errors.Is(err, io.EOF) {
+		return errors.Join(ErrUnpublishedWorkspace, err)
+	}
+	return nil
 }
 
 func (w Workspace) installSubmodules(ctx context.Context, update submoduleUpdate) error {

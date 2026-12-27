@@ -47,6 +47,9 @@ FROM tasks WHERE source_repository = ? AND pull_number = ?;
 -- name: EnableKeepOpen :exec
 UPDATE tasks SET keep_open = 1 WHERE id = ? AND origin_type = 'issue';
 
+-- name: EnableSubmodules :exec
+UPDATE tasks SET submodules = 1 WHERE id = ? AND origin_type = 'issue';
+
 -- Remember the closure while queued work drains. Replacing the linked branch clears the marker.
 -- name: MarkLinkedPullClosed :exec
 UPDATE tasks SET finalization_reason = 'pr_closed'

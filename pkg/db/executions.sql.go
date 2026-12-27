@@ -200,8 +200,8 @@ func (q *Queries) CountQueuedExecutions(ctx context.Context) (int64, error) {
 const enqueueExecution = `-- name: EnqueueExecution :exec
 INSERT INTO executions (
     id, task_id, target_repository, target_type, target_number, event_type,
-    event_id, reviewed_sha, receipt, message, context, restart_repository, restart_base_branch, merge_base, auto_merge
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    event_id, reviewed_sha, receipt, message, context, restart_repository, restart_base_branch, merge_base, auto_merge, enable_submodules
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type EnqueueExecutionParams struct {
@@ -220,6 +220,7 @@ type EnqueueExecutionParams struct {
 	RestartBaseBranch string
 	MergeBase         bool
 	AutoMerge         bool
+	EnableSubmodules  bool
 }
 
 func (q *Queries) EnqueueExecution(ctx context.Context, arg EnqueueExecutionParams) error {
@@ -239,6 +240,7 @@ func (q *Queries) EnqueueExecution(ctx context.Context, arg EnqueueExecutionPara
 		arg.RestartBaseBranch,
 		arg.MergeBase,
 		arg.AutoMerge,
+		arg.EnableSubmodules,
 	)
 	return err
 }
@@ -330,7 +332,7 @@ func (q *Queries) GetExecutionByEvent(ctx context.Context, arg GetExecutionByEve
 
 const getExecutionByID = `-- name: GetExecutionByID :one
 SELECT e.id, e.task_id, e.target_repository, e.target_type, e.target_number, e.event_type, e.event_id,
-       e.reviewed_sha, e.message, e.context, e.status, e.candidate_sha, e.merge_base,
+       e.reviewed_sha, e.message, e.context, e.status, e.candidate_sha, e.merge_base, e.enable_submodules,
        t.origin_repository, t.origin_type, t.origin_number, t.source_repository, t.pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id WHERE e.id = ?
 `
@@ -349,6 +351,7 @@ type GetExecutionByIDRow struct {
 	Status           string
 	CandidateSha     string
 	MergeBase        bool
+	EnableSubmodules bool
 	OriginRepository string
 	OriginType       string
 	OriginNumber     int64
@@ -373,6 +376,7 @@ func (q *Queries) GetExecutionByID(ctx context.Context, id string) (GetExecution
 		&i.Status,
 		&i.CandidateSha,
 		&i.MergeBase,
+		&i.EnableSubmodules,
 		&i.OriginRepository,
 		&i.OriginType,
 		&i.OriginNumber,

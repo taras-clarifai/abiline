@@ -100,6 +100,28 @@ func TestIntegrationGitHubAppSubmoduleRefresh(t *testing.T) {
 	setAgentScript(t, s, isolated+`
 		git -c protocol.allow=never submodule update --remote --no-fetch --checkout >&2
 		git -c protocol.allow=never submodule foreach 'git submodule update --recursive --no-fetch --checkout' >&2`)
+	t.Run("enable on existing checkout", func(t *testing.T) {
+		existing := space
+		existing.Repository, existing.Path = space.Repository+"-existing", space.Path+"-existing"
+		existing.Submodules = false
+		if _, err := existing.Create(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		fixtureGit(t, existing.Path, "config", "submodule.api.url", "/missing")
+		if err := existing.InitializeSubmodules(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		existing.Submodules = true
+		if changed, err := existing.HasChanges(ctx); err != nil || changed {
+			t.Fatalf("initialization moved a pin: %v %v", changed, err)
+		}
+		if _, err := existing.RunOpenCode(ctx, s.cfg.Agent.OpenCodeCommand, "", "session", "Update pins", nil); err != nil {
+			t.Fatal(err)
+		}
+		if gitCommit(t, filepath.Join(existing.Path, "api"), "HEAD") != gitCommit(t, api, "main") {
+			t.Fatal("offline update missed the new branch tip")
+		}
+	})
 	if _, err := space.RunOpenCode(ctx, s.cfg.Agent.OpenCodeCommand, "", "session", "Update pins", nil); err != nil {
 		t.Fatal(err)
 	}

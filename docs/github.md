@@ -71,7 +71,7 @@ Under **Settings > Secrets and variables > Actions > Variables**, set these **re
 | `ABI_SERVER_URL` | Defaults to `http://127.0.0.1:8765`. For a [local socket](server-installation.md#unix-socket), use `unix:///run/abiline/abiline.sock`. For a remote server, use an HTTPS proxy or a tunnel to loopback. |
 | `ABI_SOURCE_REPOSITORY` | Default `owner/repo` for new issue tasks. Omit to use the issue repository. |
 | `ABI_BASE_BRANCH` | Base branch for new issue tasks. Omit to use the code repository's default branch. |
-| `ABI_SUBMODULES` | Set to `true` on new tasks to [check out submodules and refresh their branches](#use-git-submodules) on every run. |
+| `ABI_SUBMODULES` | Set to `true` to [enable submodules](#use-git-submodules) on new tasks or existing recurring issues. |
 | `ABI_TASK_TAG` | Default [task tag](server-installation.md#task-tags) for new tasks, e.g. `postgres`. |
 
 Both username lists ignore case. Leave `ABI_BOT_LOGIN` unset. The server recognizes Abiline's own replies by stored comment IDs and invisible HTML markers. Closures require neither a mention nor an allowed author.
@@ -143,7 +143,9 @@ The result goes to the issue and the draft PR goes to `my-org/backend`. Put `AGE
 
 ## Use Git submodules
 
-Set `ABI_SUBMODULES=true` before starting the task. Existing tasks keep their original setting even after cleanup. If you installed an older [scheduled workflow](workflows/standalone/scheduled.yml), add `ABI_SUBMODULES: ${{ vars.ABI_SUBMODULES }}` to the step's `env`.
+Set `ABI_SUBMODULES=true`. In the [scheduled workflow](workflows/standalone/scheduled.yml), include `ABI_SUBMODULES: ${{ vars.ABI_SUBMODULES }}` in the `abi-cli run` step's `env`.
+
+For an existing recurring issue, start a new workflow run. Abiline initializes submodules in the clean workspace and saves the setting on the same task. Retrying an accepted CI run returns its original receipt. Omitting the variable or setting it to `false` later leaves submodules enabled, even after cleanup.
 
 Include the task repository and its private submodules in the same Abiline App installation. If using a PAT, grant it read access to the submodules. Use HTTPS, `git@github.com:` or relative URLs. For a sibling repository, run `git submodule add ../api.git api` in the task repository and commit `.gitmodules` and the pointer.
 

@@ -234,8 +234,25 @@ func (s *Service) prepareExecution(ctx context.Context, execution db.GetExecutio
 	if err := s.verifyExecutionReview(ctx, execution, head); err != nil {
 		return state, task, err
 	}
-	err = s.syncWorkspace(ctx, &task, head, &state, canRepairBranch(task, execution.EventType, execution.MergeBase))
-	if err == nil && scheduled && !state.Created {
+	if err := s.syncWorkspace(ctx, &task, head, &state, canRepairBranch(task, execution.EventType, execution.MergeBase)); err != nil {
+		return state, task, err
+	}
+	if execution.EnableSubmodules {
+		if err := s.workspace(task).InitializeSubmodules(ctx, s.cfg.GitToken); err != nil {
+			if errors.Is(err, runner.ErrUnpublishedWorkspace) {
+				return state, task, errRunUnpublished
+			}
+			s.logError(ctx, "submodule initialization failed", err)
+			return state, task, safePhaseError(err, runner.ErrSubmodules)
+		}
+		if err := s.store.EnableSubmodules(ctx, task.ID); err != nil {
+			s.logError(ctx, "cannot enable submodules", err)
+			return state, task, errExecutionState
+		}
+		task.Submodules = true
+		state.SubmoduleRefsAt = task.ExpectedSha
+	}
+	if scheduled && !state.Created {
 		err = s.startSession(ctx, s.store.Queries, &task)
 	}
 	return state, task, err
@@ -339,8 +356,8 @@ type agentSession struct {
 
 func (s *Service) runAgent(ctx context.Context, session agentSession, state *runner.WorkspaceState, outcome *agentOutcome) error {
 	task, space, env := session.task, session.space, session.env
-	// A fresh recursive clone already fetched the branches unless we synchronized a different commit.
-	if !state.Created || state.Baseline != space.Expected {
+	// A recursive checkout already fetched the branches unless the parent advanced.
+	if state.SubmoduleRefsAt != space.Expected {
 		if err := space.RefreshSubmoduleRefs(ctx, s.cfg.GitToken); err != nil {
 			s.logError(ctx, "submodule branch refresh failed", err)
 			return safePhaseError(err, errSubmoduleRefresh)
@@ -827,8 +844,9 @@ func (s *Service) createWorkspace(ctx context.Context, task db.Task) (runner.Wor
 		return s.startSession(ctx, q, &task)
 	})
 	return runner.WorkspaceState{
-		Created:  true,
-		Baseline: sha,
+		Created:         true,
+		Baseline:        sha,
+		SubmoduleRefsAt: sha,
 	}, task, err
 }
 

@@ -26,6 +26,10 @@ func (w Workspace) RefreshSubmoduleRefs(ctx context.Context, pat string) error {
 	if err := w.fetchSubmoduleRefs(ctx, cache, pat); err != nil {
 		return err
 	}
+	return w.importSubmoduleBranches(ctx, cache)
+}
+
+func (w Workspace) importSubmoduleBranches(ctx context.Context, cache string) error {
 	pins, err := controllerPins(ctx, cache)
 	if err != nil {
 		return err

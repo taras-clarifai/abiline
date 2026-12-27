@@ -148,6 +148,15 @@ func (q *Queries) EnableKeepOpen(ctx context.Context, id string) error {
 	return err
 }
 
+const enableSubmodules = `-- name: EnableSubmodules :exec
+UPDATE tasks SET submodules = 1 WHERE id = ? AND origin_type = 'issue'
+`
+
+func (q *Queries) EnableSubmodules(ctx context.Context, id string) error {
+	_, err := q.db.ExecContext(ctx, enableSubmodules, id)
+	return err
+}
+
 const finalizeClosedPullIfIdle = `-- name: FinalizeClosedPullIfIdle :exec
 UPDATE tasks SET lifecycle = 'finalizing'
 WHERE tasks.id = ? AND lifecycle = 'open' AND keep_open AND finalization_reason = 'pr_closed'

@@ -13,8 +13,8 @@ SELECT count(*) FROM executions WHERE status IN ('preparing', 'running', 'publis
 -- name: EnqueueExecution :exec
 INSERT INTO executions (
     id, task_id, target_repository, target_type, target_number, event_type,
-    event_id, reviewed_sha, receipt, message, context, restart_repository, restart_base_branch, merge_base, auto_merge
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    event_id, reviewed_sha, receipt, message, context, restart_repository, restart_base_branch, merge_base, auto_merge, enable_submodules
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: GetLatestEncryptedMessage :one
 SELECT e.id, e.task_id, e.message, t.origin_repository, t.origin_type, t.origin_number,
@@ -106,7 +106,7 @@ RETURNING id, task_id, event_id, target_repository, target_type, target_number;
 
 -- name: GetExecutionByID :one
 SELECT e.id, e.task_id, e.target_repository, e.target_type, e.target_number, e.event_type, e.event_id,
-       e.reviewed_sha, e.message, e.context, e.status, e.candidate_sha, e.merge_base,
+       e.reviewed_sha, e.message, e.context, e.status, e.candidate_sha, e.merge_base, e.enable_submodules,
        t.origin_repository, t.origin_type, t.origin_number, t.source_repository, t.pull_number
 FROM executions AS e JOIN tasks AS t ON t.id = e.task_id WHERE e.id = ?;
 

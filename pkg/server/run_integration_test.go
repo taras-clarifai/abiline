@@ -148,6 +148,74 @@ func TestIntegrationRunIssueSubmodules(t *testing.T) {
 	}
 }
 
+func TestIntegrationRunEnablesSubmodules(t *testing.T) {
+	s := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+		return githubRecurringIssue(w, r, "Check dependencies\nabi-keep-open: true\nabi-repo: owner/backend")
+	})
+	source := buildSubmoduleSourceFixture(t)
+	s.remoteURL = func(string) string { return source }
+	run := func(id int, enable bool, want string) db.Task {
+		t.Helper()
+		body := fmt.Sprintf(`{"repository":"owner/tracker","issue":42,"run_id":%d,"submodules":%t}`, id, enable)
+		if r := post(s.routes(), "/tasks/run", "key", body); r.Code != http.StatusAccepted {
+			t.Fatalf("run: %d %s", r.Code, r.Body)
+		}
+		execution := executeNext(t, s, want)
+		task, err := s.store.GetTaskByID(t.Context(), execution.TaskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	setAgentScript(t, s, `test ! -e dep/.git
+		touch .git/reused
+		git config submodule.dep.url /missing`)
+	first := run(91, false, "succeeded")
+	if first.Submodules {
+		t.Fatal("expected a task with submodules disabled")
+	}
+	setAgentScript(t, s, `touch .git/ran`)
+	path := s.workspace(first).Path
+	checkBlocked := func(task db.Task) {
+		t.Helper()
+		if task.Submodules || task.SessionID != first.SessionID {
+			t.Fatal("activation changed the task before checkout succeeded")
+		}
+		for _, file := range []string{".git/ran", "dep/.git"} {
+			if _, err := os.Lstat(filepath.Join(path, file)); !os.IsNotExist(err) {
+				t.Fatalf("unexpected %s: %v", file, err)
+			}
+		}
+	}
+	// Local submodule URLs are forbidden until the test Git wrapper is installed.
+	checkBlocked(run(92, true, "failed"))
+	allowFixtureSubmodules(t)
+	for i, file := range []string{"unfinished", "dep/README"} {
+		blocker := filepath.Join(path, file)
+		if err := os.WriteFile(blocker, []byte("private"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		checkBlocked(run(93+i, true, "cancelled"))
+		if data, err := os.ReadFile(blocker); err != nil || string(data) != "private" {
+			t.Fatalf("local work lost: %q %v", data, err)
+		}
+		if err := os.Remove(blocker); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setAgentScript(t, s, `test -f .git/reused
+		test -f dep/dep/README
+		test -z "${GIT_CONFIG_COUNT+x}"
+		git -c protocol.allow=never submodule update --remote --no-fetch --checkout >&2
+		git -C dep/dep rev-parse --verify origin/HEAD >&2`)
+	for i, enable := range []bool{true, false} {
+		task := run(95+i, enable, "succeeded")
+		if !task.Submodules || task.ID != first.ID || task.ExpectedSha != first.ExpectedSha {
+			t.Fatalf("expected enabled submodules on the same task and commit: %s %t %s", task.ID, task.Submodules, task.ExpectedSha)
+		}
+	}
+}
+
 func TestIntegrationRunIssueRefreshesSubmoduleRefs(t *testing.T) {
 	s := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
 		return githubRecurringIssue(w, r, "Check dependencies\nabi-keep-open: true\nabi-repo: owner/backend")

@@ -55,12 +55,13 @@ func (w Workspace) PendingBaseUpdate(ctx context.Context, pat string) (string, e
 }
 
 type WorkspaceState struct {
-	Created        bool
-	Baseline       string
-	Incoming       string
-	LocalCommits   int
-	ChangedPaths   int
-	UntrackedPaths int
+	Created         bool
+	Baseline        string
+	SubmoduleRefsAt string
+	Incoming        string
+	LocalCommits    int
+	ChangedPaths    int
+	UntrackedPaths  int
 }
 
 func (state WorkspaceState) Unpublished() bool {

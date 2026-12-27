@@ -344,13 +344,14 @@ func (s *Service) restartInput(ctx context.Context, q *db.Queries, taskID string
 }
 
 type verifiedControl struct {
-	body          string
-	at            time.Time
-	reviewID      string
-	restartSource common.IssueSource
-	mergeBase     bool
-	autoMerge     bool
-	initial       bool
+	body             string
+	at               time.Time
+	reviewID         string
+	restartSource    common.IssueSource
+	mergeBase        bool
+	autoMerge        bool
+	enableSubmodules bool
+	initial          bool
 }
 
 func (v *verifiedControl) applyExecutionDirectives(directives mention.Directives) error {

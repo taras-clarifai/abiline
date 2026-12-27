@@ -69,6 +69,7 @@ type Execution struct {
 	MergeBase          bool
 	AutoMerge          bool
 	AutoMergeAttempted bool
+	EnableSubmodules   bool
 }
 
 type GeneratedComment struct {

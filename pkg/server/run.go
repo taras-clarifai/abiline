@@ -127,7 +127,7 @@ func (s *Service) runIssue(ctx context.Context, run common.RunRequest) (common.E
 	}, directives, run)
 }
 
-// Existing tasks keep their settings. Only a new task needs a reservation.
+// Only a new task needs a reservation.
 func (s *Service) runReservation(ctx context.Context, task db.Task, reservation common.InitRequest, directives mention.Directives) (db.ReserveTaskParams, error) {
 	var empty db.ReserveTaskParams
 	if s.cfg.GitLab != nil {
@@ -157,7 +157,8 @@ func (s *Service) runReservation(ctx context.Context, task db.Task, reservation 
 func (s *Service) queueIssueRun(ctx context.Context, task db.Task, request common.SubmitRequest, directives mention.Directives, run common.RunRequest) (common.ExecutionReceipt, error) {
 	var empty common.ExecutionReceipt
 	verified := verifiedControl{
-		autoMerge: run.AutoMerge,
+		autoMerge:        run.AutoMerge,
+		enableSubmodules: s.cfg.GitLab == nil && run.Submodules && task.ID != "" && !task.Submodules,
 	}
 	if err := verified.applyExecutionDirectives(directives); err != nil {
 		return empty, err
