@@ -61,27 +61,26 @@ func runIssue(ctx context.Context, args []string, log io.Writer) error {
 	}
 	request.Repository = os.Getenv("GITHUB_REPOSITORY")
 	runID := os.Getenv("GITHUB_RUN_ID")
+	var err error
 	if *project != "" {
-		id, err := strconv.ParseInt(*project, 10, 64)
-		if err != nil || id <= 0 || request.Repository != "" {
+		request.ProjectID, err = strconv.ParseInt(*project, 10, 64)
+		if err != nil || request.ProjectID <= 0 || request.Repository != "" {
 			return errUsage
 		}
-		request.ProjectID = id
 		runID = os.Getenv("CI_PIPELINE_ID")
-	} else if !common.ValidateGitHubRepository(request.Repository) {
-		return errUsage
 	} else {
-		var err error
+		if !common.ValidateGitHubRepository(request.Repository) {
+			return errUsage
+		}
 		request.Submodules, err = submodulesFromEnv()
 		if err != nil {
 			return err
 		}
 	}
-	id, err := strconv.ParseInt(runID, 10, 64)
-	if err != nil || id <= 0 {
+	request.RunID, err = strconv.ParseInt(runID, 10, 64)
+	if err != nil || request.RunID <= 0 {
 		return errUsage
 	}
-	request.RunID = id
 	client, err := newAPI(log)
 	if err != nil {
 		return err

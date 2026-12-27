@@ -148,6 +148,87 @@ func TestIntegrationRunIssueSubmodules(t *testing.T) {
 	}
 }
 
+func TestIntegrationRunIssueRefreshesSubmoduleRefs(t *testing.T) {
+	s := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+		return githubRecurringIssue(w, r, "Check dependencies\nabi-keep-open: true\nabi-repo: owner/backend")
+	})
+	allowFixtureSubmodules(t)
+	source, module := s.remoteURL(""), localRepository(t)
+	sibling, err := filepath.Rel(source, module)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, module, "branch", "release")
+	fixtureGit(t, source, "submodule", "add", "-b", "release", sibling, "dep")
+	fixtureGit(t, source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Pin release")
+	pin := gitCommit(t, module, "HEAD")
+	run := func(id int, want string) db.GetExecutionByIDRow {
+		t.Helper()
+		body := fmt.Sprintf(`{"repository":"owner/tracker","issue":42,"run_id":%d,"submodules":true}`, id)
+		if r := post(s.routes(), "/tasks/run", "key", body); r.Code != http.StatusAccepted {
+			t.Fatalf("run: %d %s", r.Code, r.Body)
+		}
+		return executeNext(t, s, want)
+	}
+	setAgentScript(t, s, `test "$(git -C dep rev-parse origin/release)" = "`+pin+`"
+		touch .git/reused`)
+	first := run(91, "succeeded")
+
+	fixtureGit(t, module, "checkout", "release")
+	fixtureGit(t, module, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "Advance release")
+	tip := gitCommit(t, module, "HEAD")
+	fixtureGit(t, module, "checkout", "main")
+	s.cfg.Hooks.BeforeRun = filepath.Join(t.TempDir(), "check-refs.sh")
+	hook := `set -eu
+		test -f .git/reused
+		test -z "${GIT_CONFIG_COUNT+x}"
+		test "$(git -C dep rev-parse origin/release)" = "` + tip + `"
+		test "$(git -C dep rev-parse origin/HEAD)" = "` + pin + `"
+		test "$(git -C dep rev-parse HEAD)" = "` + pin + `"
+		test -z "$(git status --porcelain)"`
+	if err := os.WriteFile(s.cfg.Hooks.BeforeRun, []byte(hook), 0600); err != nil {
+		t.Fatal(err)
+	}
+	setAgentScript(t, s, `test -z "${GIT_CONFIG_COUNT+x}"
+		git -c protocol.allow=never submodule update --remote --no-fetch --checkout >&2
+		test "$(git -C dep rev-parse HEAD)" = "`+tip+`"`)
+	next := run(92, "publishing")
+	if next.TaskID != first.TaskID || next.CandidateSha == "" {
+		t.Fatalf("expected a pointer update on the original task: %s %s", next.TaskID, next.CandidateSha)
+	}
+}
+
+func TestIntegrationSubmoduleFetchFailureBlocksFollowup(t *testing.T) {
+	s := workerFixture(t)
+	allowFixtureSubmodules(t)
+	module := localRepository(t)
+	source := s.remoteURL("")
+	fixtureGit(t, source, "submodule", "add", module, "dep")
+	fixtureGit(t, source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Pin dependency")
+	id := reserveSubmoduleIssueTask(t, s)
+	setAgentScript(t, s, "test -f dep/README")
+	executeNext(t, s, "succeeded")
+	queueFollowup(t, s, id, "101")
+	executeNext(t, s, "succeeded")
+
+	missing := filepath.Join(t.TempDir(), "unavailable")
+	if err := os.Rename(module, missing); err != nil {
+		t.Fatal(err)
+	}
+	queueFollowup(t, s, id, "103")
+	setAgentScript(t, s, "touch .git/ran")
+	failed := executeNext(t, s, "failed")
+	if reason := executionFailure(t, s, failed.ID); !strings.Contains(reason, "refresh submodule branches") {
+		t.Fatalf("unexpected failure: %s", reason)
+	}
+	if err := os.Rename(missing, module); err != nil {
+		t.Fatal(err)
+	}
+	queueFollowup(t, s, id, "104")
+	setAgentScript(t, s, `test ! -e .git/ran && test -z "$(git status --porcelain)"`)
+	executeNext(t, s, "succeeded")
+}
+
 func TestIntegrationRunPreservesUnpublishedWork(t *testing.T) {
 	s := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
 		return githubRecurringIssue(w, r, "Check links\nabi-keep-open: true\nabi-repo: owner/backend")

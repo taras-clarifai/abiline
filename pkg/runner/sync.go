@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -211,7 +212,7 @@ func (w Workspace) OfferHead(ctx context.Context, pat, head string) error {
 		return err
 	}
 	if w.Submodules {
-		changed, err := w.pinChanges(ctx, w.Expected, head, false)
+		changed, _, err := w.submoduleChanges(ctx, w.Expected, head, false)
 		if err != nil || changed {
 			return errors.Join(ErrSubmodules, err)
 		}
@@ -273,7 +274,10 @@ func (w Workspace) installHead(ctx context.Context, head string, update submodul
 		return err
 	}
 	w.Expected = head
-	return w.requireCleanCheckout(ctx)
+	if err := w.requireCleanCheckout(ctx); err != nil {
+		return err
+	}
+	return w.cacheSubmoduleRefs(update.stage)
 }
 
 // VerifySyncTarget fetches and checks the remote history in controller Git without touching the checkout.
@@ -320,12 +324,16 @@ func (w Workspace) importHead(ctx context.Context, source, destination, revision
 	if err != nil {
 		return err
 	}
+	export := controllerCommand(ctx, source, nil, "pack-objects", "--stdout", "--revs")
+	export.Stdin = strings.NewReader(revisions + "\n")
+	return transferPack(ctx, export, importer)
+}
+
+func transferPack(ctx context.Context, export, importer *exec.Cmd) error {
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		return err
 	}
-	export := controllerCommand(ctx, source, nil, "pack-objects", "--stdout", "--revs")
-	export.Stdin = strings.NewReader(revisions + "\n")
 	export.Stdout = writer
 	importer.Stdin = reader
 	done := make(chan error, 1)

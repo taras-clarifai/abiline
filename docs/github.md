@@ -71,7 +71,7 @@ Under **Settings > Secrets and variables > Actions > Variables**, set these **re
 | `ABI_SERVER_URL` | Defaults to `http://127.0.0.1:8765`. For a [local socket](server-installation.md#unix-socket), use `unix:///run/abiline/abiline.sock`. For a remote server, use an HTTPS proxy or a tunnel to loopback. |
 | `ABI_SOURCE_REPOSITORY` | Default `owner/repo` for new issue tasks. Omit to use the issue repository. |
 | `ABI_BASE_BRANCH` | Base branch for new issue tasks. Omit to use the code repository's default branch. |
-| `ABI_SUBMODULES` | Set to `true` to check out nested submodules on new tasks. |
+| `ABI_SUBMODULES` | Set to `true` on new tasks to [check out submodules and refresh their branches](#use-git-submodules) on every run. |
 | `ABI_TASK_TAG` | Default [task tag](server-installation.md#task-tags) for new tasks, e.g. `postgres`. |
 
 Both username lists ignore case. Leave `ABI_BOT_LOGIN` unset. The server recognizes Abiline's own replies by stored comment IDs and invisible HTML markers. Closures require neither a mention nor an allowed author.
@@ -143,9 +143,22 @@ The result goes to the issue and the draft PR goes to `my-org/backend`. Put `AGE
 
 ## Use Git submodules
 
-Set `ABI_SUBMODULES=true` before starting the task, including when the first request comes from [scheduled.yml](workflows/standalone/scheduled.yml). If you installed an older scheduled workflow, add `ABI_SUBMODULES: ${{ vars.ABI_SUBMODULES }}` to the step's `env`. Existing tasks keep their original setting even after cleanup. Use HTTPS or relative URLs. Abiline also accepts `git@github.com:` URLs. Grant the App installation or PAT read access to private submodules.
+Set `ABI_SUBMODULES=true` before starting the task. Existing tasks keep their original setting even after cleanup. If you installed an older [scheduled workflow](workflows/standalone/scheduled.yml), add `ABI_SUBMODULES: ${{ vars.ABI_SUBMODULES }}` to the step's `env`.
 
-Follow-ups pick up changed submodule commits. If a local file or directory blocks a new submodule, move it before retrying. Reconcile moved or removed populated submodules manually.
+Include the task repository and its private submodules in the same Abiline App installation. If using a PAT, grant it read access to the submodules. Use HTTPS, `git@github.com:` or relative URLs. For a sibling repository, run `git submodule add ../api.git api` in the task repository and commit `.gitmodules` and the pointer.
+
+Before each run, Abiline refreshes `origin/*` and `origin/HEAD` in every submodule, including nested ones. This works in reused workspaces without a hook or extra credentials. The refresh leaves checked-out commits and the index unchanged.
+
+To advance direct submodules to their configured branch or the remote default, ask OpenCode to run both commands from the task repository:
+
+```sh
+git submodule update --remote --no-fetch --checkout
+git submodule foreach 'git submodule update --recursive --no-fetch --checkout'
+```
+
+The second command checks out the nested pins recorded by each updated submodule. Both commands require the commits to be available locally. Abiline publishes the pointers only in the task repository.
+
+If a local file or directory blocks a new submodule, move it before retrying. Reconcile moved or removed populated submodules manually.
 
 ## Share a workflow across an organization
 

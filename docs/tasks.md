@@ -129,7 +129,9 @@ The directive applies only to this request. A plain `task-restart` repeats the i
 
 The merge stays on the remote branch even if OpenCode fails or you stop the run. Abiline publishes any new edits separately after a successful run. Merging requires a clean checkout. If a run leaves unpublished work, continue without `abi-merge: true` first.
 
-With submodules enabled, Abiline checks out updated pins before OpenCode runs. On any run, Abiline can commit a changed pin for an existing clean submodule. Publish the referenced commit in the submodule repository first. Abiline checks that it can fetch the pin before publishing the parent repository. Keep `.gitmodules` changes separate from pin updates. Abiline does not push changes inside submodules.
+With submodules enabled, Abiline checks out the pins recorded by the parent repository and refreshes submodule remote-tracking branches before each run. The refresh leaves the pins unchanged. Ask OpenCode to [advance direct submodules and check out their nested pins](github.md#use-git-submodules) when needed.
+
+On any run, Abiline can commit a changed pin for an existing clean submodule. Publish the referenced commit in the submodule repository first. Abiline checks that it can fetch the pin before publishing the parent repository. Keep `.gitmodules` changes separate from pin updates. Abiline does not push changes inside submodules.
 
 ### If the linked PR or MR is closed
 

@@ -339,6 +339,13 @@ type agentSession struct {
 
 func (s *Service) runAgent(ctx context.Context, session agentSession, state *runner.WorkspaceState, outcome *agentOutcome) error {
 	task, space, env := session.task, session.space, session.env
+	// A fresh recursive clone already fetched the branches unless we synchronized a different commit.
+	if !state.Created || state.Baseline != space.Expected {
+		if err := space.RefreshSubmoduleRefs(ctx, s.cfg.GitToken); err != nil {
+			s.logError(ctx, "submodule branch refresh failed", err)
+			return safePhaseError(err, errSubmoduleRefresh)
+		}
+	}
 	if err := s.hook(ctx, space, "before_run", s.cfg.Hooks.BeforeRun, env.hooks); err != nil {
 		return err
 	}
@@ -640,6 +647,7 @@ var (
 	errTaskData                 = errors.New("Encrypted task data could not be read.")
 	errExecutionState           = errors.New("Execution state could not be updated.")
 	errTagSetup                 = errors.New("Task tag setup failed.")
+	errSubmoduleRefresh         = errors.New("Could not refresh submodule branches. Check the submodule URLs and repository access.")
 	errMergeBase                = errors.New("Could not merge the base branch. Check the branch and repository access.")
 	errMergeUnpublished         = errors.New("The workspace has unpublished changes. Retry without `abi-merge: true` to finish and publish them before merging.")
 	errInitializationUnresolved = errors.New("Task initialization did not complete previously.")

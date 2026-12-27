@@ -17,14 +17,20 @@ var (
 	ErrPinConfig        = errors.New("Update existing submodule pins separately from changes to .gitmodules or new submodules.")
 )
 
-func (w Workspace) checkoutSubmodules(ctx context.Context, path, pat string) error {
+func (w Workspace) remoteSubmodules(ctx context.Context, path, pat string, args ...string) error {
 	base, err := url.Parse(w.GitBase)
 	if err != nil {
 		return err
 	}
-	_, err = w.remoteGit(ctx, path, pat, "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
-		"-c", "url."+w.GitBase+"/.insteadOf=git@"+base.Hostname()+":", "submodule", "update", "--init", "--recursive", "--checkout")
+	options := []string{"-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+		"-c", "url." + w.GitBase + "/.insteadOf=git@" + base.Hostname() + ":", "submodule"}
+	_, err = w.remoteGit(ctx, path, pat, append(options, args...)...)
 	return err
+}
+
+func (w Workspace) checkoutSubmodules(ctx context.Context, path, pat string, options ...string) error {
+	args := []string{"update", "--init", "--recursive", "--checkout", "--no-recommend-shallow"}
+	return w.remoteSubmodules(ctx, path, pat, append(args, options...)...)
 }
 
 type submoduleUpdate struct {
@@ -39,12 +45,14 @@ func (u submoduleUpdate) cleanup(err error) error {
 	return errors.Join(err, os.RemoveAll(u.stage))
 }
 
-func (w Workspace) pinChanges(ctx context.Context, base, head string, outgoing bool) (bool, error) {
+func (w Workspace) submoduleChanges(ctx context.Context, base, head string, outgoing bool) (pins, config bool, err error) {
+	if base == head {
+		return false, false, nil
+	}
 	diff, err := w.bareGit(ctx, "diff", "--raw", "--no-renames", "--ignore-submodules=none", base, head)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	var changed, config bool
 	for line := range strings.SplitSeq(diff, "\n") {
 		config = config || strings.HasSuffix(line, "\t.gitmodules")
 		oldMode, rest, _ := strings.Cut(line, " ")
@@ -53,17 +61,17 @@ func (w Workspace) pinChanges(ctx context.Context, base, head string, outgoing b
 			continue
 		}
 		if outgoing && newMode != "160000" {
-			return false, ErrSubmoduleRemoval
+			return false, false, ErrSubmoduleRemoval
 		}
 		if outgoing && oldMode != ":160000" {
-			return false, ErrPinConfig
+			return false, false, ErrPinConfig
 		}
-		changed = true
+		pins = true
 	}
-	if outgoing && changed && config {
-		return false, ErrPinConfig
+	if outgoing && pins && config {
+		return false, false, ErrPinConfig
 	}
-	return changed, nil
+	return pins, config, nil
 }
 
 // Only a fresh controller checkout may use credentials. Never trust a reused workspace's Git configuration.
@@ -71,7 +79,7 @@ func (w Workspace) stageSubmodules(ctx context.Context, pat, head string, update
 	if !w.Submodules {
 		return nil
 	}
-	changed, err := w.pinChanges(ctx, w.Expected, head, false)
+	changed, _, err := w.submoduleChanges(ctx, w.Expected, head, false)
 	if err != nil || !changed {
 		return err
 	}
@@ -83,7 +91,7 @@ func (w Workspace) stageSubmodules(ctx context.Context, pat, head string, update
 }
 
 func (w Workspace) verifyOutgoingPins(ctx context.Context, pat, base, head string) (result error) {
-	changed, err := w.pinChanges(ctx, base, head, true)
+	changed, _, err := w.submoduleChanges(ctx, base, head, true)
 	if err != nil || !changed {
 		return err
 	}
@@ -94,26 +102,30 @@ func (w Workspace) verifyOutgoingPins(ctx context.Context, pat, base, head strin
 	if err := w.fetchPins(ctx, pat, head, &update); err != nil {
 		return errors.Join(ErrPinUnavailable, err)
 	}
-	return nil
+	return w.cacheSubmoduleRefs(update.stage)
 }
 
 func (w Workspace) fetchPins(ctx context.Context, pat, head string, update *submoduleUpdate) error {
-	stage, err := os.MkdirTemp(w.Repository, "submodules-")
-	if err != nil {
-		return err
-	}
-	update.stage = stage
-	if err := setupCheckout(ctx, update.stage, [][]string{
-		{"clone", "--shared", "--no-checkout", "--template=", w.Repository, "."},
-		{"remote", "set-url", "origin", w.Remote},
-		{"checkout", "--detach", head},
-	}); err != nil {
+	if err := w.stageParent(ctx, head, update); err != nil {
 		return err
 	}
 	if err := w.checkoutSubmodules(ctx, update.stage, pat); err != nil {
 		return errors.Join(ErrSubmodules, err)
 	}
 	return nil
+}
+
+func (w Workspace) stageParent(ctx context.Context, head string, update *submoduleUpdate) error {
+	stage, err := os.MkdirTemp(w.Repository, "submodules-")
+	if err != nil {
+		return err
+	}
+	update.stage = stage
+	return setupCheckout(ctx, update.stage, [][]string{
+		{"clone", "--shared", "--no-checkout", "--template=", w.Repository, "."},
+		{"remote", "set-url", "origin", w.Remote},
+		{"checkout", "--detach", head},
+	})
 }
 
 type submodulePin struct {
@@ -138,9 +150,18 @@ func parsePins(modules string) ([]submodulePin, error) {
 	return pins, nil
 }
 
+var listPins = []string{"submodule", "foreach", "--quiet", "--recursive", `printf '%s\0%s\0' "$displaypath" "$sha1"`}
+
+func controllerPins(ctx context.Context, stage string) ([]submodulePin, error) {
+	incoming, err := controllerGit(ctx, stage, nil, listPins...)
+	if err != nil {
+		return nil, err
+	}
+	return parsePins(incoming)
+}
+
 func (w Workspace) changedPins(ctx context.Context, stage string) ([]submodulePin, error) {
-	args := []string{"submodule", "foreach", "--quiet", "--recursive", `printf '%s\0%s\0' "$displaypath" "$sha1"`}
-	local, err := w.localGit(ctx, args...)
+	local, err := w.localGit(ctx, listPins...)
 	if err != nil {
 		return nil, err
 	}
@@ -152,11 +173,7 @@ func (w Workspace) changedPins(ctx context.Context, stage string) ([]submodulePi
 	for _, pin := range previous {
 		old[pin.path] = pin.sha
 	}
-	incoming, err := controllerGit(ctx, stage, nil, args...)
-	if err != nil {
-		return nil, err
-	}
-	pins, err := parsePins(incoming)
+	pins, err := controllerPins(ctx, stage)
 	if err != nil {
 		return nil, err
 	}

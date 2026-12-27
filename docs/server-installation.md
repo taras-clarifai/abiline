@@ -309,6 +309,8 @@ Each command has the `hooks.timeout_seconds` deadline:
 - **Setup** runs once per workspace before `hooks.after_create`. Leave stdout empty or write a JSON object of strings such as `{"DB_NAME":"abi_task_example"}` (256 KiB total, 32 KiB per value). Duplicate names, reserved names, passthrough names and null values fail setup. Failed or interrupted setup blocks further runs until cleanup.
 - **Cleanup** runs after active work stops on `task-finish`, closure or idle expiry. With setup configured, cleanup runs only if setup started, even if it failed. A cleanup-only tag runs after any accepted submission, even if the task never ran. Make cleanup safe to repeat and tolerate missing resources and setup output.
 
+`hooks.before_run` is global. There is no tag-specific `before_run` hook.
+
 Keep the tag, repository access and commands available for cleanup and any later requests on the task.
 
 ### Non-secret CI settings
