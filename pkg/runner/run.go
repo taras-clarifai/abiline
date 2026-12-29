@@ -20,6 +20,7 @@ const TaskIDArgument = "{task_id}"
 
 var (
 	ErrAgentFailed    = errors.New("OpenCode execution failed")
+	ErrAgentAuth      = errors.New("OpenCode provider authentication failed. Ask the server operator to check this task's provider credentials before retrying.")
 	ErrAgentLimit     = errors.New("OpenCode provider free usage limit reached")
 	ErrAgentSession   = errors.New("OpenCode returned an invalid session stream")
 	errSessionCheck   = errors.New("could not verify OpenCode session in the task workspace")
@@ -191,14 +192,7 @@ func (w Workspace) readAgentEvents(ctx context.Context, stdout io.Reader, sessio
 			return "", ErrAgentSession
 		}
 		if event.Type == "error" {
-			// Only surface known classifications, never provider messages or response bodies.
-			var detail struct {
-				Type string `json:"type"`
-			}
-			if json.Unmarshal(event.Error, &detail) == nil && detail.Type == "provider.free-limit" {
-				return "", ErrAgentLimit
-			}
-			return "", ErrAgentFailed
+			return "", w.agentError(ctx, session, event.Error)
 		}
 		if event.SessionID != session {
 			continue
@@ -223,4 +217,34 @@ func (w Workspace) readAgentEvents(ctx context.Context, stdout io.Reader, sessio
 		return "", nil
 	}
 	return string(summary.data), nil
+}
+
+// Only surface known classifications and HTTP status codes, never provider messages or response bodies.
+func (w Workspace) agentError(ctx context.Context, session string, raw json.RawMessage) error {
+	var detail struct {
+		Type    string `json:"type"`
+		Status  int    `json:"status"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &detail) != nil {
+		return ErrAgentFailed
+	}
+	if detail.Type != "" && detail.Type != "unknown" && !strings.HasPrefix(detail.Type, "provider.") {
+		return ErrAgentFailed
+	}
+	// OpenCode's OpenAI token refresh can report the status only in this exact message.
+	if detail.Status == 0 && detail.Message == "Request failed: 401" {
+		detail.Status = 401
+	}
+	if detail.Status >= 400 && detail.Status <= 599 {
+		w.debug(ctx, "OpenCode reported an HTTP error", "session_id", session, "opencode_status", detail.Status)
+	}
+	switch {
+	case detail.Type == "provider.free-limit":
+		return ErrAgentLimit
+	case detail.Type == "provider.auth" || detail.Status == 401:
+		return ErrAgentAuth
+	default:
+		return ErrAgentFailed
+	}
 }

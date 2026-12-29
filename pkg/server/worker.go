@@ -407,9 +407,6 @@ func (s *Service) runAgent(ctx context.Context, session agentSession, state *run
 	if hookErr := s.hook(ctx, space, "after_run", s.cfg.Hooks.AfterRun, env.hooks); hookErr != nil {
 		return hookErr
 	}
-	if errors.Is(err, runner.ErrAgentLimit) {
-		return runner.ErrAgentLimit
-	}
 	return safePhaseError(err, runner.ErrAgentFailed)
 }
 
@@ -678,6 +675,7 @@ func safePhaseError(cause, summary error) error {
 		return nil
 	}
 	for _, safe := range []error{runner.ErrProcessActive, errConflict, errHookUnresolved, errCheckoutHold,
+		runner.ErrAgentAuth, runner.ErrAgentLimit,
 		errAutoMergeActive, runner.ErrGitOutputLimit, errUnpublishedWorkspace, runner.ErrConflictingIndex, runner.ErrUnexpectedDirectory,
 		runner.ErrSubmoduleRemoval, runner.ErrDirtySubmodule, runner.ErrPinConfig,
 		runner.ErrPinUnavailable, runner.ErrSubmodules, runner.ErrMergeConflict,

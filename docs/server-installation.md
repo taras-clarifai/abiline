@@ -57,7 +57,7 @@ agent opencode auth list --standalone
 agent opencode models --standalone
 ```
 
-Check your model with the [standalone probe](testing.md#probe-the-model). Keep `abiline-login` for administration only. On the first run, the launcher pipes `auth export` from this jail into `auth import` in the task's new jail, with no checkout mounted or task variables passed. It copies all saved provider credentials, never the session database. Follow-ups reuse the task home, including any token refreshes. Login changes apply to new homes only. Providers with single-use refresh tokens may require signing in again or using a credential that supports independent clients.
+Check your model with the [standalone probe](testing.md#probe-the-model). Keep `abiline-login` for administration only. On the first run, the launcher pipes `auth export` from this jail into `auth import` in the task's new jail, with no checkout mounted or task variables passed. It copies all saved provider credentials, never the session database. Follow-ups reuse the task home, including any token refreshes. Login changes apply to new homes only. For unattended tasks, use credentials that support independent clients. See [provider authentication failures](#provider-authentication-failures) for recovery.
 
 Repository subprocesses inside the OpenCode jail can read its credentials and session data. Git and hook jails receive neither. Strict jai does not restrict networking.
 
@@ -423,6 +423,17 @@ Logs:
 task_agent sh -c 'grep -F "$1" "$HOME/.local/share/opencode/log/opencode.log"' sh "$sid" | less
 ```
 
+### Provider authentication failures
+
+If a result says `OpenCode provider authentication failed`, check the `starting OpenCode` model and the `opencode_status` field in the [journal](#debugging) for the same `execution_id`. A 401 can occur when OpenCode refreshes an expired login or calls the model. Abiline keeps provider messages and response bodies out of the journal and result comment.
+
+With the supplied jai launcher, repair the login where it failed:
+
+- **Existing task:** Open the idle task with `sudo -u abiline -H /usr/local/bin/abiline session TASK_ID`. Use [`/connect`](https://opencode.ai/docs/cli/providers/) to sign in or select a working account for the model's provider. Use only a dedicated account trusted for this repository. Exit with `/exit`. If the failed request is still the latest and safe to repeat, post `@abi task-restart`. If it already made changes, [continue the unfinished work](tasks.md#continue-unfinished-work) with specific instructions. `task-finish` deletes the local workspace and session.
+- **New tasks:** Check the `abiline-login` jail with the [standalone probe](testing.md#probe-the-model) using the same model. If authentication fails, use the [step 2 helper](#2-install-opencode-and-the-task-launcher) to sign in again, for example `agent opencode auth login openai --standalone`, then repeat the probe. Existing tasks keep their own credentials.
+
+If the provider rotates single-use OAuth refresh tokens, refreshing one copy can invalidate the others, including the login jail's copy. For repeated failures, consider a dedicated provider API key with a spending limit if the model supports it. API usage may be billed separately from a subscription. Keep credentials on the server and out of issue comments and CI.
+
 ### Problems
 
 Follow `sudo journalctl -fu abiline.service`. After editing YAML or credentials, run `sudo systemctl restart abiline.service`. For unit changes, run `sudo systemctl daemon-reload` first.
@@ -438,6 +449,7 @@ Follow `sudo journalctl -fu abiline.service`. After editing YAML or credentials,
 | jai works manually but fails in the unit | Compare `sudo systemctl cat abiline.service` with the [example](abiline.service). `NoNewPrivileges=yes` disables jai's setuid launcher. Check for additional mount or namespace restrictions. |
 | `chdir: Permission denied` or Git/hook failure | Check `sudo namei -l /var/lib/abiline-worktrees` and [test the launchers](testing.md#test-all-four-jails). The server accepts an existing absolute, symlink-free directory owned by `abiline` (0700 or 0711). Use 0711 for the example's strict jai parent, 0700 for each task. Changing the parent does not move existing worktrees. |
 | A setup or passthrough variable is missing | jai 0.3 filters names including `DATABASE_URL`, `*_TOKEN` and `*_API_KEY` even when Abiline forwards them. `DB_NAME` passes by default. If needed, add `setenv NAME` after `conf .defaults` only in the profile that needs it. `default.conf` is shared by Git, hooks and tag commands. |
+| `OpenCode provider authentication failed` or `Request failed: 401` in the session | [Check the task and login jail credentials separately](#provider-authentication-failures). |
 | OpenCode fails or reaches a usage limit | Run the [standalone probe](testing.md#test-with-your-existing-opencode-profile) in the service profile. A listed model may still refuse requests. |
 | Recovery message missing or work on hold | Use one [abiline.service](abiline.service) on cgroup v2. Check `sudo systemd-cgls --unit abiline.service`. Keep `KillMode=control-group`, `SendSIGKILL=yes`, `Delegate=no`. See [recovery](#recovery) before intervening. |
 | `Could not verify the workspace before running the hook` | The hook did not start. Inspect `git status` in the task workspace, resolve any unmerged entries and retry. |

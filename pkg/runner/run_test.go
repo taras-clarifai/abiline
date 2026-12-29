@@ -123,6 +123,32 @@ func TestAgentEventRejectsReportedFailure(t *testing.T) {
 	}
 }
 
+func TestAgentAuthenticationFailure(t *testing.T) {
+	for _, detail := range []string{
+		`{"type":"provider.auth","message":"private response"}`,
+		`{"type":"provider.auth","status":401,"message":"private response"}`,
+		`{"type":"unknown","status":401}`,
+		`{"type":"unknown","message":"Request failed: 401"}`,
+	} {
+		stream := `{"type":"error","sessionID":"ses_test","error":` + detail + `}`
+		_, err := (Workspace{}).readAgentEvents(t.Context(), strings.NewReader(stream), "ses_test")
+		if err == nil || !strings.Contains(err.Error(), "provider authentication failed") || strings.Contains(err.Error(), "private") {
+			t.Errorf("expected a safe authentication error for %s, got %v", detail, err)
+		}
+	}
+	for _, detail := range []string{
+		`{"type":"tool.execution","message":"Request failed: 401"}`,
+		`{"type":"unknown","message":"Request failed: 401 private response"}`,
+		`{"status":500,"message":"Request failed: 401"}`,
+		`{"type":"unknown","response":{"body":"Request failed: 401"}}`,
+	} {
+		stream := `{"type":"error","sessionID":"ses_test","error":` + detail + `}`
+		if _, err := (Workspace{}).readAgentEvents(t.Context(), strings.NewReader(stream), "ses_test"); !errors.Is(err, ErrAgentFailed) {
+			t.Errorf("expected generic failure for %s, got %v", detail, err)
+		}
+	}
+}
+
 func TestAgentLimitDoesNotExposeResponse(t *testing.T) {
 	stream := `{"type":"error","sessionID":"ses_test","error":{"type":"provider.free-limit","message":"secret","status":429,"response":{"body":"secret"}}}`
 	if _, err := (Workspace{}).readAgentEvents(t.Context(), strings.NewReader(stream), "ses_test"); !errors.Is(err, ErrAgentLimit) || strings.Contains(err.Error(), "secret") {

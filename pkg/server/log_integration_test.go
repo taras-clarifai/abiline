@@ -83,6 +83,28 @@ func TestIntegrationWorkerLogsAgentFailure(t *testing.T) {
 	}
 }
 
+func TestIntegrationOpenCodeAuthenticationFailure(t *testing.T) {
+	service := workerFixture(t)
+	var logs bytes.Buffer
+	service.logger = common.NewLoggerAtLevel(&logs, slog.LevelDebug)
+	setAgentScript(t, service, `printf '{"type":"error","sessionID":"%s","error":{"type":"provider.auth","message":"Request failed: 401","response":{"body":"private response"}}}\n' "$4"`)
+	execution := executeIssueFixture(t, service)
+	if execution.Status != "failed" || execution.CandidateSha != "" {
+		t.Fatalf("expected failure before publication, got %s", execution.Status)
+	}
+	pending, err := service.store.ListPendingComments(t.Context(), time.Now().Unix())
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending comments: %d, %v", len(pending), err)
+	}
+	text, err := service.resultText(pending[0])
+	if err != nil || !strings.Contains(text, "provider authentication failed") || !strings.Contains(text, "server operator") {
+		t.Fatalf("missing authentication guidance: %q, %v", text, err)
+	}
+	if !strings.Contains(logs.String(), `"opencode_status":401`) || strings.Contains(logs.String()+text, "private response") {
+		t.Fatal("missing OpenCode status or exposed provider response")
+	}
+}
+
 func TestIntegrationWorkerLogsOpenCodeWaits(t *testing.T) {
 	service := workerFixture(t)
 	var logs bytes.Buffer
