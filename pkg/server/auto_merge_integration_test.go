@@ -337,8 +337,8 @@ func runGitLabAutoMerge(t *testing.T, mode string) {
 			}
 			creates.Add(1)
 			var data map[string]string
-			if err := json.NewDecoder(r.Body).Decode(&data); err != nil || data["title"] != "Implement team/code#5" ||
-				!strings.HasPrefix(data["description"], "Related to team/code#5\n") {
+			if err := json.NewDecoder(r.Body).Decode(&data); err != nil || data["title"] != "Work on #5" ||
+				!strings.HasPrefix(data["description"], "Related to #5\n") {
 				t.Errorf("unexpected MR: %v %v", data, err)
 			}
 			mr.Store(fmt.Sprintf(`{"iid":23,"source_project_id":7,"target_project_id":7,"source_branch":%q,"target_branch":"main","sha":%q,"description":%q,"state":"opened"}`,

@@ -95,6 +95,8 @@ From an allowed account, post a new comment on an open test issue:
 2. Post `@abi task-status`. Expect `POST /tasks/control -> 204`, a skipped submit step and a reply on the issue.
 3. Close the issue and check for `POST /tasks/finalize -> 202`, or use `@abi task-finish` to keep it open.
 
+For a task that opens a PR, check the **Development** sidebar for the [linked issue](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue). GitHub recognizes `Closes #42` or `Closes owner/tracker#42` when the PR targets the code repository's default branch. If the issue stays open after merge, check [**Auto-close issues with merged linked pull requests**](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/managing-repository-settings/managing-auto-closing-issues) under **Settings > General > Issues** in the issue repository.
+
 See [task commands and issue options](tasks.md).
 
 ## Schedule a recurring issue

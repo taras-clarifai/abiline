@@ -602,14 +602,23 @@ func (s *Service) recordPublishedHead(ctx context.Context, taskID, head string) 
 	return nil
 }
 
-func (s *Service) createPublicationPR(ctx context.Context, task db.Task, draft bool) (*pullRequest, error) {
-	issue := fmt.Sprintf("%s#%d", task.OriginRepository, task.OriginNumber)
-	s.logger.DebugContext(ctx, "creating pull request", "branch", task.Branch, "base_branch", task.BaseBranch, "draft", draft)
-	reference := "Closes "
-	if task.KeepOpen {
-		reference = "Related to "
+func publicationText(task db.Task) (title, body string) {
+	issue := fmt.Sprintf("#%d", task.OriginNumber)
+	if !strings.EqualFold(task.OriginRepository, task.SourceRepository) {
+		issue = task.OriginRepository + issue
 	}
-	pull, err := s.createPull(ctx, task, "Implement "+issue, reference+issue+"\n\n"+publicationMarker(task.ID), draft)
+	marker := "\n\n" + publicationMarker(task.ID)
+	if task.KeepOpen {
+		// GitLab also treats "Implement" in the MR title as a closing keyword.
+		return "Work on " + issue, "Related to " + issue + marker
+	}
+	return "Implement " + issue, "Closes " + issue + marker
+}
+
+func (s *Service) createPublicationPR(ctx context.Context, task db.Task, draft bool) (*pullRequest, error) {
+	s.logger.DebugContext(ctx, "creating pull request", "branch", task.Branch, "base_branch", task.BaseBranch, "draft", draft)
+	title, body := publicationText(task)
+	pull, err := s.createPull(ctx, task, title, body, draft)
 	if !errors.Is(err, errPullRejected) {
 		return pull, err
 	}

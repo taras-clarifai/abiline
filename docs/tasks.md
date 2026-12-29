@@ -39,7 +39,9 @@ Schedule `abi-cli run --issue 42` using the [GitHub Actions](github.md#schedule-
 
 The server checks the issue author and the last reported editor of the exact description against its allowed users. When an allowed user starts a task by comment, Abiline ignores `abi-keep-open` in a description written or edited by someone outside the allowlist. A runner with `ABI_AGENT_API_KEY` can request a run of any eligible issue. The CI run ID prevents duplicate submissions; it does not restrict when a runner can submit.
 
-Abiline posts the result on the issue even when nothing changes. It saves the keep-open setting when it creates a task or accepts a scheduled run on an existing task. New PRs and MRs say `Related to owner/repo#42` instead of `Closes owner/repo#42`. Closing or merging the PR or MR allows cleanup and a fresh branch from the current base on the next run. If a draft already exists when you add the directive, remove its `Closes` line manually before merging.
+Abiline posts the result on the issue even when nothing changes. It saves the keep-open setting when it creates a task or accepts a scheduled run on an existing task. New PRs and MRs use `Related to #42` or `Related to owner/tracker#42` in the description. Closing or merging the PR or MR allows cleanup and a fresh branch from the current base on the next run.
+
+If a draft already exists when you add the directive, remove its `Closes` line manually before merging. On GitLab, also change a title like `Implement #42` to `Work on #42`. GitLab recognizes `Implement` as a [closing keyword](https://docs.gitlab.com/user/project/issues/managing_issues/#default-closing-pattern).
 
 The CI job ends at submission. `POST /tasks/run -> 202` returns the execution receipt, including on retries of an accepted run. A closed issue, busy task or open linked PR or MR skips the run (`204`). Close the issue to pause the schedule, or disable the schedule in CI.
 
@@ -174,7 +176,7 @@ Switching repositories keeps the task tag, effort level and submodule setting. I
 
 Abiline cleans up after the idle timeout (48 hours by default) or when the thread where the task started closes:
 
-- **Started on an issue:** Closing the issue triggers cleanup. By default Abiline adds a line like `Closes owner/tracker#42` to the draft PR or MR description, even when the code is in another repository. GitHub or GitLab normally closes the issue when you merge into the code repository's default branch. For [keep-open tasks](#recurring-issues), closing the linked PR or MR schedules cleanup after active and queued work finishes.
+- **Started on an issue:** Closing the issue triggers cleanup. By default, Abiline adds `Closes #42` to the PR or MR description in the same repository or `Closes owner/tracker#42` across repositories. [GitHub](github.md#5-try-it) or [GitLab](gitlab.md#the-issue-stays-open-after-merge) can then close the issue when you merge into the code repository's default branch. For [keep-open tasks](#recurring-issues), closing the linked PR or MR schedules cleanup after active and queued work finishes.
 - **Started on a PR or MR:** Closing or merging that PR or MR triggers cleanup.
 
 `finalized` in `task-status` means cleanup is complete. Cleanup removes the local checkout, unpublished changes, saved Git refs and task jails. The task ID, settings and request history stay on the server.

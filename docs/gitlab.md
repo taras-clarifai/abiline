@@ -179,7 +179,7 @@ Enable **Comments**, **Issues** (or **Work item** events for issues) and **Merge
 
 2. Check the dispatch pipeline and the issue for an eyes reaction, progress label and result. If there are changes, follow the link to the draft MR. Retry the original dispatch job to verify it does not queue a second execution.
 3. Leave an unresolved diff comment. A direct `@abi` mention on a diff gets `:eyes:` and `:zzz:` but does not start work. Post `@abi Address the review feedback.` as a **new top-level MR comment**. On GitLab 19.7+ with [GraphQL access](#troubleshooting), you can also put the command in the review summary when submitting your review. For large discussions or diffs, include essential details in the request.
-4. Check progress with `@abi task-status`. By default, merging the MR into the default branch closes the original issue and triggers cleanup. If the issue stays open, close it or post `@abi task-finish` to run cleanup. See [task commands and issue options](tasks.md).
+4. Check progress with `@abi task-status`. Before merging, check that GitLab lists the original issue as closing on merge. Closing the issue triggers [cleanup](tasks.md#cleanup-and-resuming-work). If the issue stays open, [check automatic issue closing](#the-issue-stays-open-after-merge).
 
 ## Schedule a recurring issue
 
@@ -206,3 +206,13 @@ Confidential issues, internal notes, fork MRs and direct diff-thread commands ar
 Adding a progress label triggers another issue webhook. Its `object_attributes.action` is `update` even when `state` is `opened` and the description still contains `@abi task-start`. The CLI skips that update. Check the original `open` job for `POST /events -> 202 Accepted`.
 
 Webhook success confirms pipeline creation only. If work does not start, check the dispatch job, then the service log using the CLI's request ID. For `event=issue_comment`, match the logged `id` to `object_attributes.id` in the webhook to identify the exact note. Irrelevant events finish successfully without contacting Abiline. For transient failures, retry the original job. The server deduplicates work by project and event identity and checks current state before finalizing.
+
+### The issue stays open after merge
+
+GitLab handles [automatic issue closing](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically). Abiline writes `Closes #42` for an issue in the same project or `Closes example/team/tracker#42` for an issue in another project. The MR webhook does not close the issue. [Recurring issues](tasks.md#recurring-issues) use `Related to` to stay open.
+
+1. Check that the MR targets the **code project's default branch**.
+2. Before merging, check the MR widget for [issues that close on merge](https://docs.gitlab.com/api/merge_requests/#list-issues-that-close-on-merge). For MR `!17`, you can also run [`glab mr issues 17`](https://docs.gitlab.com/cli/mr/issues/) in the code repository. If the issue is missing, check the project path and issue number. On Self-Managed, also check for a [custom closing pattern](https://docs.gitlab.com/administration/issue_closing_pattern/).
+3. If GitLab lists the issue but leaves it open, check **Settings > Repository > Branch defaults > Auto-close referenced issues on default branch** in the **issue project**. The account merging the MR must have permission to close the issue there.
+
+For an already merged MR, close the issue manually to trigger cleanup. To clean up while leaving the issue open, post `@abi task-finish`.
