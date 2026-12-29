@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -54,14 +55,23 @@ func (g *gitLabHost) comment(ctx context.Context, t common.Target, id int64) (co
 		kind = "MergeRequest"
 	}
 	if n.ID != id || n.NoteableType != kind || n.NoteableIID != int64(t.Number) || n.ProjectID != project.ID ||
-		!gitLabOriginal(n.CreatedAt, n.UpdatedAt) || hiddenGitLabNote(&n.Note) {
+		hiddenGitLabNote(&n.Note) {
 		return commentInfo{}, errNotFound
+	}
+	needsReviewCheck := !gitLabOriginal(n.CreatedAt, n.UpdatedAt)
+	if needsReviewCheck && !n.canBeReviewSummary(t) {
+		return commentInfo{}, reject(errNotFound, "GitLab comment timestamps are missing or differ; post a new comment")
 	}
 	if n.Author.Bot {
 		return commentInfo{}, errAutomatedEvent
 	}
 	if n.Author.ID <= 0 {
 		return commentInfo{}, errNotAllowed
+	}
+	if needsReviewCheck {
+		if err := g.verifyReviewSummary(ctx, &n); err != nil {
+			return commentInfo{}, err
+		}
 	}
 	return commentInfo{
 		authorID: n.Author.ID,
@@ -70,6 +80,85 @@ func (g *gitLabHost) comment(ctx context.Context, t common.Target, id int64) (co
 		at:       *n.CreatedAt,
 		inline:   n.Type == gitlab.DiffNote || n.Position != nil,
 	}, nil
+}
+
+func (n *gitLabNote) canBeReviewSummary(t common.Target) bool {
+	return t.Type == targetPull && n.Position == nil && (n.Type == "" || n.Type == gitlab.GenericNote) &&
+		n.CreatedAt != nil && !n.CreatedAt.IsZero() && n.UpdatedAt != nil && n.UpdatedAt.After(*n.CreatedAt)
+}
+
+var errGitLabReviewUnverified = reject(errGitLab, "could not verify the GitLab review summary; check GraphQL access and GitLab 19.7+ reviewId support")
+
+type gitLabReviewNote struct {
+	ID, ReviewID string
+	Body         *string
+	Author       struct{ ID string }
+	LastEditedBy json.RawMessage
+}
+
+func (g *gitLabHost) reviewNote(ctx context.Context, noteID int64) (gitLabReviewNote, error) {
+	id := fmt.Sprintf("gid://gitlab/Note/%d", noteID)
+	query := gitlab.GraphQLQuery{
+		Query: `query($id: NoteID!) {
+			note(id: $id) { id body reviewId author { id } lastEditedBy { id } }
+		}`,
+		Variables: map[string]any{"id": id},
+	}
+	var result struct {
+		Errors []any
+		Data   struct{ Note gitLabReviewNote }
+	}
+	if err := gitLabError(g.client.GraphQL.Do(query, &result, gitlab.WithContext(ctx))); err != nil {
+		return gitLabReviewNote{}, reject(err, "verify GitLab review summary via GraphQL: "+err.Error())
+	}
+	note := result.Data.Note
+	if len(result.Errors) != 0 || note.ID != id || note.Body == nil {
+		return gitLabReviewNote{}, errGitLabReviewUnverified
+	}
+	return note, nil
+}
+
+// GitLab backdates a summary to the review's creation time.
+func (g *gitLabHost) verifyReviewSummary(ctx context.Context, rest *gitLabNote) error {
+	// Reject disallowed authors before GraphQL. verifiedComment still checks the full profile.
+	if err := g.cfg.authorize(rest.Author.Username); err != nil {
+		return err
+	}
+	note, err := g.reviewNote(ctx, rest.ID)
+	if err != nil {
+		return err
+	}
+	if note.Author.ID != fmt.Sprintf("gid://gitlab/User/%d", rest.Author.ID) {
+		return errGitLabReviewUnverified
+	}
+	if err := note.verifyUnedited(); err != nil {
+		return err
+	}
+	if *note.Body != rest.Body {
+		return reject(errConflict, "GitLab comment changed during verification; post a new top-level comment")
+	}
+	if !validGitLabGlobalID(note.ReviewID, "Review") {
+		return reject(errConflict, "GitLab comment timestamps differ and no review summary could be verified; post a new top-level comment")
+	}
+	return nil
+}
+
+// lastEditedAt falls back to updated_at. Only an explicit null editor rules out edits.
+func (n *gitLabReviewNote) verifyUnedited() error {
+	if string(n.LastEditedBy) == "null" {
+		return nil
+	}
+	var editor struct{ ID string }
+	if json.Unmarshal(n.LastEditedBy, &editor) != nil || !validGitLabGlobalID(editor.ID, "User") {
+		return errGitLabReviewUnverified
+	}
+	return reject(errConflict, "GitLab comment was edited; post a new top-level comment")
+}
+
+func validGitLabGlobalID(gid, model string) bool {
+	raw, ok := strings.CutPrefix(gid, "gid://gitlab/"+model+"/")
+	id, err := strconv.ParseInt(raw, 10, 64)
+	return ok && err == nil && id > 0 && strconv.FormatInt(id, 10) == raw
 }
 
 // GitLab executes quick actions in API-created notes under the token owner's identity.

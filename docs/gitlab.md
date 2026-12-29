@@ -178,7 +178,7 @@ Enable **Comments**, **Issues** (or **Work item** events for issues) and **Merge
    ```
 
 2. Check the dispatch pipeline and the issue for an eyes reaction, progress label and result. If there are changes, follow the link to the draft MR. Retry the original dispatch job to verify it does not queue a second execution.
-3. Leave an unresolved diff comment. A direct `@abi` mention on a diff gets `:eyes:` and `:zzz:` but does not start work. Post `@abi Address the review feedback.` as a **new top-level MR comment**. For large discussions or diffs, include essential details in the request.
+3. Leave an unresolved diff comment. A direct `@abi` mention on a diff gets `:eyes:` and `:zzz:` but does not start work. Post `@abi Address the review feedback.` as a **new top-level MR comment**. On GitLab 19.7+ with [GraphQL access](#troubleshooting), you can also put the command in the review summary when submitting your review. For large discussions or diffs, include essential details in the request.
 4. Check progress with `@abi task-status`. By default, merging the MR into the default branch closes the original issue and triggers cleanup. If the issue stays open, close it or post `@abi task-finish` to run cleanup. See [task commands and issue options](tasks.md).
 
 ## Schedule a recurring issue
@@ -195,7 +195,11 @@ For [auto-merge](tasks.md#auto-merge), use `abi-cli run --project-id 123 --issue
 
 GitLab can start a pipeline for Abiline's own replies. The CLI forwards potential commands by project, target and event ID. The server ignores its own comments using stored note IDs and invisible HTML markers, including when a webhook arrives before the create response. An ignored event returns `204 No Content` without a reaction or reply. If your own command gets no response, check `gitlab.allowed_usernames` and the mention name.
 
-Opening commands and comment commands require matching GitLab creation and update timestamps. When the [Issues REST API](https://docs.gitlab.com/api/issues/#retrieve-a-project-issue) returns `lock_version` (GitLab 19.7+), Abiline also requires it to be zero for opening commands. This catches title and description edits even if a project owner restores `updated_at`. Without `lock_version`, the timestamp check alone cannot detect those edits. You can still post a new `@abi ...` comment on an edited issue.
+Opening commands and ordinary comment commands require matching GitLab creation and update timestamps. When the [Issues REST API](https://docs.gitlab.com/api/issues/#retrieve-a-project-issue) returns `lock_version` (GitLab 19.7+), Abiline also requires it to be zero for opening commands. This catches title and description edits even if a project owner restores `updated_at`. Without `lock_version`, the timestamp check alone cannot detect those edits. You can still post a new `@abi ...` comment on an edited issue.
+
+GitLab can give a review summary the creation time of the review and a later update time even if nobody edited it. For a top-level MR comment with those timestamps, Abiline checks the [GraphQL note](https://docs.gitlab.com/api/graphql/reference/objects/#note) using the server token. The note ID, author and text must match the REST response, `reviewId` must identify a review and `lastEditedBy` must be `null`. This requires GitLab's experimental `reviewId` field (19.7+) and GraphQL read access to the note and users.
+
+If the job reports an edited comment or Abiline cannot verify the review summary, post the command as a new top-level MR comment. If it reports `GitLab returned 404`, check that the target and note still exist and that the server token can read them.
 
 Confidential issues, internal notes, fork MRs and direct diff-thread commands are unsupported. Abiline does not group formal reviews, reply in threads or resolve discussions.
 

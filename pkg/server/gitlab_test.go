@@ -119,6 +119,94 @@ func TestGitLabCommandIdentity(t *testing.T) {
 	}
 }
 
+func gitLabReviewFixture(t *testing.T, restNote, graphqlResponse string) *gitLabHost {
+	t.Helper()
+	return gitLabFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v4/projects/7":
+			fmt.Fprint(w, `{"id":7,"path_with_namespace":"team/sub/code","namespace":{"kind":"group"}}`)
+		case "/api/v4/projects/7/merge_requests/5/notes/5000000001":
+			fmt.Fprint(w, restNote)
+		case "/api/graphql":
+			const wantQuery = `query($id: NoteID!) { note(id: $id) { id body reviewId author { id } lastEditedBy { id } } }`
+			var query struct {
+				Query     string
+				Variables struct{ ID string }
+			}
+			if graphqlResponse == "" || r.Method != "POST" || json.NewDecoder(r.Body).Decode(&query) != nil ||
+				query.Variables.ID != "gid://gitlab/Note/5000000001" || strings.Join(strings.Fields(query.Query), " ") != wantQuery {
+				t.Errorf("unexpected GraphQL request: %+v", query)
+			}
+			fmt.Fprint(w, graphqlResponse)
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+		}
+	})
+}
+
+func TestGitLabReviewSummary(t *testing.T) {
+	const note = `{"id":5000000001,"project_id":7,"noteable_iid":5,"noteable_type":"MergeRequest","type":null,
+		"body":"@abi fix feedback","author":{"id":1,"username":"alice"},
+		"created_at":"2026-01-03T00:00:00.000Z","updated_at":"2026-01-03T00:00:00.001Z"}`
+	const review = `{"data":{"note":{"id":"gid://gitlab/Note/5000000001","body":"@abi fix feedback",
+		"author":{"id":"gid://gitlab/User/1"},"reviewId":"gid://gitlab/Review/42","lastEditedBy":null}}}`
+	withEditor := func(editor string) string {
+		return strings.Replace(review, `"lastEditedBy":null`, `"lastEditedBy":`+editor, 1)
+	}
+	target := common.Target{
+		Repository: "team/sub/code",
+		Type:       targetPull,
+		Number:     5,
+	}
+	for _, tt := range []struct {
+		name, rest, graphql string
+		wantErr             error
+	}{
+		{"ordinary comment", strings.Replace(note, "00.001Z", "00.000Z", 1), "", nil},
+		{"summary", note, review, nil},
+		{"disallowed author", strings.Replace(note, "alice", "mallory", 1), "", errNotAllowed},
+		{"missing username", strings.Replace(note, "alice", "", 1), "", errNotAllowed},
+		{"edited by author", note, withEditor(`{"id":"gid://gitlab/User/1"}`), errConflict},
+		{"edited by another user", note, withEditor(`{"id":"gid://gitlab/User/2"}`), errConflict},
+		{"missing editor field", note, strings.Replace(review, `"lastEditedBy"`, `"missing"`, 1), errGitLab},
+		{"malformed editor", note, withEditor(`false`), errGitLab},
+		{"empty editor", note, withEditor(`{}`), errGitLab},
+		{"null editor ID", note, withEditor(`{"id":null}`), errGitLab},
+		{"wrong editor type", note, withEditor(`{"id":"gid://gitlab/Note/1"}`), errGitLab},
+		{"zero editor ID", note, withEditor(`{"id":"gid://gitlab/User/0"}`), errGitLab},
+		{"noncanonical editor ID", note, withEditor(`{"id":"gid://gitlab/User/01"}`), errGitLab},
+		{"overflowing editor ID", note, withEditor(`{"id":"gid://gitlab/User/9223372036854775808"}`), errGitLab},
+		{"missing review", note, strings.Replace(review, `"gid://gitlab/Review/42"`, `null`, 1), errConflict},
+		{"invalid review", note, strings.Replace(review, "Review/42", "Note/42", 1), errConflict},
+		{"overflowing review ID", note, strings.Replace(review, "Review/42", "Review/9223372036854775808", 1), errConflict},
+		{"different note", note, strings.Replace(review, "Note/5000000001", "Note/2", 1), errGitLab},
+		{"different author", note, strings.Replace(review, "User/1", "User/2", 1), errGitLab},
+		{"different body", note, strings.Replace(review, "fix feedback", "fix feedback ", 1), errConflict},
+		{"partial response", note, strings.Replace(review, `{`, `{"errors":[{"message":"private"}],`, 1), errGitLab},
+		{"unavailable note", note, `{"data":{"note":null}}`, errGitLab},
+		{"malformed response", note, `private`, errGitLab},
+		{"inline", strings.Replace(note, `null`, `"DiffNote"`, 1), "", errNotFound},
+		{"position", strings.Replace(note, `{`, `{"position":{},`, 1), "", errNotFound},
+		{"thread", strings.Replace(note, `null`, `"DiscussionNote"`, 1), "", errNotFound},
+		{"internal", strings.Replace(note, `{`, `{"internal":true,`, 1), "", errNotFound},
+		{"wrong project", strings.Replace(note, `"project_id":7`, `"project_id":8`, 1), "", errNotFound},
+		{"missing creation time", strings.Replace(note, "created_at", "absent", 1), "", errNotFound},
+		{"missing update time", strings.Replace(note, "updated_at", "absent", 1), "", errNotFound},
+		{"backdated update", strings.Replace(note, "00.000Z", "00.002Z", 1), "", errNotFound},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			host := gitLabReviewFixture(t, tt.rest, tt.graphql)
+			comment, err := host.comment(t.Context(), target, 5000000001)
+			if !errors.Is(err, tt.wantErr) || err != nil && strings.Contains(err.Error(), "private") {
+				t.Fatalf("got %v, want %v", err, tt.wantErr)
+			}
+			if err == nil && (comment.authorID != 1 || comment.body != "@abi fix feedback" || comment.inline) {
+				t.Fatalf("unexpected comment: %+v", comment)
+			}
+		})
+	}
+}
+
 func TestGitLabBoundedContext(t *testing.T) {
 	var calls atomic.Int32
 	var oversized atomic.Bool

@@ -19,6 +19,7 @@ import (
 )
 
 var errGitLab = errors.New("GitLab API unavailable or invalid response")
+var errGitLabNotFound = reject(errNotFound, "GitLab returned 404; check the target and server token access")
 var errGitLabBinding = reject(errConflict, "GitLab project identity conflicts with persisted state")
 var errGitLabUnbound = errors.New("existing GitLab tasks lack project IDs; use a new state directory")
 
@@ -81,7 +82,7 @@ func (*gitLabHost) retryable(err error) bool {
 func (s gitLabStatus) Error() string { return fmt.Sprintf("GitLab returned HTTP %d", s) }
 func (s gitLabStatus) Unwrap() error {
 	if s == http.StatusNotFound {
-		return errNotFound
+		return errGitLabNotFound
 	}
 	return errGitLab
 }

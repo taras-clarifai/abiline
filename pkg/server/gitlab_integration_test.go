@@ -380,7 +380,7 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 	remote := fixture.remoteURL("")
 	base := gitLabFixtureHead(t, remote)
 	var merged, status, result, labeled atomic.Bool
-	var mr, branch, sha atomic.Value
+	var mr, branch, sha, review atomic.Value
 	var creates, reactions, calls, profiles atomic.Int32
 	cfg := fixture.cfg
 	cfg.Agent.Name = "abi"
@@ -392,6 +392,8 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 		}
 		path := strings.TrimPrefix(r.URL.Path, "/api/v4/projects/")
 		switch {
+		case r.URL.Path == "/api/graphql":
+			fmt.Fprint(w, review.Load())
 		case r.URL.Path == "/api/v4/user":
 			fmt.Fprint(w, `{"id":1,"username":"alice"}`)
 		case r.URL.Path == "/api/v4/users/1":
@@ -470,7 +472,7 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 				t.Errorf("award: %s %v", r.Method, err)
 			}
 			switch path {
-			case "8/merge_requests/5/notes/40/award_emoji", "8/merge_requests/5/notes/41/award_emoji",
+			case "8/merge_requests/5/notes/40/award_emoji", "8/merge_requests/5/notes/41/award_emoji", "8/merge_requests/5/notes/43/award_emoji",
 				"7/issues/5/award_emoji", "7/issues/5/notes/51/award_emoji", "7/issues/5/notes/52/award_emoji":
 				if emoji.Name != "eyes" {
 					t.Errorf("wrong reaction: %s %q", path, emoji.Name)
@@ -493,6 +495,11 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 				status.Store(true)
 			}
 			fmt.Fprint(w, `{"id":777}`)
+		case path == "8/merge_requests/5/notes/43":
+			fmt.Fprint(w, `{"id":43,"author":{"id":1,"username":"alice"},"noteable_type":"MergeRequest","noteable_iid":5,"project_id":8,
+				"body":"@abi fix the review comments","created_at":"2026-01-03T00:00:00Z","updated_at":"2026-01-03T00:00:01Z"}`)
+		case path == "8/merge_requests/5/notes/44":
+			http.Error(w, "private note lookup failure", http.StatusNotFound)
 		case strings.HasPrefix(path, "8/merge_requests/5/notes/"):
 			id := strings.TrimPrefix(path, "8/merge_requests/5/notes/")
 			author, command := "alice", "@abi fix feedback"
@@ -611,6 +618,30 @@ func TestIntegrationGitLabDispatch(t *testing.T) {
 	}
 	if err := s.execute(ctx, follow.ID); err != nil {
 		t.Fatal(err)
+	}
+	summary := strings.Replace(note, "40", "43", 1)
+	const unedited = `{"data":{"note":{"id":"gid://gitlab/Note/43","body":"@abi fix the review comments",
+		"author":{"id":"gid://gitlab/User/1"},"reviewId":"gid://gitlab/Review/7","lastEditedBy":null}}}`
+	if body := send(strings.Replace(note, "40", "44", 1), 404); !strings.Contains(body, "GitLab returned 404") || strings.Contains(body, "private") {
+		t.Fatalf("missing comment: %s", body)
+	}
+	for _, invalid := range []string{
+		`{"errors":[{"message":"private GraphQL failure"}]}`,
+		strings.Replace(unedited, `:null`, `:{"id":"private"}`, 1),
+	} {
+		review.Store(invalid)
+		if body := send(summary, 502); !strings.Contains(body, "review summary") || strings.Contains(body, "private") {
+			t.Fatalf("unverifiable summary: %s", body)
+		}
+	}
+	review.Store(strings.Replace(unedited, `:null`, `:{"id":"gid://gitlab/User/1"}`, 1))
+	if body := send(summary, 409); !strings.Contains(body, "edited") {
+		t.Fatalf("edited summary: %s", body)
+	}
+	review.Store(unedited)
+	send(summary, 202)
+	if resumed := executeNext(t, s, "succeeded"); resumed.TaskID != task.ID || resumed.EventID != "43" {
+		t.Fatal("review summary did not resume the issue task")
 	}
 	send(followIssue, 202)
 	if !clearedSleep.Load() {
