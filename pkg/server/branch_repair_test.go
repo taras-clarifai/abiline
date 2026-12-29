@@ -111,9 +111,13 @@ printf '{"type":"step_finish","sessionID":"%s"}\n' "$4"`, "agent"}
 					}
 					return
 				}
+				want := errRepairIncomplete
+				if mode == "unresolved" {
+					want = runner.ErrRepairConflict
+				}
 				stored, err := s.store.GetTaskByID(ctx, task.ID)
 				if err != nil || stored.ExpectedSha != task.ExpectedSha || stored.PublishedSha != task.PublishedSha ||
-					detail != errRepairIncomplete.Error() {
+					detail != want.Error() {
 					t.Fatalf("incomplete repair: expected %q, published %q, detail %q (%v)", stored.ExpectedSha, stored.PublishedSha, detail, err)
 				}
 				if mode == "unresolved" {
@@ -352,6 +356,70 @@ fi
 exec /usr/bin/git "$@"`, "git"}
 	setAgentScript(t, s, "echo done > README\ntouch .git/slow")
 	executeNext(t, s, "publishing")
+}
+
+func TestIntegrationConcurrentRepairCheckpointSize(t *testing.T) {
+	s, task, tip := concurrentPushFixture(t)
+	space := s.workspace(task)
+	setAgentScript(t, s, fmt.Sprintf(`truncate -s 1048577 output
+git -C %q branch -f %q %s`, space.Remote, task.Branch, tip))
+	failed := executeNext(t, s, "failed")
+	if detail := executionFailure(t, s, failed.ID); detail != runner.ErrCheckpointSize.Error() || failed.CandidateSha != "" {
+		t.Fatalf("unexpected repair result: %q, candidate %q", detail, failed.CandidateSha)
+	}
+}
+
+func TestIntegrationConcurrentRepairPreservesIgnoredFiles(t *testing.T) {
+	s, task, tip := concurrentPushFixture(t)
+	space := s.workspace(task)
+	setAgentScript(t, s, fmt.Sprintf(`echo local.txt > .gitignore
+git add .gitignore
+git -c user.name=Dev -c user.email=dev@example.invalid commit -qm "Ignore local output"
+echo private > local.txt
+git check-ignore -q local.txt
+git -C %q branch -f %q %s`, space.Remote, task.Branch, tip))
+
+	for attempt := range 2 {
+		if attempt == 1 {
+			queueFollowup(t, s, task.ID, "104")
+			setAgentScript(t, s, "exit 1")
+		}
+		failed := executeNext(t, s, "failed")
+		if detail := executionFailure(t, s, failed.ID); detail != runner.ErrIgnoredFiles.Error() || failed.CandidateSha != "" {
+			t.Fatalf("unexpected repair result: %q, candidate %q", detail, failed.CandidateSha)
+		}
+		fixtureGit(t, space.Path, "check-ignore", "local.txt")
+		if data, err := os.ReadFile(filepath.Join(space.Path, "local.txt")); err != nil || string(data) != "private\n" {
+			t.Fatalf("local.txt = %q, %v", data, err)
+		}
+		if head := gitCommit(t, space.Remote, task.Branch); head != tip {
+			t.Fatalf("remote changed to %s", head)
+		}
+	}
+}
+
+func TestIntegrationBlockedRollbackReportsSavedCommit(t *testing.T) {
+	s, task, tip := concurrentPushFixture(t)
+	space := s.workspace(task)
+	setAgentScript(t, s, "echo local.txt > .gitignore\necho private > local.txt")
+	first := executeNext(t, s, "publishing")
+	fixtureGit(t, space.Remote, "branch", "-f", task.Branch, tip)
+	if err := s.publishPending(t.Context(), time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+
+	ref := "refs/abiline/unpublished/" + first.ID
+	detail := executionFailure(t, s, first.ID)
+	if !strings.Contains(detail, ref) || !strings.Contains(detail, "checked out") ||
+		!strings.Contains(detail, runner.ErrIgnoredFiles.Error()) || strings.Contains(detail, "local.txt") {
+		t.Fatalf("unexpected rollback guidance: %q", detail)
+	}
+	for _, name := range []string{"HEAD", ref} {
+		if got := gitCommit(t, space.Path, name); got != first.CandidateSha {
+			t.Fatalf("%s = %s, want %s", name, got, first.CandidateSha)
+		}
+	}
+	fixtureGit(t, space.Path, "check-ignore", "local.txt")
 }
 
 func TestIntegrationRepairRequiresCheckpoint(t *testing.T) {

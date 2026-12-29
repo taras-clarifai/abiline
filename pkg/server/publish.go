@@ -254,7 +254,11 @@ func (s *Service) finishBranchConflict(ctx context.Context, execution db.ListPen
 		if ctx.Err() != nil {
 			return s.retryPublication(ctx, execution, now)
 		}
-		detail += " The controller preserved the commit for execution `" + execution.ID + "`. The workspace requires manual reconciliation."
+		if errors.Is(err, runner.ErrIgnoredFiles) && ref != "" {
+			detail += " Abiline saved the prepared commit as `" + ref + "` and left it checked out. " + runner.ErrIgnoredFiles.Error()
+		} else {
+			detail += " The controller preserved the commit for execution `" + execution.ID + "`. The workspace requires manual reconciliation."
+		}
 	} else {
 		canResume := detail == branchMovedReason && canRepairBranch(task, execution.EventType, execution.MergeBase)
 		detail += " Saved the prepared commit as `" + ref + "` in the task workspace."

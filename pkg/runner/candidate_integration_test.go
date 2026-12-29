@@ -33,6 +33,183 @@ func TestIntegrationOutgoingObjectBudget(t *testing.T) {
 	}
 }
 
+func TestIntegrationUnpublishedMergePaths(t *testing.T) {
+	t.Run("committed", func(t *testing.T) { checkUnpublishedMerges(t, true) })
+	t.Run("untracked", func(t *testing.T) { checkUnpublishedMerges(t, false) })
+}
+
+func TestIntegrationIndirectMergePaths(t *testing.T) {
+	const workflow = ".github/workflows/ci.yml"
+	for _, mode := range []string{"syncedFirst", "sideFirst", "octopus", "octopusTwoSynced", "octopusDropEnv", "editWorkflow", "dropEnv"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			w := publishedWorkspaceFixture(t)
+			w.Published = ""
+			merge := func(branches ...string) {
+				t.Helper()
+				args := []string{"-c", "user.name=Dev", "-c", "user.email=d@example.invalid", "merge", "--no-commit"}
+				fixtureGit(t, w.Path, append(args, branches...)...)
+			}
+			fixtureGit(t, w.Path, "checkout", "-b", "upstream")
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(w.Path, workflow)), 0700); err != nil {
+				t.Fatal(err)
+			}
+			wsWrite(t, w.Path, workflow, "name: CI\n")
+			wsWrite(t, w.Path, ".env", "upstream\n")
+			w.Expected = commitInWorktree(t, w, "Upstream settings")
+			fixtureGit(t, w.Repository, "fetch", w.Path, "upstream:refs/abiline/base")
+
+			// The side branch stays on the old base.
+			fixtureGit(t, w.Path, "checkout", "-b", "synced", w.Branch)
+			wsWrite(t, w.Path, "feature", "local\n")
+			commitInWorktree(t, w, "Feature")
+			fixtureGit(t, w.Path, "checkout", "-b", "side")
+			wsWrite(t, w.Path, "side.txt", "side\n")
+			commitInWorktree(t, w, "Side change")
+			fixtureGit(t, w.Path, "checkout", "synced")
+			merge("upstream")
+			commitInWorktree(t, w, "Merge upstream")
+
+			first, second := "synced", "side"
+			if mode == "sideFirst" {
+				first, second = second, first
+			}
+			fixtureGit(t, w.Path, "checkout", "-B", w.Branch, first)
+			if strings.HasPrefix(mode, "octopus") {
+				start := "side^"
+				if mode == "octopusTwoSynced" {
+					start = "upstream"
+				}
+				fixtureGit(t, w.Path, "checkout", "-b", "extra", start)
+				wsWrite(t, w.Path, "extra.txt", "extra\n")
+				commitInWorktree(t, w, "Extra change")
+				fixtureGit(t, w.Path, "checkout", w.Branch)
+				merge(second, "extra")
+			} else {
+				merge(second)
+			}
+			switch mode {
+			case "editWorkflow":
+				wsWrite(t, w.Path, workflow, "name: Local CI\n")
+			case "dropEnv", "octopusDropEnv":
+				fixtureGit(t, w.Path, "rm", ".env")
+				commitInWorktree(t, w, "Drop settings during merge")
+				if _, _, err := w.Candidate(ctx, "dropped", "", nil); !errors.Is(err, errHistoryPath) {
+					t.Fatalf("merge removed upstream settings: %v", err)
+				}
+				return
+			}
+			commitInWorktree(t, w, "Merge branches")
+			head, changed, err := w.Candidate(ctx, "inherited", "", nil)
+			if err != nil || !changed {
+				t.Fatalf("indirect merge: changed=%v, %v", changed, err)
+			}
+			paths, err := w.outgoingPaths(ctx, w.Expected+".."+head, w.Expected)
+			if err != nil || strings.Contains(paths, workflow) != (mode == "editWorkflow") || !strings.Contains(paths, "side.txt") {
+				t.Errorf("outgoing paths: %q, %v", paths, err)
+			}
+
+			fixtureGit(t, w.Path, "checkout", "upstream")
+			wsWrite(t, w.Path, "README", "newer\n")
+			w.Expected = commitInWorktree(t, w, "Update README")
+			fixtureGit(t, w.Repository, "fetch", w.Path, "upstream:refs/abiline/base")
+			fixtureGit(t, w.Path, "checkout", w.Branch)
+			merge("upstream")
+			commitInWorktree(t, w, "Merge newer upstream")
+			if _, changed, err := w.Candidate(ctx, "again", "", nil); err != nil || !changed {
+				t.Errorf("after base advance: changed=%v, %v", changed, err)
+			}
+		})
+	}
+}
+
+func TestIntegrationHistoricalMergeLimit(t *testing.T) {
+	w := publishedWorkspaceFixture(t)
+	w.Published = ""
+	commit := func(args ...string) string {
+		cmd := []string{"-c", "user.name=Dev", "-c", "user.email=d@example.invalid", "commit-tree", w.Expected + "^{tree}"}
+		return fixtureGitOutput(t, w.Repository, append(cmd, args...)...)
+	}
+	base := w.Expected
+	local := commit("-p", base, "-m", "Feature")
+	merge := func() {
+		base = commit("-p", base, "-m", "Advance base")
+		local = commit("-p", local, "-p", base, "-m", "Merge base")
+	}
+	// The current tip is a direct parent and needs no historical lookup.
+	for range maxHistoricalMergeChecks + 1 {
+		merge()
+	}
+	if _, err := w.outgoingPaths(t.Context(), base+".."+local, base); err != nil {
+		t.Fatalf("historical merges at the limit plus the current tip: %v", err)
+	}
+	merge()
+	if _, err := w.outgoingPaths(t.Context(), base+".."+local, base); !errors.Is(err, errMergeLimit) {
+		t.Fatalf("expected the historical merge limit, got %v", err)
+	}
+}
+
+func checkUnpublishedMerges(t *testing.T, committed bool) {
+	t.Helper()
+	ctx := t.Context()
+	w := publishedWorkspaceFixture(t)
+	w.Published = ""
+	fixtureGit(t, w.Path, "checkout", "-b", "upstream")
+	wsWrite(t, w.Path, ".env", "upstream\n")
+	w.Expected = commitInWorktree(t, w, "Upstream settings")
+	fixtureGit(t, w.Repository, "fetch", w.Path, "upstream:refs/abiline/base")
+	fixtureGit(t, w.Path, "checkout", w.Branch)
+	wsWrite(t, w.Path, "feature", "local\n")
+	if committed {
+		commitInWorktree(t, w, "Feature")
+	}
+	fixtureGit(t, w.Path, "-c", "user.name=Dev", "-c", "user.email=d@example.invalid", "merge", "--no-ff", "--no-edit", "upstream")
+
+	if _, changed, err := w.Candidate(ctx, "inherited", "", nil); err != nil || !changed {
+		t.Fatalf("merge with unchanged upstream settings: changed=%v, %v", changed, err)
+	}
+	// Merging an obsolete tree after the verified tip must not hide a local deletion.
+	stale := fixtureGitOutput(t, w.Path, "-c", "user.name=Dev", "-c", "user.email=d@example.invalid",
+		"commit-tree", "upstream~1^{tree}", "-p", "HEAD", "-p", "upstream~1", "-m", "Restore old tree")
+	fixtureGit(t, w.Path, "reset", "--hard", stale)
+	if _, _, err := w.Candidate(ctx, "stale", "", nil); !errors.Is(err, errHistoryPath) {
+		t.Fatalf("stale merge removed upstream settings: %v", err)
+	}
+	fixtureGit(t, w.Path, "reset", "--hard", "HEAD^")
+
+	// The first candidate was rejected and upstream advanced again before the next repair.
+	fixtureGit(t, w.Path, "checkout", "upstream")
+	wsWrite(t, w.Path, "README", "newer\n")
+	w.Expected = commitInWorktree(t, w, "Update README")
+	fixtureGit(t, w.Repository, "fetch", w.Path, "upstream:refs/abiline/base")
+	fixtureGit(t, w.Path, "checkout", w.Branch)
+	fixtureGit(t, w.Path, "-c", "user.name=Dev", "-c", "user.email=d@example.invalid", "merge", "--no-edit", "upstream")
+	if _, changed, err := w.Candidate(ctx, "again", "", nil); err != nil || !changed {
+		t.Fatalf("second merge with unchanged upstream settings: changed=%v, %v", changed, err)
+	}
+	linked := w
+	linked.Published = w.Expected
+	if _, changed, err := linked.Candidate(ctx, "linked", "", nil); err != nil || !changed {
+		t.Fatalf("second merge on a linked branch: changed=%v, %v", changed, err)
+	}
+
+	// A later base advance and restoration must not make the same deletion publishable.
+	restored := fixtureGitOutput(t, w.Path, "-c", "user.name=Dev", "-c", "user.email=d@example.invalid",
+		"commit-tree", "HEAD^{tree}", "-p", stale, "-p", "upstream", "-m", "Restore upstream settings")
+	fixtureGit(t, w.Path, "reset", "--hard", restored)
+	if _, _, err := w.Candidate(ctx, "restored", "", nil); !errors.Is(err, errHistoryPath) {
+		t.Fatalf("missed earlier stale merge: %v", err)
+	}
+	fixtureGit(t, w.Path, "reset", "--hard", "ORIG_HEAD")
+	wsWrite(t, w.Path, ".env", "local\n")
+	commitInWorktree(t, w, "Local settings")
+	fixtureGit(t, w.Path, "restore", "--source=upstream", ".env")
+	commitInWorktree(t, w, "Revert local settings")
+	if _, _, err := w.Candidate(ctx, "reverted", "", nil); !errors.Is(err, errHistoryPath) {
+		t.Fatalf("reverted local edit: %v", err)
+	}
+}
+
 func submoduleWorkspace(t *testing.T) Workspace {
 	t.Helper()
 	return Workspace{

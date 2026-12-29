@@ -100,6 +100,9 @@ func (w Workspace) SaveConflict(ctx context.Context, execution, candidate string
 			return "", err
 		}
 	}
+	if _, err := w.checkIgnoredDiff(ctx, candidate); err != nil {
+		return ref, err
+	}
 	if err := w.checkoutBranchAt(ctx, w.Expected); err != nil {
 		return "", err
 	}

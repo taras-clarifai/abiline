@@ -36,6 +36,11 @@ func TestSafePhaseError(t *testing.T) {
 			want:  runner.ErrConflictingIndex,
 		},
 		{
+			name:  "ignored files require operator intervention",
+			cause: errors.Join(private, runner.ErrIgnoredFiles),
+			want:  runner.ErrIgnoredFiles,
+		},
+		{
 			name:  "unknown error uses the summary",
 			cause: private,
 			want:  errCandidate,

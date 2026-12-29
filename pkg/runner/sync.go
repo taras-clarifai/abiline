@@ -41,17 +41,27 @@ func (w Workspace) PendingBaseUpdate(ctx context.Context, pat string) (string, e
 	if head == "" {
 		return "", ErrRemoteChanged
 	}
-	if head == w.Expected {
-		return "", nil
-	}
-	previous, err := w.bareGit(ctx, "rev-parse", "--verify", "refs/abiline/base^{commit}")
-	if err != nil || previous == head {
+	previous, err := w.resumeBase(ctx)
+	if err != nil || head == w.Expected || previous == head {
 		return "", err
 	}
 	if previous != w.Expected {
 		return "", ErrUnpublishedWorkspace
 	}
 	return head, nil
+}
+
+// A repair can stop after SQLite records the new base but before the scan ref advances.
+func (w Workspace) resumeBase(ctx context.Context) (string, error) {
+	previous, err := w.baseCommit(ctx)
+	if err != nil || previous == w.Expected {
+		return previous, err
+	}
+	incoming, err := w.bareGit(ctx, "for-each-ref", "--format=%(objectname)", IncomingRef)
+	if err != nil || incoming != w.Expected {
+		return previous, err
+	}
+	return w.Expected, w.RecordBase(ctx)
 }
 
 type WorkspaceState struct {
@@ -157,10 +167,15 @@ func (w Workspace) resumeSync(ctx context.Context, target string) (WorkspaceStat
 	return state, nil
 }
 
+// RecordBase advances the outgoing scan baseline after SQLite records the verified base.
+func (w Workspace) RecordBase(ctx context.Context) error {
+	_, err := w.bareGit(ctx, "update-ref", "refs/abiline/base", w.Expected)
+	return err
+}
+
 func (w Workspace) ClearSync(ctx context.Context, target string) error {
-	// Advance the outgoing change scan's baseline only after SQLite records the new checkout.
 	if w.Published == "" && w.Expected == target {
-		if _, err := w.bareGit(ctx, "update-ref", "refs/abiline/base", target); err != nil {
+		if err := w.RecordBase(ctx); err != nil {
 			return err
 		}
 	}
@@ -205,8 +220,12 @@ type SyncTarget struct {
 func (w Workspace) OfferHead(ctx context.Context, pat, head string) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
+	branch := w.Branch
+	if w.Published == "" {
+		branch = w.BaseBranch
+	}
 	if err := w.VerifySyncTarget(ctx, pat, SyncTarget{
-		Branch:          w.Branch,
+		Branch:          branch,
 		SHA:             head,
 		FastForwardOnly: true,
 	}); err != nil {
@@ -221,17 +240,31 @@ func (w Workspace) OfferHead(ctx context.Context, pat, head string) error {
 	if err := w.importHead(ctx, w.Repository, ".", head+"\n^"+w.Expected); err != nil {
 		return err
 	}
+	if err := w.checkIgnoredFiles(ctx, head); err != nil {
+		return err
+	}
 	_, err := w.localGit(ctx, "update-ref", "--no-deref", IncomingRef, head)
 	return err
 }
 
 func (w Workspace) VerifyRepair(ctx context.Context) error {
-	if err := w.Verify(ctx); err != nil {
+	head, err := w.identityHead(ctx)
+	if err != nil {
 		return err
 	}
+	if err := w.checkUnmerged(ctx); err != nil {
+		return err
+	}
+	return w.verifyAncestry(ctx, head)
+}
+
+func (w Workspace) checkUnmerged(ctx context.Context) error {
 	unmerged, err := w.localGit(ctx, "ls-files", "--unmerged", "-z")
-	if err != nil || unmerged != "" {
-		return errors.Join(ErrWorkspaceIdentity, err)
+	if err != nil {
+		return err
+	}
+	if unmerged != "" {
+		return ErrRepairConflict
 	}
 	return nil
 }

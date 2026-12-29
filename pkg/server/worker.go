@@ -234,7 +234,9 @@ func (s *Service) prepareExecution(ctx context.Context, execution db.GetExecutio
 	if err := s.verifyExecutionReview(ctx, execution, head); err != nil {
 		return state, task, err
 	}
-	if err := s.syncWorkspace(ctx, &task, head, &state, canRepairBranch(task, execution.EventType, execution.MergeBase)); err != nil {
+	canRepairBase := !task.PullNumber.Valid && task.PublishedSha == "" && execution.EventType == eventIssueComment
+	canRepairBeforeRun := canRepairBase || canRepairBranch(task, execution.EventType, execution.MergeBase)
+	if err := s.syncWorkspace(ctx, &task, head, &state, canRepairBeforeRun); err != nil {
 		return state, task, err
 	}
 	if execution.EnableSubmodules {
@@ -304,8 +306,8 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 	space := s.workspace(task)
 	s.logger.DebugContext(ctx, "workspace ready", "branch", task.Branch, "expected_sha", task.ExpectedSha, "session_id", task.SessionID)
 	s.logger.DebugContext(ctx, "preparing agent prompt and environment", "target_type", execution.TargetType)
-	canRepair := canRepairBranch(task, execution.EventType, execution.MergeBase)
-	prompt, err := s.prepareAgentPrompt(ctx, execution, task, state, canRepair)
+	canRepairPush := canRepairBranch(task, execution.EventType, execution.MergeBase)
+	prompt, err := s.prepareAgentPrompt(ctx, execution, task, state, canRepairPush)
 	if err != nil {
 		return outcome, err
 	}
@@ -331,7 +333,7 @@ func (s *Service) executeAgent(ctx context.Context, execution db.GetExecutionByI
 		space:       space,
 		prompt:      prompt,
 		env:         env,
-		canRepair:   canRepair,
+		repairPush:  canRepairPush,
 	}
 	if err := s.runAgent(ctx, session, &state, &outcome); err != nil {
 		return outcome, err
@@ -351,7 +353,7 @@ type agentSession struct {
 	space       runner.Workspace
 	prompt      string
 	env         executionEnvironment
-	canRepair   bool
+	repairPush  bool
 }
 
 func (s *Service) runAgent(ctx context.Context, session agentSession, state *runner.WorkspaceState, outcome *agentOutcome) error {
@@ -384,11 +386,11 @@ func (s *Service) runAgent(ctx context.Context, session agentSession, state *run
 		return space.RunOpenCode(run.ctx, s.cfg.Agent.OpenCodeCommand, model, task.SessionID, prompt, env.agent)
 	}
 	summary, err := runTurn(session.prompt)
-	if err == nil && session.canRepair && state.Incoming == "" {
+	if err == nil && session.repairPush && state.Incoming == "" {
 		outcome.checkpoint, err = s.prepareConcurrentRepair(ctx, task, run, state)
 		if err == nil && state.Incoming != "" {
 			s.logger.InfoContext(ctx, "asking OpenCode to reconcile a concurrent push", "incoming_sha", state.Incoming)
-			summary, err = runTurn(repairPrompt(state.Baseline, state.Incoming))
+			summary, err = runTurn(repairPrompt(task, state.Incoming))
 		}
 	}
 	stopped := s.endRun(ctx, task, run, summary, err)
@@ -679,7 +681,7 @@ func safePhaseError(cause, summary error) error {
 		errAutoMergeActive, runner.ErrGitOutputLimit, errUnpublishedWorkspace, runner.ErrConflictingIndex, runner.ErrUnexpectedDirectory,
 		runner.ErrSubmoduleRemoval, runner.ErrDirtySubmodule, runner.ErrPinConfig,
 		runner.ErrPinUnavailable, runner.ErrSubmodules, runner.ErrMergeConflict,
-		runner.ErrBranchTaken, runner.ErrBranchReplaced} {
+		runner.ErrBranchTaken, runner.ErrBranchReplaced, runner.ErrIgnoredFiles, runner.ErrRepairConflict, runner.ErrCheckpointSize} {
 		if errors.Is(cause, safe) {
 			return safe
 		}

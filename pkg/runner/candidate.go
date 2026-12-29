@@ -2,14 +2,12 @@ package runner
 
 import (
 	"bufio"
-	"cmp"
 	"context"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -30,7 +28,15 @@ func blocked(reason string) *PublicationError {
 	}
 }
 
-const repairHistory = " Fix the affected unpublished commits while preserving other edits. A later commit alone will not remove the change from history."
+const (
+	maxObjectSize = 1 << 20
+	maxTotalSize  = 64 << 20
+	repairHistory = " Fix the affected unpublished commits while preserving other edits. A later commit alone will not remove the change from history."
+
+	// Each historical lookup starts a separate Git process and walks the commit graph.
+	// Even a small bundle can contain thousands of merges and exhaust the publication timeout.
+	maxHistoricalMergeChecks = 64
+)
 
 type credentialMatch struct {
 	pending *PublicationError
@@ -47,6 +53,7 @@ var (
 	errUnsupportedFile = blocked("a pending change includes a symlink or special file. Keep only regular files in the change.")
 	errFileTooLarge    = blocked("a pending file exceeds 1 MiB. Reduce its size or exclude generated files from the change.")
 	errHistoryPath     = blocked("an unpublished commit changes a restricted path. Check for credential filenames, reserved scratch paths and line breaks in names." + repairHistory)
+	errMergeLimit      = blocked("more than " + strconv.Itoa(maxHistoricalMergeChecks) + " earlier base merges require verification. Preserve the edits and simplify the unpublished history before retrying.")
 	errObjectTooLarge  = blocked("an outgoing Git object exceeds 1 MiB." + repairHistory)
 	errObjectsTooLarge = blocked("outgoing Git objects exceed 64 MiB in total. Reduce the amount of data in unpublished history.")
 	errBundleTooLarge  = blocked("the outgoing Git bundle exceeds 64 MiB. Reduce the amount of data in unpublished history.")
@@ -116,8 +123,9 @@ func (w Workspace) DiscardHead(ctx context.Context) error {
 	return err
 }
 
-func (w Workspace) candidateStatus(ctx context.Context) (string, error) {
-	return w.localGit(ctx, "status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none")
+func (w Workspace) candidateStatus(ctx context.Context, prefix ...string) (string, error) {
+	args := append(prefix, "status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none")
+	return w.localGit(ctx, args...)
 }
 
 func (w Workspace) commitChanges(ctx context.Context, secrets []string) error {
@@ -231,12 +239,11 @@ func checkLocalFile(root *os.Root, name string, pin bool, secrets []string) erro
 		return errCandidateFile
 	}
 	defer file.Close()
-	const maxFileSize = 1 << 20
-	content, err := io.ReadAll(io.LimitReader(file, maxFileSize+1))
+	content, err := io.ReadAll(io.LimitReader(file, maxObjectSize+1))
 	if err != nil {
 		return errCandidateFile
 	}
-	if len(content) > maxFileSize {
+	if len(content) > maxObjectSize {
 		return errFileTooLarge
 	}
 	if match := matchCredential(string(content), secrets); match != nil {
@@ -258,7 +265,7 @@ func (w Workspace) importBundle(ctx context.Context, head string) error {
 	}
 	output := &boundedBundle{
 		writer:    bundle,
-		remaining: 64 << 20,
+		remaining: maxTotalSize,
 	}
 	cmd.Stdout = output
 	superviseProcess(cmd)
@@ -287,9 +294,16 @@ func (w Workspace) checkOutgoing(ctx context.Context, head, pat string, secrets 
 	if _, err := w.bareGit(ctx, "merge-base", "--is-ancestor", w.Expected, head); err != nil {
 		return err
 	}
-	base := cmp.Or(w.Published, "refs/abiline/base")
+	base := w.Published
+	if base == "" {
+		var err error
+		base, err = w.baseCommit(ctx)
+		if err != nil {
+			return err
+		}
+	}
 	revision := base + ".." + head
-	names, err := w.outgoingPaths(ctx, revision)
+	names, err := w.outgoingPaths(ctx, revision, base)
 	if err != nil {
 		return err
 	}
@@ -317,30 +331,90 @@ func (w Workspace) checkOutgoing(ctx context.Context, head, pat string, secrets 
 	return w.verifyOutgoingPins(ctx, pat, base, head)
 }
 
-func (w Workspace) outgoingPaths(ctx context.Context, revision string) (string, error) {
-	history, err := w.bareGit(ctx, "rev-list", "--parents", revision)
+func (w Workspace) outgoingPaths(ctx context.Context, revision, base string) (string, error) {
+	input, err := historyDiffInput(ctx, w.bareGit, revision, base)
+	if err != nil {
+		return "", err
+	}
+	cmd := controllerCommand(ctx, w.Repository, nil, historyDiffArgs()...)
+	cmd.Stdin = strings.NewReader(input)
+	return gitOutput(ctx, cmd, "diff-tree")
+}
+
+func historyDiffArgs() []string {
+	return []string{"diff-tree", "--stdin", "--root", "-r", "-m", "--no-commit-id", "--no-renames", "--no-ext-diff",
+		"--ignore-submodules=none", "--name-only", "-z"}
+}
+
+// A commit inherits the verified base if any parent has it. Only parents with different
+// older tips require a Git lookup. A root commit has no upstream tip.
+func inheritedTip(parents []string, upstream map[string]string, base string) (string, bool) {
+	var first string
+	allSame := true
+	for i, parent := range parents {
+		tip := upstream[parent]
+		if tip == base {
+			return base, true
+		}
+		if i == 0 {
+			first = tip
+		} else if tip != first {
+			allSame = false
+		}
+	}
+	return first, allSame
+}
+
+// Publication reads the imported bundle in controller Git. Repair inspects the unpublished checkout in its jail.
+func historyDiffInput(ctx context.Context, git func(context.Context, ...string) (string, error), revision, base string) (string, error) {
+	history, err := git(ctx, "rev-list", "--parents", "--topo-order", "--reverse", revision)
 	if err != nil {
 		return "", err
 	}
 	var input strings.Builder
+	remainingChecks := maxHistoricalMergeChecks
+	upstream := make(map[string]string)
 	for line := range strings.SplitSeq(history, "\n") {
 		ids := strings.Fields(line)
 		if len(ids) == 0 || !shaPattern.MatchString(ids[0]) {
 			return "", errObjectScan
 		}
 		commit, parents := ids[0], ids[1:]
+		// Parents come first. A missing parent belongs to the verified base history.
+		for _, parent := range parents {
+			if _, seen := upstream[parent]; !seen {
+				upstream[parent] = parent
+			}
+		}
+		tip, known := inheritedTip(parents, upstream, base)
+		if !known {
+			if remainingChecks == 0 {
+				return "", errMergeLimit
+			}
+			remainingChecks--
+			tip, err = git(ctx, "merge-base", "--all", commit, base)
+			if err != nil {
+				return "", err
+			}
+			if !shaPattern.MatchString(tip) {
+				// Multiple merge bases leave diff-tree comparing against every parent.
+				tip = ""
+			}
+		}
+		upstream[commit] = tip
+
 		input.WriteString(commit)
-		// Override diff-tree's parents only for a direct merge of the verified tip.
-		// The other side's outgoing commits are scanned individually, including reverted edits.
-		if len(parents) == 2 && slices.Contains(parents, w.Published) {
-			input.WriteString(" " + w.Published)
+		// Compare the resolution against every parent carrying the newest base so a stale version counts as a local edit.
+		if len(parents) > 1 && tip != "" {
+			for _, parent := range parents {
+				if upstream[parent] == tip {
+					input.WriteString(" " + parent)
+				}
+			}
 		}
 		input.WriteByte('\n')
 	}
-	cmd := controllerCommand(ctx, w.Repository, nil, "diff-tree", "--stdin", "--root", "-r", "-m",
-		"--no-commit-id", "--no-renames", "--name-only", "-z")
-	cmd.Stdin = strings.NewReader(input.String())
-	return gitOutput(ctx, cmd, "diff-tree")
+	return input.String(), nil
 }
 
 func (w Workspace) scanOutgoingObjects(ctx context.Context, objects string, secrets []string) error {
@@ -371,8 +445,7 @@ func (w Workspace) scanOutgoingObjects(ctx context.Context, objects string, secr
 }
 
 func scanGitObjects(output *bufio.Reader, objects, secrets []string) error {
-	const maxObjectSize = 1 << 20
-	remaining := int64(64 << 20)
+	remaining := int64(maxTotalSize)
 	for _, object := range objects {
 		header, err := output.ReadSlice('\n')
 		fields := strings.Fields(string(header))

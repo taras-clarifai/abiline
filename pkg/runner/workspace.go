@@ -115,6 +115,10 @@ func (w Workspace) Create(ctx context.Context, pat string) (_ string, returnErr 
 	return sha, nil
 }
 
+func (w Workspace) baseCommit(ctx context.Context) (string, error) {
+	return w.bareGit(ctx, "rev-parse", "--verify", "refs/abiline/base^{commit}")
+}
+
 func (w Workspace) create(ctx context.Context, pat string) (string, error) {
 	if _, err := w.bareGit(ctx, "init", "--bare", "--template="); err != nil {
 		return "", err
@@ -125,7 +129,7 @@ func (w Workspace) create(ctx context.Context, pat string) (string, error) {
 		w.Remote, base+":refs/abiline/base"); err != nil {
 		return "", err
 	}
-	sha, err := w.bareGit(ctx, "rev-parse", "--verify", "refs/abiline/base^{commit}")
+	sha, err := w.baseCommit(ctx)
 	if err != nil || !shaPattern.MatchString(sha) || w.Expected != "" && sha != w.Expected {
 		return "", errors.Join(ErrWorkspaceIdentity, err)
 	}
@@ -174,13 +178,20 @@ func (w Workspace) Verify(ctx context.Context) error {
 
 func (w Workspace) verifiedHead(ctx context.Context) (string, error) {
 	head, err := w.identityHead(ctx)
-	if err != nil || head == w.Expected {
-		return head, err
+	if err != nil {
+		return "", err
+	}
+	return head, w.verifyAncestry(ctx, head)
+}
+
+func (w Workspace) verifyAncestry(ctx context.Context, head string) error {
+	if head == w.Expected {
+		return nil
 	}
 	if _, err := w.localGit(ctx, "merge-base", "--is-ancestor", w.Expected, head); err != nil {
-		return "", errors.Join(ErrWorkspaceIdentity, err)
+		return errors.Join(ErrWorkspaceIdentity, err)
 	}
-	return head, nil
+	return nil
 }
 
 func (w Workspace) identityHead(ctx context.Context) (string, error) {
@@ -192,8 +203,12 @@ func (w Workspace) identityHead(ctx context.Context) (string, error) {
 	identity, err := w.localGit(ctx, "rev-parse", "--absolute-git-dir", "--show-toplevel", "HEAD^{commit}", "--symbolic-full-name", "HEAD")
 	revs, ok := strings.CutPrefix(identity, filepath.Join(w.Path, ".git")+"\n"+w.Path+"\n")
 	head, branch, _ := strings.Cut(revs, "\n")
-	if err != nil || !ok || !shaPattern.MatchString(head) || branch != "refs/heads/"+w.Branch {
+	if err != nil || !ok || !shaPattern.MatchString(head) {
 		return "", errors.Join(ErrWorkspaceIdentity, err)
+	}
+	if branch != "refs/heads/"+w.Branch {
+		// A rebase stops on conflicts with a detached HEAD.
+		return "", errors.Join(ErrWorkspaceIdentity, w.checkUnmerged(ctx))
 	}
 	for _, direction := range [][]string{{}, {"--push"}} {
 		args := append([]string{"remote", "get-url", "--all"}, direction...)

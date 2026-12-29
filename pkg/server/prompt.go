@@ -52,7 +52,7 @@ func (s *Service) prepareAgentPrompt(ctx context.Context, execution db.GetExecut
 	if state.Unpublished() {
 		prompt += "\n\n" + resumeNote(state)
 		if state.Incoming != "" {
-			prompt += "\n\n" + repairPrompt(task.ExpectedSha, state.Incoming)
+			prompt += "\n\n" + repairPrompt(task, state.Incoming)
 		}
 	} else if !canRepair || state.Created || state.Baseline == task.ExpectedSha {
 		return prompt, nil
@@ -79,12 +79,16 @@ func resumeNote(state runner.WorkspaceState) string {
 		state.Baseline, state.LocalCommits, state.ChangedPaths, state.UntrackedPaths)
 }
 
-func repairPrompt(baseline, incoming string) string {
-	return fmt.Sprintf("The remote branch advanced from %s to %s (available locally as %s). "+
+func repairPrompt(task db.Task, incoming string) string {
+	branch := "remote branch"
+	if task.PublishedSha == "" {
+		branch = "base branch for this unpublished task"
+	}
+	return fmt.Sprintf("The %s advanced from %s to %s (available locally as %s). "+
 		"Inspect the incoming changes and reconcile unpublished commits and edits with this exact tip. "+
 		"Preserve both sets of changes, resolve conflicts and finish any Git operation. "+
 		"Leave the task branch checked out with HEAD equal to or descending from the new tip. "+
-		"Do not push. Rerun relevant checks and report the combined result.", baseline, incoming, runner.IncomingRef)
+		"Do not push. Rerun relevant checks and report the combined result.", branch, task.ExpectedSha, incoming, runner.IncomingRef)
 }
 
 func (s *Service) previousWorkNote(ctx context.Context, executionID string, task db.Task, state runner.WorkspaceState, canRepair bool) (string, error) {
@@ -103,6 +107,9 @@ func (s *Service) previousWorkNote(ctx context.Context, executionID string, task
 		detail, err := s.executionErrorDetail(previous.ID, previous.Error)
 		if err != nil {
 			return "", err
+		}
+		if state.Incoming != "" && detail == errSyncUnpublished.Error() {
+			return "", nil
 		}
 		return "Previous execution failed: " + detail, nil
 	}

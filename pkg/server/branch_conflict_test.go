@@ -351,24 +351,6 @@ func checkUnpublishedBase(t *testing.T, s *Service, id, head string) runner.Work
 	return space
 }
 
-func TestIntegrationResumeWithMovedBase(t *testing.T) {
-	s := workerFixture(t)
-	setAgentScript(t, s, "echo partial > README\nexit 1")
-	first := executeIssueFixture(t, s)
-	base := gitCommit(t, s.remoteURL(""), "main")
-	advanceBase(t, s.remoteURL(""))
-	setAgentScript(t, s, "echo overwritten > README")
-	queueFollowup(t, s, first.TaskID, "103")
-	failed := executeNext(t, s, "failed")
-	if detail := executionFailure(t, s, failed.ID); detail != errSyncUnpublished.Error() {
-		t.Fatalf("unexpected failure: %s", detail)
-	}
-	space := checkUnpublishedBase(t, s, first.TaskID, base)
-	if data, err := os.ReadFile(filepath.Join(space.Path, "README")); err != nil || string(data) != "partial\n" {
-		t.Fatalf("lost local work: %q (%v)", data, err)
-	}
-}
-
 func TestIntegrationRestartBeforeFirstPush(t *testing.T) {
 	s := workerFixture(t, controlComment("103", "@abi task-restart Use pagination"), emptyPullList)
 	claim, done := startActiveRun(t, s, "echo partial > README")

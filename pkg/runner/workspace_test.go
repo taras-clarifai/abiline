@@ -2,12 +2,108 @@ package runner
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestRepairCheckpointSize(t *testing.T) {
+	for _, mode := range []string{"file", "total", "limit", "--assume-unchanged", "--skip-worktree"} {
+		t.Run(mode, func(t *testing.T) {
+			w := shelveFixture(t)
+			files, size := 1, 1<<20
+			switch mode {
+			case "--assume-unchanged", "--skip-worktree":
+				wsGit(t, w.Path, "update-index", mode, "README")
+				if err := os.Truncate(filepath.Join(w.Path, "README"), int64(size+1)); err != nil {
+					t.Fatal(err)
+				}
+			case "file":
+				size++
+			case "total":
+				files = 65
+			}
+			for i := range files {
+				name := fmt.Sprintf("output-%d", i)
+				wsWrite(t, w.Path, name, "")
+				if err := os.Truncate(filepath.Join(w.Path, name), int64(size)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := wsGitOut(t, w.Path, "count-objects")
+			_, err := w.CheckpointRepair(t.Context(), "size")
+			if paths, err := filepath.Glob(filepath.Join(w.Path, ".git/abiline-snapshot.*")); err != nil || len(paths) != 0 {
+				t.Fatalf("temporary checkpoint indexes = %v, %v", paths, err)
+			}
+			if mode == "limit" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "MiB") {
+				t.Fatalf("expected checkpoint size rejection, got %v", err)
+			}
+			if after := wsGitOut(t, w.Path, "count-objects"); after != before {
+				t.Fatalf("checkpoint wrote objects before rejecting files: %s -> %s", before, after)
+			}
+		})
+	}
+}
+
+func TestRepairCheckpointDirectoryToFile(t *testing.T) {
+	w := shelveFixture(t)
+	if err := os.Mkdir(filepath.Join(w.Path, "folder"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	wsGit(t, w.Path, "mv", "README", "folder/text")
+	if err := os.RemoveAll(filepath.Join(w.Path, "folder")); err != nil {
+		t.Fatal(err)
+	}
+	wsWrite(t, w.Path, "folder", "replacement\n")
+	checkpoint, err := w.CheckpointRepair(t.Context(), "replace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := wsGitOut(t, w.Path, "show", checkpoint.SHA+":folder"); got != "replacement\n" {
+		t.Fatalf("checkpoint folder = %q", got)
+	}
+}
+
+func TestRepairCheckpointScansUnchangedFilesOnce(t *testing.T) {
+	w := shelveFixture(t)
+	// Git rechecks files with the same timestamp as the index even when their stat data matches.
+	old := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(filepath.Join(w.Path, "README"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	wsGit(t, w.Path, "config", "filter.count.clean", "echo read >> .git/reads; cat")
+	wsWrite(t, w.Path, ".gitattributes", "README filter=count\n")
+	wsWrite(t, w.Path, "hidden", "original\n")
+	wsGit(t, w.Path, "add", "README", ".gitattributes", "hidden")
+	wsGit(t, w.Path, "update-index", "--skip-worktree", "hidden")
+	wsWrite(t, w.Path, "hidden", "changed\n")
+	wsWrite(t, w.Path, ":(exclude)notes", "new\n")
+	wsWrite(t, w.Path, ".git/reads", "")
+
+	checkpoint, err := w.CheckpointRepair(t.Context(), "scan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reads, err := os.ReadFile(filepath.Join(w.Path, ".git/reads")); err != nil || string(reads) != "read\n" {
+		t.Fatalf("unchanged README reads = %q, %v", reads, err)
+	}
+	if got := wsGitOut(t, w.Path, "show", checkpoint.SHA+":hidden"); got != "changed\n" {
+		t.Fatalf("hidden change = %q", got)
+	}
+	if got := wsGitOut(t, w.Path, "show", checkpoint.SHA+"::(exclude)notes"); got != "new\n" {
+		t.Fatalf("literal path = %q", got)
+	}
+}
 
 func TestRepairCheckpointPreservesWorkspace(t *testing.T) {
 	w := shelveFixture(t)

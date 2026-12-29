@@ -13,7 +13,7 @@ import (
 
 var (
 	ErrHookFailed   = errors.New("workspace hook failed")
-	ErrHookSnapshot = errors.New("Could not verify the workspace before running the hook. Check for unresolved Git conflicts and retry.")
+	ErrHookSnapshot = errors.New("Could not verify the workspace before running the hook. Ask the server operator to check for unresolved Git conflicts and finish any pending Git operation before retrying.")
 	ErrHookChanges  = errors.New("hook changed repository files or the workspace could not be verified")
 )
 
