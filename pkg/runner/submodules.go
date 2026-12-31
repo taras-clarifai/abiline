@@ -219,6 +219,14 @@ func (w Workspace) changedPins(ctx context.Context, stage string, initializing b
 		}
 		if previous != pin.sha {
 			changed = append(changed, pin)
+			continue
+		}
+		// The index gitlink matches, but a half-installed submodule whose
+		// previous importHead never reached checkout has an unborn or stale
+		// HEAD. Treat that as changed during initialization so the retry checks
+		// out the pin before verifySubmodules runs, instead of wedging on it.
+		if initializing && w.submoduleHead(ctx, pin.path) != pin.sha {
+			changed = append(changed, pin)
 		}
 	}
 	// Removing a populated submodule may strand ignored files or local history.
@@ -277,6 +285,16 @@ func (w Workspace) installSubmodules(ctx context.Context, update submoduleUpdate
 	}
 	_, err := w.localGit(ctx, "submodule", "foreach", "--quiet", "--recursive", "git submodule init")
 	return err
+}
+
+// submoduleHead reports the commit currently checked out in the submodule at
+// path, or empty if its HEAD is unborn (no commit checked out yet).
+func (w Workspace) submoduleHead(ctx context.Context, path string) string {
+	head, err := w.localGit(ctx, "-C", path, "rev-parse", "-q", "--verify", "HEAD")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(head)
 }
 
 func (w Workspace) prepareSubmodule(ctx context.Context, source, path string) error {
