@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -118,6 +120,13 @@ func TestPrepareWatchdogDoesNotStartCommand(t *testing.T) {
 }
 
 func TestPrepareWatchdogForksWatcherBeforeStart(t *testing.T) {
+	// /proc/self/task/<tid>/children lists only the children of the current
+	// OS thread. Pin this goroutine so the baseline count and the polling
+	// loop below read the same thread's children and cannot miss the watcher
+	// if the runtime moves the goroutine between threads.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	cmd := exec.Command("sleep", "300")
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setpgid:   true,
@@ -153,7 +162,11 @@ func directChildCount(t *testing.T) int {
 }
 
 func TestPrepareWatchdogKillsProcessGroup(t *testing.T) {
-	cmd := exec.Command("sleep", "300")
+	// Spawn a leader that forks a long-lived descendant. Killing only the
+	// leader PID would leave the descendant alive, so asserting the
+	// descendant exits distinguishes process-group killing from PID-only
+	// killing (the watchdog must honor Setpgid).
+	cmd := exec.Command("sh", "-c", "sleep 300 & wait")
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setpgid:   true,
 		Pdeathsig: syscall.SIGKILL,
@@ -166,6 +179,7 @@ func TestPrepareWatchdogKillsProcessGroup(t *testing.T) {
 		cleanup()
 		t.Fatal(err)
 	}
+	descendant := waitForDescendant(t, cmd.Process.Pid, 3*time.Second)
 	arm()
 	cleanup()
 	if !waitForExit(cmd, 3*time.Second) {
@@ -173,6 +187,43 @@ func TestPrepareWatchdogKillsProcessGroup(t *testing.T) {
 		cmd.Wait()
 		t.Fatalf("watchdog did not kill the child process group %d", cmd.Process.Pid)
 	}
+	if !processExited(descendant, 3*time.Second) {
+		syscall.Kill(descendant, syscall.SIGKILL)
+		t.Fatalf("watchdog killed leader %d but left descendant %d alive; process group was not killed", cmd.Process.Pid, descendant)
+	}
+}
+
+// waitForDescendant polls the leader's child list and returns the first
+// descendant PID. It skips the test where /proc is unavailable.
+func waitForDescendant(t *testing.T, pid int, timeout time.Duration) int {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/children", pid, pid))
+		if err == nil {
+			if fields := strings.Fields(string(data)); len(fields) > 0 {
+				if d, err := strconv.Atoi(fields[0]); err == nil {
+					return d
+				}
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Skipf("cannot read descendant of process %d on this platform", pid)
+	return 0
+}
+
+// processExited reports whether pid is no longer running. It polls because the
+// descendant may be reparented and reaped asynchronously after the group kill.
+func processExited(pid int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
 }
 
 func TestPrepareWatchdogKillsSpecificPID(t *testing.T) {
