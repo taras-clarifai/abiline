@@ -662,19 +662,13 @@ func (s *Service) recordPublicationResult(ctx context.Context, execution db.List
 	s.setTargetLogAttrs(common.LogAttrs(ctx), execution.SourceRepository, targetPull, int64(result.pullNumber))
 	// Publication observed the linked PR open, so a stale pr_closed latch left by a
 	// close->reopen bounce must be cleared before FinalizeClosedPullIfIdle runs. For
-	// auto-merge executions the earlier observation may have raced with a close event
-	// while the provider processed the mutation, so re-verify the PR is still open with
-	// a fresh fetch before clearing; a genuine close leaves the latch in place.
+	// auto-merge executions the fetch and clear run inside the transaction so a closure
+	// recorded during publication cannot be erased: the single DB connection serializes
+	// this transaction against the closure handler's MarkLinkedPullClosed, so a closure
+	// that races with the fetch blocks until the transaction commits, then sets its
+	// marker after the clear. Only a marker that already predates the fetch is cleared,
+	// and only if a fresh fetch confirms the PR is still open.
 	clearLinkedPull := execution.OriginType == targetIssue && result.pullNumber > 0 && !result.pullClosed
-	if clearLinkedPull && execution.AutoMerge {
-		verify, cancel := context.WithTimeout(ctx, requestTimeout)
-		open, err := s.linkedPullOpen(verify, execution.SourceRepository, result.pullNumber)
-		cancel()
-		if err != nil {
-			return errors.Join(err, s.retryPublication(ctx, execution, now))
-		}
-		clearLinkedPull = open
-	}
 	ctx, cancel := recordContext(ctx)
 	defer cancel()
 	outcome := db.FinishExecutionParams{
@@ -715,6 +709,24 @@ func (s *Service) recordPublicationResult(ctx context.Context, execution db.List
 				PullNumber:       pullNumber,
 			})
 		case clearLinkedPull:
+			if execution.AutoMerge {
+				task, taskErr := q.GetTaskByID(ctx, execution.TaskID)
+				if taskErr != nil {
+					return taskErr
+				}
+				if !task.FinalizationReason.Valid || task.FinalizationReason.String != pullClosed {
+					break
+				}
+				verify, verifyCancel := context.WithTimeout(ctx, requestTimeout)
+				open, fetchErr := s.linkedPullOpen(verify, execution.SourceRepository, result.pullNumber)
+				verifyCancel()
+				if fetchErr != nil {
+					return fetchErr
+				}
+				if !open {
+					break
+				}
+			}
 			err = q.ClearLinkedPullClosed(ctx, db.ClearLinkedPullClosedParams{
 				ID:               execution.TaskID,
 				SourceRepository: execution.SourceRepository,
