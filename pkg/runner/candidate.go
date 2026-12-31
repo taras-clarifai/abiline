@@ -491,8 +491,15 @@ func scratchPath(name string) bool {
 	return name == ".abiline" || strings.HasPrefix(name, ".abiline/")
 }
 
+// scratchLine reports whether a porcelain v1 status line describes any
+// .abiline scratch entry, regardless of its status code (staged, untracked
+// or ignored).
+func scratchLine(status string) bool {
+	return len(status) > 3 && scratchPath(status[3:])
+}
+
 func untrackedScratch(status string) bool {
-	return len(status) > 3 && (status[:3] == "?? " || status[:3] == "!! ") && scratchPath(status[3:])
+	return scratchLine(status) && (status[:3] == "?? " || status[:3] == "!! ")
 }
 
 func containsSecret(content string, secrets []string) bool {
