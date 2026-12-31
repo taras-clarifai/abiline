@@ -73,8 +73,8 @@ exit 1`)
 		t.Fatal("RequireCleanCheckout not cleared after successful shelve")
 	}
 
-	if _, _, err := service.prepare(ctx, task.ID); errors.Is(err, errCheckoutHold) {
-		t.Fatalf("prepare refused with errCheckoutHold after shelve (wedge persists): %v", err)
+	if _, _, err := service.prepare(ctx, task.ID); err != nil {
+		t.Fatalf("prepare failed after shelve (wedge persists): %v", err)
 	}
 }
 
