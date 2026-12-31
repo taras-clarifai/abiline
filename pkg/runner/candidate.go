@@ -466,11 +466,22 @@ func (w Workspace) outgoingPathsWithExcludes(ctx context.Context, head string, b
 		if err != nil {
 			return "", err
 		}
-		switch {
-		case paths == "":
-			paths = ccPaths
-		case ccPaths != "":
-			paths += "\x00" + ccPaths
+		// --cc omits paths matching any verified parent, which also hides a path
+		// the merge deleted from one parent when another parent never had it. Diff
+		// the same merges against each verified parent with -m --diff-filter=D so
+		// discarded restricted content is still reported; a retaining merge
+		// produces no deletion and stays accepted.
+		dropPaths, err := w.diffTreeStdin(ctx, historyDiffArgsCCDrops(), cc)
+		if err != nil {
+			return "", err
+		}
+		for _, extra := range []string{dropPaths, ccPaths} {
+			switch {
+			case paths == "":
+				paths = extra
+			case extra != "":
+				paths += "\x00" + extra
+			}
 		}
 	}
 	return paths, nil
@@ -489,6 +500,15 @@ func historyDiffArgs() []string {
 
 func historyDiffArgsCC() []string {
 	return []string{"diff-tree", "--stdin", "--root", "-r", "--cc", "--no-commit-id", "--no-renames", "--no-ext-diff",
+		"--ignore-submodules=none", "--name-only", "-z"}
+}
+
+// historyDiffArgsCCDrops diffs a merge against each verified parent separately
+// (-m) and keeps only deletions (--diff-filter=D): paths present in a verified
+// parent but absent from the merge result, i.e. content discarded during merge
+// resolution. --cc omits such paths when another verified parent never had them.
+func historyDiffArgsCCDrops() []string {
+	return []string{"diff-tree", "--stdin", "--root", "-r", "-m", "--diff-filter=D", "--no-commit-id", "--no-renames", "--no-ext-diff",
 		"--ignore-submodules=none", "--name-only", "-z"}
 }
 

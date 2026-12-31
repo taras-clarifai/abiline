@@ -214,6 +214,64 @@ func TestIntegrationAgentMergeRestrictedPath(t *testing.T) {
 			t.Fatalf("candidate does not contain the agent's feature")
 		}
 	})
+
+	// published_divergent_merge_deletes_env guards finding: a merge combining the
+	// published tip and the upstream base tip is diffed with --cc, which omits
+	// paths matching any verified parent. A path the merge deleted from the
+	// upstream side is hidden when the published parent never had it, so the scan
+	// must also report deletions relative to each verified parent. The
+	// published_divergent_multilevel case above is the retaining control.
+	t.Run("published_divergent_merge_deletes_env", func(t *testing.T) {
+		ctx := t.Context()
+		w := publishedWorkspaceFixture(t)
+		w.UpstreamBranch = "main"
+		wsWrite(t, w.Path, "task-file", "task\n")
+		taskCommit := commitInWorktree(t, w, "Task branch commit")
+		importWorktreeHeadIntoController(t, w)
+		w.Expected, w.Published = taskCommit, taskCommit
+		wsWrite(t, w.Path, "feature", "local\n")
+		commitInWorktree(t, w, "Feature")
+		advanceRemoteBase(t, w, ".env", "upstream\n")
+		agentMergeBase(t, w)
+		// A second branch off the published tip, merged back in with .env deleted
+		// during resolution. The deletion matches the side parent (no .env) and
+		// would disappear from a --cc scan.
+		fixtureGit(t, w.Path, "branch", "side", taskCommit)
+		fixtureGit(t, w.Path, "checkout", "side")
+		wsWrite(t, w.Path, "side", "side\n")
+		commitInWorktree(t, w, "Side")
+		fixtureGit(t, w.Path, "checkout", w.Branch)
+		fixtureGit(t, w.Path, "-c", "user.name=Dev", "-c", "user.email=d@example.invalid",
+			"merge", "--no-commit", "side")
+		fixtureGit(t, w.Path, "rm", "-f", ".env")
+		commitInWorktree(t, w, "Merge side dropping env")
+		if _, _, err := w.Candidate(ctx, "agent-merge-deletes-env", "", nil); !errors.Is(err, errHistoryPath) {
+			t.Fatalf("merge deleting upstream .env: err=%v, want errHistoryPath", err)
+		}
+	})
+
+	// published_divergent_ours_merge guards finding: a direct "git merge -s ours"
+	// of the upstream tip on a published task drops the upstream .env while the
+	// merge is still diffed with --cc (verified published and upstream parents),
+	// hiding the deletion against the published parent. The scan must reject it.
+	t.Run("published_divergent_ours_merge", func(t *testing.T) {
+		ctx := t.Context()
+		w := publishedWorkspaceFixture(t)
+		w.UpstreamBranch = "main"
+		wsWrite(t, w.Path, "task-file", "task\n")
+		taskCommit := commitInWorktree(t, w, "Task branch commit")
+		importWorktreeHeadIntoController(t, w)
+		w.Expected, w.Published = taskCommit, taskCommit
+		wsWrite(t, w.Path, "feature", "local\n")
+		commitInWorktree(t, w, "Feature")
+		advanceRemoteBase(t, w, ".env", "upstream\n")
+		fixtureGit(t, w.Path, "fetch", w.Remote, w.upstreamBranch())
+		fixtureGit(t, w.Path, "-c", "user.name=Dev", "-c", "user.email=d@example.invalid",
+			"merge", "--no-edit", "-s", "ours", "FETCH_HEAD")
+		if _, _, err := w.Candidate(ctx, "agent-ours-merge-divergent", "", nil); !errors.Is(err, errHistoryPath) {
+			t.Fatalf("ours merge dropping upstream .env: err=%v, want errHistoryPath", err)
+		}
+	})
 }
 
 // TestIntegrationAgentMergeFastForward verifies that an agent-initiated
