@@ -668,6 +668,16 @@ func (s *Service) recordPublicationResult(ctx context.Context, execution db.List
 	// that races with the fetch blocks until the transaction commits, then sets its
 	// marker after the clear. Only a marker that already predates the fetch is cleared,
 	// and only if a fresh fetch confirms the PR is still open.
+	// Tradeoff accepted per review: running the fetch inside the bounded recordContext
+	// transaction (3s, see worker.go recordContext) rather than with the full 15s
+	// requestTimeout means a slow provider, or a GitHub App token refresh during the
+	// fetch that needs the same single connection (SetMaxOpenConns(1)), rolls the
+	// publication back and reschedules it via RetryPublication, which does not count
+	// toward maxPublicationAttempts. Both self-recover on the next attempt. Moving the
+	// fetch outside the transaction would restore the budget and free the connection
+	// but reintroduces the closure-ordering race above, since MarkLinkedPullClosed sets
+	// finalization_reason idempotently with no revision; guarding the clear needs a
+	// schema migration plus regenerated sqlc, tracked as a separate follow-up.
 	clearLinkedPull := execution.OriginType == targetIssue && result.pullNumber > 0 && !result.pullClosed
 	ctx, cancel := recordContext(ctx)
 	defer cancel()
