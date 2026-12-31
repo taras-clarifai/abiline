@@ -42,8 +42,16 @@ func TagSetup(ctx context.Context, argv []string, taskID string) (map[string]str
 
 func runSupervised(ctx context.Context, cmd *exec.Cmd) error {
 	superviseProcess(cmd)
-	err := RunWithWatchdog(cmd)
-	return errors.Join(err, verifyInactive(ctx, cmd))
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	cleanup := armParentDeathWatchdog(cmd)
+	err := cmd.Wait()
+	// verifyInactive runs before cleanup disarms the watcher, so a supervisor
+	// crash during the grace window still kills remaining group members.
+	inactiveErr := verifyInactive(ctx, cmd)
+	cleanup()
+	return errors.Join(err, inactiveErr)
 }
 
 func superviseProcess(cmd *exec.Cmd) {
