@@ -867,18 +867,19 @@ func (s *Service) startSession(ctx context.Context, q *db.Queries, task *db.Task
 
 func (s *Service) workspace(task db.Task) runner.Workspace {
 	space := runner.Workspace{
-		TaskID:     task.ID,
-		Path:       filepath.Join(s.cfg.WorktreesPath, task.ID),
-		Repository: filepath.Join(s.cfg.RepositoriesPath, task.ID),
-		Remote:     s.remoteURL(task.SourceRepository),
-		GitBase:    s.cfg.gitBase(),
-		Branch:     task.Branch,
-		BaseBranch: fetchBranch(task),
-		Expected:   task.ExpectedSha,
-		Published:  task.PublishedSha,
-		Submodules: task.Submodules,
-		GitCommand: s.cfg.Workspace.GitCommand,
-		Logger:     s.logger,
+		TaskID:         task.ID,
+		Path:           filepath.Join(s.cfg.WorktreesPath, task.ID),
+		Repository:     filepath.Join(s.cfg.RepositoriesPath, task.ID),
+		Remote:         s.remoteURL(task.SourceRepository),
+		GitBase:        s.cfg.gitBase(),
+		Branch:         task.Branch,
+		BaseBranch:     fetchBranch(task),
+		UpstreamBranch: task.BaseBranch,
+		Expected:       task.ExpectedSha,
+		Published:      task.PublishedSha,
+		Submodules:     task.Submodules,
+		GitCommand:     s.cfg.Workspace.GitCommand,
+		Logger:         s.logger,
 	}
 	if provider, ok := s.provider.(rotatingTokenProvider); ok {
 		space.TokenSource = provider.gitTokenSource()

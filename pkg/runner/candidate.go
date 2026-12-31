@@ -295,15 +295,46 @@ func (w Workspace) checkOutgoing(ctx context.Context, head, pat string, secrets 
 		return err
 	}
 	base := w.Published
+	recorded := base
 	if base == "" {
 		var err error
 		base, err = w.baseCommit(ctx)
 		if err != nil {
 			return err
 		}
+		recorded = base
 	}
-	revision := base + ".." + head
-	names, err := w.outgoingPaths(ctx, revision, base)
+	// An agent can merge a newer tip of the base branch (e.g. git fetch origin &&
+	// git merge origin/main) without going through the server-mediated OfferHead flow.
+	// That leaves the scan baseline stale, so the upstream commits land inside
+	// base..head and are falsely attributed to the agent. Detect and verify the
+	// merged tip the same way the mediated flow does before scanning.
+	advanced, err := w.mergedBaseTip(ctx, head, pat, base)
+	if err != nil {
+		return err
+	}
+	base = advanced
+	if base == head {
+		return nil
+	}
+	// Outgoing commits are reachable from head but not from the verified merged
+	// tip. For published (PR) tasks the recorded base is the published tip, which
+	// diverges from upstream once the agent merges a newer base tip; excluding
+	// both keeps already-published task commits out of the scan while still
+	// excluding the upstream commits the agent merged. For unpublished tasks the
+	// recorded base is an ancestor of the merged tip: excluding it too is
+	// redundant, and doing so would let an "ours" merge drop upstream restricted
+	// content undetected (the merge tree matches the feature parent, so a combined
+	// diff omits the removed path). Keep the recorded base only when it still
+	// contributes independent history, i.e. it is not an ancestor of the verified
+	// tip.
+	excludes := []string{base}
+	if recorded != "" && recorded != base {
+		if _, err := w.bareGit(ctx, "merge-base", "--is-ancestor", recorded, base); err != nil {
+			excludes = append(excludes, recorded)
+		}
+	}
+	names, err := w.outgoingPathsWithExcludes(ctx, head, excludes)
 	if err != nil {
 		return err
 	}
@@ -321,7 +352,11 @@ func (w Workspace) checkOutgoing(ctx context.Context, head, pat string, secrets 
 		workflowChanges = workflowChanges || strings.HasPrefix(name, ".github/workflows/")
 	}
 	w.debug(ctx, "scanning outgoing Git objects", "workflow_changes", workflowChanges, "candidate_sha", head)
-	objects, err := w.bareGit(ctx, "rev-list", "--objects", "--no-object-names", revision)
+	objectArgs := []string{"rev-list", "--objects", "--no-object-names", head}
+	for _, exclude := range excludes {
+		objectArgs = append(objectArgs, "^"+exclude)
+	}
+	objects, err := w.bareGit(ctx, objectArgs...)
 	if err != nil {
 		return err
 	}
@@ -331,12 +366,130 @@ func (w Workspace) checkOutgoing(ctx context.Context, head, pat string, secrets 
 	return w.verifyOutgoingPins(ctx, pat, base, head)
 }
 
+// mergedBaseTip detects when the agent merged a newer tip of the base branch
+// that the server has not yet recorded. It fetches the current base branch head,
+// computes the merge base of that tip and the candidate head (the tip the agent
+// actually merged, even if upstream has since advanced), and verifies it is a
+// downstream advance of the recorded base. For published (PR) tasks whose
+// Expected commits are absent from the upstream branch, the divergence point of
+// the recorded base and the upstream tip is used instead of a direct ancestry
+// check against Expected. It returns the verified tip as the scan base, mirroring
+// the server-mediated OfferHead flow. If the remote cannot be reached, the
+// verification fails, or the agent did not merge a newer base tip, it returns the
+// recorded base unchanged.
+func (w Workspace) mergedBaseTip(ctx context.Context, head, pat, base string) (string, error) {
+	branch := w.upstreamBranch()
+	ref := "refs/abiline/base-remote"
+	// Bound only the optional upstream fetch so a stalled remote still leaves the
+	// recorded-base scan time to run within the Candidate deadline. The remaining
+	// verification uses the parent context. A fetch that exceeds the bound falls
+	// back to the recorded base, which can add upstream commits to the scan but
+	// still fails closed.
+	fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if _, err := w.remoteGit(fetchCtx, w.Repository, pat, "fetch", "--no-tags", "--no-recurse-submodules",
+		w.Remote, "+refs/heads/"+branch+":"+ref); err != nil {
+		return base, nil
+	}
+	remoteBase, err := w.bareGit(ctx, "rev-parse", "--verify", ref+"^{commit}")
+	_, _ = w.bareGit(ctx, "update-ref", "-d", ref)
+	if err != nil || !shaPattern.MatchString(remoteBase) {
+		return base, nil
+	}
+	if remoteBase == base || remoteBase == w.Expected {
+		return base, nil
+	}
+	// Use the merge base of the remote tip and head rather than remoteBase
+	// directly: if upstream advanced after the agent merged it, remoteBase is no
+	// longer an ancestor of head, but the merge base is the tip the agent
+	// actually merged. Multiple merge bases print several lines, which
+	// shaPattern rejects.
+	mergeBase, err := w.bareGit(ctx, "merge-base", "--all", remoteBase, head)
+	if err != nil || !shaPattern.MatchString(mergeBase) {
+		return base, nil
+	}
+	if mergeBase == base || mergeBase == w.Expected {
+		return base, nil
+	}
+	// Verify mergeBase is a legitimate downstream advance of the recorded base.
+	// For unpublished tasks, base (refs/abiline/base) is on the upstream branch.
+	// For published (PR) tasks, base is the published task tip whose own commits
+	// are absent from the upstream branch, so w.Expected cannot be tested against
+	// the upstream tip directly. The divergence point merge-base(base, remoteBase)
+	// is the common ancestor of the recorded base and the upstream tip; mergeBase
+	// must be strictly downstream of it, confirming the agent merged a newer
+	// upstream tip rather than sharing only the branch point.
+	divergence, err := w.bareGit(ctx, "merge-base", "--all", base, remoteBase)
+	if err != nil || !shaPattern.MatchString(divergence) {
+		return base, nil
+	}
+	if mergeBase == divergence {
+		return base, nil
+	}
+	if _, err := w.bareGit(ctx, "merge-base", "--is-ancestor", divergence, mergeBase); err != nil {
+		return base, nil
+	}
+	w.debug(ctx, "agent merged an unrecorded base tip", "merge_base", mergeBase, "recorded_base", base)
+	return mergeBase, nil
+}
+
 func (w Workspace) outgoingPaths(ctx context.Context, revision, base string) (string, error) {
 	input, err := historyDiffInput(ctx, w.bareGit, revision, base)
 	if err != nil {
 		return "", err
 	}
-	cmd := controllerCommand(ctx, w.Repository, nil, historyDiffArgs()...)
+	return w.diffTreeStdin(ctx, historyDiffArgs(), input)
+}
+
+// outgoingPathsWithExcludes scans commits reachable from head but not from any of
+// bases. It is the multi-base form of outgoingPaths used by checkOutgoing when the
+// agent merged a newer base tip on a published (PR) task: the recorded published tip
+// and the verified upstream tip are both excluded so neither side's content is
+// attributed to the agent. A merge that combines two already-verified histories is
+// diffed against every verified parent with --cc so only paths differing from all of
+// them (genuine merge edits) are reported.
+func (w Workspace) outgoingPathsWithExcludes(ctx context.Context, head string, bases []string) (string, error) {
+	revArgs := []string{head}
+	for _, b := range bases {
+		revArgs = append(revArgs, "^"+b)
+	}
+	input, cc, err := historyDiffInputCore(ctx, w.bareGit, revArgs, bases)
+	if err != nil {
+		return "", err
+	}
+	paths, err := w.diffTreeStdin(ctx, historyDiffArgs(), input)
+	if err != nil {
+		return "", err
+	}
+	if cc != "" {
+		ccPaths, err := w.diffTreeStdin(ctx, historyDiffArgsCC(), cc)
+		if err != nil {
+			return "", err
+		}
+		// --cc omits paths matching any verified parent, which hides restricted
+		// content a merge dropped or left stale relative to a verified parent.
+		// Compare each such merge against the verified parents' common ancestor so
+		// a clean upstream deletion is not blamed on the agent, while a deletion of
+		// shared content, a discarded upstream addition, or a stale -s ours rollback
+		// of a restricted file is still reported.
+		mergePaths, err := w.ccMergeAgentPaths(ctx, cc)
+		if err != nil {
+			return "", err
+		}
+		for _, extra := range []string{mergePaths, ccPaths} {
+			switch {
+			case paths == "":
+				paths = extra
+			case extra != "":
+				paths += "\x00" + extra
+			}
+		}
+	}
+	return paths, nil
+}
+
+func (w Workspace) diffTreeStdin(ctx context.Context, args []string, input string) (string, error) {
+	cmd := controllerCommand(ctx, w.Repository, nil, args...)
 	cmd.Stdin = strings.NewReader(input)
 	return gitOutput(ctx, cmd, "diff-tree")
 }
@@ -346,15 +499,127 @@ func historyDiffArgs() []string {
 		"--ignore-submodules=none", "--name-only", "-z"}
 }
 
+func historyDiffArgsCC() []string {
+	return []string{"diff-tree", "--stdin", "--root", "-r", "--cc", "--no-commit-id", "--no-renames", "--no-ext-diff",
+		"--ignore-submodules=none", "--name-only", "-z"}
+}
+
+// ccMergeAgentPaths reports restricted-path changes an agent can hide inside a
+// merge of two or more verified histories. --cc omits any path matching a verified
+// parent, so it misses paths the merge dropped from one parent when another parent
+// never had it, and paths the merge left at an older version while a verified parent
+// advanced it. Comparing the merge against the verified parents' common ancestor
+// distinguishes a clean upstream deletion (which must not block publication) from
+// content the agent deleted, an upstream addition the agent discarded, and a stale
+// -s ours rollback of a restricted file (which must).
+func (w Workspace) ccMergeAgentPaths(ctx context.Context, cc string) (string, error) {
+	var reported []string
+	for line := range strings.SplitSeq(cc, "\n") {
+		ids := strings.Fields(line)
+		if len(ids) < 3 { // merge commit and at least two verified parents
+			continue
+		}
+		merge, parents := ids[0], ids[1:]
+		mb, err := w.bareGit(ctx, append([]string{"merge-base"}, parents...)...)
+		if err != nil || !shaPattern.MatchString(mb) {
+			return "", errObjectScan
+		}
+		mergeNS, err := w.ccAncestorNameStatus(ctx, mb, merge)
+		if err != nil {
+			return "", err
+		}
+		parentDeleted := make(map[string]bool)
+		parentModified := make(map[string]bool)
+		parentAdded := make(map[string]bool)
+		for _, parent := range parents {
+			ns, err := w.ccAncestorNameStatus(ctx, mb, parent)
+			if err != nil {
+				return "", err
+			}
+			for p := range ns.deleted {
+				parentDeleted[p] = true
+			}
+			for p := range ns.modified {
+				parentModified[p] = true
+			}
+			for p := range ns.added {
+				parentAdded[p] = true
+			}
+		}
+		// A path the merge deleted from the common ancestor is a clean upstream
+		// deletion when a verified parent also deleted it; otherwise the agent
+		// removed shared content.
+		for path := range mergeNS.deleted {
+			if !parentDeleted[path] {
+				reported = append(reported, path)
+			}
+		}
+		// A path a verified parent added but the merge lacks was discarded by the
+		// agent (e.g. a -s ours merge dropping upstream content).
+		for path := range parentAdded {
+			if !mergeNS.changed[path] {
+				reported = append(reported, path)
+			}
+		}
+		// A restricted path a verified parent modified but the merge left at the
+		// ancestor version is a stale -s ours rollback.
+		for path := range parentModified {
+			if !mergeNS.changed[path] && unsafePath(path) {
+				reported = append(reported, path)
+			}
+		}
+	}
+	return strings.Join(reported, "\x00"), nil
+}
+
+func (w Workspace) ccAncestorNameStatus(ctx context.Context, base, commit string) (nameStatus, error) {
+	output, err := w.bareGit(ctx, "diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff",
+		"--ignore-submodules=none", "--name-status", "-z", base, commit)
+	if err != nil {
+		return nameStatus{}, err
+	}
+	return parseNameStatus(output), nil
+}
+
+type nameStatus struct {
+	changed, deleted, modified, added map[string]bool
+}
+
+func parseNameStatus(output string) nameStatus {
+	ns := nameStatus{
+		changed:  make(map[string]bool),
+		deleted:  make(map[string]bool),
+		modified: make(map[string]bool),
+		added:    make(map[string]bool),
+	}
+	fields := strings.Split(strings.TrimSuffix(output, "\x00"), "\x00")
+	for i := 0; i+1 < len(fields); i += 2 {
+		status, path := fields[i], fields[i+1]
+		if path == "" || status == "" {
+			continue
+		}
+		ns.changed[path] = true
+		switch status[0] {
+		case 'D':
+			ns.deleted[path] = true
+		case 'M':
+			ns.modified[path] = true
+		case 'A':
+			ns.added[path] = true
+		}
+	}
+	return ns
+}
+
 // A commit inherits the verified base if any parent has it. Only parents with different
 // older tips require a Git lookup. A root commit has no upstream tip.
-func inheritedTip(parents []string, upstream map[string]string, base string) (string, bool) {
+func inheritedTip(parents []string, upstream map[string]string, verified map[string]bool) (string, bool) {
 	var first string
 	allSame := true
 	for i, parent := range parents {
 		tip := upstream[parent]
-		if tip == base {
-			return base, true
+		if tip != "" && verified[tip] {
+			return tip, true
 		}
 		if i == 0 {
 			first = tip
@@ -367,17 +632,43 @@ func inheritedTip(parents []string, upstream map[string]string, base string) (st
 
 // Publication reads the imported bundle in controller Git. Repair inspects the unpublished checkout in its jail.
 func historyDiffInput(ctx context.Context, git func(context.Context, ...string) (string, error), revision, base string) (string, error) {
-	history, err := git(ctx, "rev-list", "--parents", "--topo-order", "--reverse", revision)
+	input, _, err := historyDiffInputCore(ctx, git, []string{revision}, []string{base})
+	return input, err
+}
+
+// historyDiffInputCore walks commits reachable from the positive revArgs but not from
+// the "^"+exclude tails, and builds diff-tree --stdin input. bases is the set of
+// verified tips; a parent carrying one of them is a verified boundary. The second
+// return value is --cc input for merges that combine two or more distinct verified
+// histories: such a merge must not attribute either verified side's content to the
+// agent, so it is diffed against every verified parent and only paths differing from
+// all of them are reported. With a single base the second value is always empty and
+// the behavior matches historyDiffInput exactly.
+//
+// A merge can inherit a verified history through an earlier merge even when none of
+// its direct parents map to that tip (for example a later merge of two branches that
+// both descend from a published tip, one of which had already absorbed upstream). To
+// avoid losing that history, each walked commit records the full set of verified
+// bases it inherits, and a merge is diffed with --cc whenever its parents carry
+// different sets, not only when their single inherited tips differ.
+func historyDiffInputCore(ctx context.Context, git func(context.Context, ...string) (string, error), revArgs, bases []string) (string, string, error) {
+	args := append([]string{"rev-list", "--parents", "--topo-order", "--reverse"}, revArgs...)
+	history, err := git(ctx, args...)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	var input strings.Builder
+	var input, cc strings.Builder
 	remainingChecks := maxHistoricalMergeChecks
 	upstream := make(map[string]string)
+	carries := make(map[string]map[string]bool)
+	verified := make(map[string]bool, len(bases))
+	for _, b := range bases {
+		verified[b] = true
+	}
 	for line := range strings.SplitSeq(history, "\n") {
 		ids := strings.Fields(line)
 		if len(ids) == 0 || !shaPattern.MatchString(ids[0]) {
-			return "", errObjectScan
+			return "", "", errObjectScan
 		}
 		commit, parents := ids[0], ids[1:]
 		// Parents come first. A missing parent belongs to the verified base history.
@@ -386,15 +677,15 @@ func historyDiffInput(ctx context.Context, git func(context.Context, ...string) 
 				upstream[parent] = parent
 			}
 		}
-		tip, known := inheritedTip(parents, upstream, base)
+		tip, known := inheritedTip(parents, upstream, verified)
 		if !known {
 			if remainingChecks == 0 {
-				return "", errMergeLimit
+				return "", "", errMergeLimit
 			}
 			remainingChecks--
-			tip, err = git(ctx, "merge-base", "--all", commit, base)
+			tip, err = git(ctx, "merge-base", "--all", commit, bases[0])
 			if err != nil {
-				return "", err
+				return "", "", err
 			}
 			if !shaPattern.MatchString(tip) {
 				// Multiple merge bases leave diff-tree comparing against every parent.
@@ -402,7 +693,36 @@ func historyDiffInput(ctx context.Context, git func(context.Context, ...string) 
 			}
 		}
 		upstream[commit] = tip
-
+		carries[commit] = inheritedBases(parents, carries, verified)
+		// A merge that combines two or more distinct verified histories (a published
+		// PR task tip and the upstream base tip, or a later merge of branches that
+		// inherited different subsets of them) must not attribute either side's
+		// content to the agent. Diff it against every verified parent with --cc so
+		// only paths differing from all of them (genuine merge edits) are reported.
+		// This can only trigger when more than one base is supplied.
+		if len(parents) > 1 && len(bases) > 1 {
+			distinct := make(map[string]bool)
+			var verifiedParents []string
+			for _, parent := range parents {
+				if ps := carries[parent]; len(ps) > 0 {
+					for b := range ps {
+						distinct[b] = true
+					}
+					verifiedParents = append(verifiedParents, parent)
+				} else if verified[parent] {
+					distinct[parent] = true
+					verifiedParents = append(verifiedParents, parent)
+				}
+			}
+			if len(distinct) > 1 {
+				cc.WriteString(commit)
+				for _, p := range verifiedParents {
+					cc.WriteString(" " + p)
+				}
+				cc.WriteByte('\n')
+				continue
+			}
+		}
 		input.WriteString(commit)
 		// Compare the resolution against every parent carrying the newest base so a stale version counts as a local edit.
 		if len(parents) > 1 && tip != "" {
@@ -414,7 +734,25 @@ func historyDiffInput(ctx context.Context, git func(context.Context, ...string) 
 		}
 		input.WriteByte('\n')
 	}
-	return input.String(), nil
+	return input.String(), cc.String(), nil
+}
+
+// inheritedBases returns the set of verified bases a commit inherits from its
+// parents: the union of what each walked parent carries, plus any parent that is
+// itself a verified boundary tip (excluded commits are not walked, so a verified
+// base appears here only as a missing parent).
+func inheritedBases(parents []string, carries map[string]map[string]bool, verified map[string]bool) map[string]bool {
+	set := make(map[string]bool)
+	for _, parent := range parents {
+		if ps := carries[parent]; len(ps) > 0 {
+			for b := range ps {
+				set[b] = true
+			}
+		} else if verified[parent] {
+			set[parent] = true
+		}
+	}
+	return set
 }
 
 func (w Workspace) scanOutgoingObjects(ctx context.Context, objects string, secrets []string) error {
