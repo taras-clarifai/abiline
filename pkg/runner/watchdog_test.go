@@ -2,7 +2,10 @@ package runner
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -112,6 +115,41 @@ func TestPrepareWatchdogDoesNotStartCommand(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("watcher did not exit after cleanup; it was not forked before Start")
 	}
+}
+
+func TestPrepareWatchdogForksWatcherBeforeStart(t *testing.T) {
+	cmd := exec.Command("sleep", "300")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid:   true,
+		Pdeathsig: syscall.SIGKILL,
+	}
+	before := directChildCount(t)
+	_, cleanup, err := prepareParentDeathWatchdog(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	// The watcher must be forked inside prepare, before cmd.Start. A deferred
+	// implementation that forks only inside arm leaves the child count
+	// unchanged here, so the existing termination tests (which call arm first)
+	// cannot distinguish the two orderings on their own.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if directChildCount(t) > before {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("watcher was not forked before cmd.Start; prepare must fork the watcher")
+}
+
+func directChildCount(t *testing.T) int {
+	t.Helper()
+	data, err := os.ReadFile(fmt.Sprintf("/proc/self/task/%d/children", syscall.Gettid()))
+	if err != nil {
+		t.Skipf("cannot read /proc children on this platform: %v", err)
+	}
+	return len(strings.Fields(string(data)))
 }
 
 func TestPrepareWatchdogKillsProcessGroup(t *testing.T) {
