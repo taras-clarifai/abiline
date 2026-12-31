@@ -121,12 +121,22 @@ exec sleep 300
 		report("error: " + err.Error())
 		return
 	}
+	// Prepare the watchdog before Start so the watcher holds the death-pipe
+	// read end for the child's entire post-exec lifetime, closing the race
+	// window between Start and arming.
+	arm, cleanup, err := prepareParentDeathWatchdog(cmd)
+	if err != nil {
+		report("error: prepare: " + err.Error())
+		return
+	}
+	defer cleanup()
 	if err := cmd.Start(); err != nil {
 		report("error: cmd.Start: " + err.Error())
 		return
 	}
-	defer armParentDeathWatchdog(cmd)()
-	// Do not kill the parent until setpriv has cleared the signal and the watchdog is armed.
+	arm()
+	// The watchdog is armed before Start; the parent may be killed at any
+	// time once the TUI has cleared Pdeathsig (simulating the setuid exec).
 	var marker string
 	if _, err := fmt.Fscanln(ready, &marker); err != nil || marker != "ready" {
 		report(fmt.Sprintf("error: TUI startup: %q (%v)", marker, err))
