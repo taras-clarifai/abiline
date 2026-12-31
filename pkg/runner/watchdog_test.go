@@ -123,6 +123,62 @@ func TestWatcherKillsSpecificPIDOnParentDeath(t *testing.T) {
 	}
 }
 
+// TestWatcherKillsOnZombieArmingProcess verifies that the watcher kills the
+// target when the arming process is a zombie (dead but unreaped). kill -0
+// succeeds for a zombie, so the watcher inspects /proc/$2/stat and treats state
+// Z (or X) as dead. The sentinel is written (deliberate close), but the
+// arming process is a zombie, so the watcher must still kill.
+func TestWatcherKillsOnZombieArmingProcess(t *testing.T) {
+	zombie := exec.Command("sleep", "300")
+	if err := zombie.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = zombie.Wait() })
+	if err := zombie.Process.Signal(syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	waitForZombie(t, zombie.Process.Pid)
+
+	cmd := exec.Command("sleep", "300")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer killProcessGroup(cmd.Process.Pid)
+
+	w, watcher := startTestWatcher(t, "-"+strconv.Itoa(cmd.Process.Pid), zombie.Process.Pid)
+	if _, err := w.Write([]byte{'\n'}); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+
+	waitForWatcher(t, watcher, 3*time.Second)
+
+	if !waitForExit(cmd, 3*time.Second) {
+		t.Fatalf("watcher did not kill child process group despite zombie arming process")
+	}
+}
+
+func waitForZombie(t *testing.T, pid int) {
+	t.Helper()
+	path := "/proc/" + strconv.Itoa(pid) + "/stat"
+	for i := 0; i < 500; i++ {
+		data, err := os.ReadFile(path)
+		if err == nil {
+			for j := len(data) - 1; j >= 0; j-- {
+				if data[j] == ')' {
+					if j+2 < len(data) && data[j+2] == 'Z' {
+						return
+					}
+					break
+				}
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("process %d did not become a zombie", pid)
+}
+
 func TestRunWithWatchdogNormalExit(t *testing.T) {
 	cmd := exec.Command("/bin/true")
 	cmd.SysProcAttr = &syscall.SysProcAttr{

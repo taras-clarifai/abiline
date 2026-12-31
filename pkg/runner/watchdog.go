@@ -17,7 +17,10 @@ import (
 // $1 is the kill target (PID or -PID for the process group); $2 is the arming
 // process PID. The sentinel + PID double-check handles the narrow race where
 // the arming process dies between writing the sentinel and closing the pipe.
-const watchdogScript = `IFS= read -r _ <&3 && /bin/kill -0 -- "$2" 2>/dev/null && exit 0; /bin/kill -KILL -- "$1" 2>/dev/null || true`
+// The arming process is treated as dead when /proc/$2/stat is missing or its
+// state is Z (zombie) or X (dead): kill -0 alone succeeds for a zombie, which
+// would let a dead-but-unreaped arming process escape the kill.
+const watchdogScript = `IFS= read -r _ <&3 && s=$(cat /proc/$2/stat 2>/dev/null) && st=${s##*) } && [ "${st%% *}" != Z ] && [ "${st%% *}" != X ] && /bin/kill -0 -- "$2" 2>/dev/null && exit 0; /bin/kill -KILL -- "$1" 2>/dev/null || true`
 
 // armParentDeathWatchdog launches a small watcher process that kills the
 // child when the calling process dies. This complements Pdeathsig, which
