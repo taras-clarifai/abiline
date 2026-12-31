@@ -219,6 +219,14 @@ func (w Workspace) changedPins(ctx context.Context, stage string, initializing b
 		}
 		if previous != pin.sha {
 			changed = append(changed, pin)
+			continue
+		}
+		// The index gitlink matches, but a half-installed submodule whose
+		// previous importHead never reached checkout has an unborn or stale
+		// HEAD. Treat that as changed during initialization so the retry checks
+		// out the pin before verifySubmodules runs, instead of wedging on it.
+		if initializing && w.submoduleHead(ctx, pin.path) != pin.sha {
+			changed = append(changed, pin)
 		}
 	}
 	// Removing a populated submodule may strand ignored files or local history.
@@ -249,8 +257,13 @@ func (w Workspace) checkSubmoduleDestination(path string, initializing bool) err
 }
 
 func (w Workspace) installSubmodules(ctx context.Context, update submoduleUpdate) error {
-	if len(update.pins) == 0 {
+	if !w.Submodules {
 		return nil
+	}
+	// Register every module from .gitmodules, healing a half-installed previous
+	// attempt whose pins look unchanged on retry and would otherwise skip this step.
+	if _, err := w.localGit(ctx, "submodule", "init"); err != nil {
+		return err
 	}
 	for _, pin := range update.pins {
 		source := filepath.Join(update.stage, pin.path)
@@ -267,8 +280,21 @@ func (w Workspace) installSubmodules(ctx context.Context, update submoduleUpdate
 			return err
 		}
 	}
-	_, err := w.localGit(ctx, "submodule", "init")
+	if _, err := w.localGit(ctx, "submodule", "init"); err != nil {
+		return err
+	}
+	_, err := w.localGit(ctx, "submodule", "foreach", "--quiet", "--recursive", "git submodule init")
 	return err
+}
+
+// submoduleHead reports the commit currently checked out in the submodule at
+// path, or empty if its HEAD is unborn (no commit checked out yet).
+func (w Workspace) submoduleHead(ctx context.Context, path string) string {
+	head, err := w.localGit(ctx, "-C", path, "rev-parse", "-q", "--verify", "HEAD")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(head)
 }
 
 func (w Workspace) prepareSubmodule(ctx context.Context, source, path string) error {
@@ -302,6 +328,10 @@ func (w Workspace) verifySubmodules(ctx context.Context) error {
 		if line != "" && line[0] != ' ' {
 			return ErrSubmodules
 		}
+	}
+	if _, err := w.localGit(ctx, "submodule", "foreach", "--quiet", "--recursive",
+		`test "$(git rev-parse -q --verify HEAD 2>/dev/null)" = "$sha1"`); err != nil {
+		return ErrSubmodules
 	}
 	return nil
 }
