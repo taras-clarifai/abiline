@@ -675,9 +675,11 @@ func (s *Service) recordPublicationResult(ctx context.Context, execution db.List
 	// publication back and reschedules it via RetryPublication. That reschedule does
 	// not itself enforce maxPublicationAttempts: BeginPublicationAttempt already
 	// incremented the attempt counter at the start of this attempt, and the limit is
-	// only checked when publish() or a reconciliation path next runs, so repeated
-	// timeouts eventually exhaust the attempts. A slow provider may time out again on
-	// the next attempt, so recovery is not guaranteed. Moving the fetch outside the
+	// only checked when publish() or reconcilePublication itself fails on a later
+	// attempt. If reconciliation keeps succeeding but this lookup keeps timing out,
+	// recordPublicationResult returns before that check, so retries can continue
+	// without an enforced limit. A slow provider may time out again on the next
+	// attempt, so recovery is not guaranteed. Moving the fetch outside the
 	// transaction would restore the budget and free the connection but reintroduces
 	// the closure-ordering race above, since MarkLinkedPullClosed sets
 	// finalization_reason idempotently with no revision; guarding the clear needs a
