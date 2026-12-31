@@ -104,6 +104,34 @@ func TestIntegrationAgentMergeRestrictedPath(t *testing.T) {
 			t.Fatalf("candidate does not contain the agent's feature")
 		}
 	})
+
+	t.Run("published_divergent_restricted", func(t *testing.T) {
+		ctx := t.Context()
+		w := publishedWorkspaceFixture(t)
+		w.UpstreamBranch = "main"
+		// A published PR task can already contain a restricted path pushed by a
+		// human. After the agent merges a newer upstream tip, that already-published
+		// content must not be re-scanned and attributed to the agent.
+		wsWrite(t, w.Path, "task-file", "task\n")
+		wsWrite(t, w.Path, ".env", "TOKEN=task\n")
+		taskCommit := commitInWorktree(t, w, "Task branch commit with restricted path")
+		importWorktreeHeadIntoController(t, w)
+		w.Expected, w.Published = taskCommit, taskCommit
+		// Simulate an agent feature commit on top of the published head.
+		wsWrite(t, w.Path, "feature", "local\n")
+		commitInWorktree(t, w, "Feature")
+		// Upstream advances with a non-restricted change (no conflict with .env).
+		advanceRemoteBase(t, w, "upstream.txt", "upstream\n")
+		// Agent merges the updated base branch on its own initiative.
+		agentMergeBase(t, w)
+		head, changed, err := w.Candidate(ctx, "agent-merge-divergent-restricted", "", nil)
+		if err != nil || !changed {
+			t.Fatalf("divergent PR agent merge with published restricted path: changed=%v, err=%v", changed, err)
+		}
+		if !strings.Contains(fixtureGitOutput(t, w.Repository, "diff", "--name-only", w.Published+".."+head), "feature") {
+			t.Fatalf("candidate does not contain the agent's feature")
+		}
+	})
 }
 
 // TestIntegrationAgentMergeFastForward verifies that an agent-initiated
