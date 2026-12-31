@@ -249,8 +249,10 @@ func (w Workspace) checkSubmoduleDestination(path string, initializing bool) err
 }
 
 func (w Workspace) installSubmodules(ctx context.Context, update submoduleUpdate) error {
-	if len(update.pins) == 0 {
-		return nil
+	// Register every module from .gitmodules, healing a half-installed previous
+	// attempt whose pins look unchanged on retry and would otherwise skip this step.
+	if _, err := w.localGit(ctx, "submodule", "init"); err != nil {
+		return err
 	}
 	for _, pin := range update.pins {
 		source := filepath.Join(update.stage, pin.path)
