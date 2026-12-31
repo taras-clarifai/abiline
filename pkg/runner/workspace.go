@@ -32,14 +32,30 @@ type Workspace struct {
 	GitBase    string
 	Branch     string
 	BaseBranch string
-	Expected   string
-	Published  string
-	Submodules bool
-	GitCommand []string
-	Logger     *slog.Logger
+	// UpstreamBranch is the actual base branch name (e.g. "main"). BaseBranch is
+	// overloaded: for unpublished tasks it is the base branch, for published tasks
+	// it is the task branch. UpstreamBranch lets the runner fetch the base branch
+	// to detect an agent-initiated merge of a newer base tip. When empty,
+	// upstreamBranch falls back to BaseBranch (the historical test-fixture behavior).
+	UpstreamBranch string
+	Expected       string
+	Published      string
+	Submodules     bool
+	GitCommand     []string
+	Logger         *slog.Logger
 
 	// TokenSource replaces the static token for each controller Git network operation.
 	TokenSource func(context.Context) (string, error)
+}
+
+// upstreamBranch returns the actual base branch name. For unpublished tasks,
+// BaseBranch is already the base branch. For published (PR) tasks, BaseBranch
+// is the task branch, so UpstreamBranch must be set by the server.
+func (w Workspace) upstreamBranch() string {
+	if w.UpstreamBranch != "" {
+		return w.UpstreamBranch
+	}
+	return w.BaseBranch
 }
 
 func (w Workspace) debug(ctx context.Context, message string, attrs ...any) {

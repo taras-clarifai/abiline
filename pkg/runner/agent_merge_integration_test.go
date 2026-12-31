@@ -1,0 +1,149 @@
+//go:build integration
+
+package runner
+
+import (
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// advanceRemoteBase commits a change on the remote base branch and returns the new head.
+func advanceRemoteBase(t *testing.T, w Workspace, name, content string) string {
+	t.Helper()
+	fixtureGit(t, w.Remote, "checkout", w.upstreamBranch())
+	wsWrite(t, w.Remote, name, content)
+	fixtureGit(t, w.Remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "add", "-A")
+	fixtureGit(t, w.Remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Upstream "+name)
+	head := fixtureGitOutput(t, w.Remote, "rev-parse", "HEAD^{commit}")
+	fixtureGit(t, w.Remote, "checkout", w.Branch)
+	return head
+}
+
+// agentMergeBase simulates the agent fetching and merging the updated base branch.
+func agentMergeBase(t *testing.T, w Workspace) {
+	t.Helper()
+	fixtureGit(t, w.Path, "fetch", w.Remote, w.upstreamBranch())
+	fixtureGit(t, w.Path, "-c", "user.name=Dev", "-c", "user.email=d@example.invalid",
+		"merge", "--no-edit", "FETCH_HEAD")
+}
+
+// TestIntegrationAgentMergeRestrictedPath verifies that an agent-initiated merge of
+// a newer base tip (containing a restricted path like .env) does not falsely block
+// publication. Before the fix, the stale scan baseline caused the upstream .env to
+// be attributed to the agent and errHistoryPath was returned.
+func TestIntegrationAgentMergeRestrictedPath(t *testing.T) {
+	t.Run("unpublished", func(t *testing.T) {
+		ctx := t.Context()
+		w := publishedWorkspaceFixture(t)
+		w.Published = ""
+		// Simulate an agent feature commit.
+		wsWrite(t, w.Path, "feature", "local\n")
+		commitInWorktree(t, w, "Feature")
+		// Upstream adds a restricted path after the workspace was created.
+		advanceRemoteBase(t, w, ".env", "upstream\n")
+		// Agent merges the updated base branch on its own initiative.
+		agentMergeBase(t, w)
+		head, changed, err := w.Candidate(ctx, "agent-merge", "", nil)
+		if err != nil || !changed {
+			t.Fatalf("agent merge of restricted path: changed=%v, err=%v", changed, err)
+		}
+		if !strings.Contains(fixtureGitOutput(t, w.Repository, "diff", "--name-only", w.Expected+".."+head), "feature") {
+			t.Fatalf("candidate does not contain the agent's feature")
+		}
+	})
+
+	t.Run("published", func(t *testing.T) {
+		ctx := t.Context()
+		w := publishedWorkspaceFixture(t)
+		w.UpstreamBranch = "main"
+		// Simulate an agent feature commit on top of the published head.
+		wsWrite(t, w.Path, "feature", "local\n")
+		commitInWorktree(t, w, "Feature")
+		// Upstream adds a restricted path after the workspace was created.
+		advanceRemoteBase(t, w, ".env", "upstream\n")
+		// Agent merges the updated base branch on its own initiative.
+		agentMergeBase(t, w)
+		head, changed, err := w.Candidate(ctx, "agent-merge-pr", "", nil)
+		if err != nil || !changed {
+			t.Fatalf("PR agent merge of restricted path: changed=%v, err=%v", changed, err)
+		}
+		if !strings.Contains(fixtureGitOutput(t, w.Repository, "diff", "--name-only", w.Published+".."+head), "feature") {
+			t.Fatalf("candidate does not contain the agent's feature")
+		}
+	})
+}
+
+// TestIntegrationAgentMergeLargeObject verifies that an agent-initiated merge of
+// a newer base tip containing a large blob (> 1 MiB) does not falsely block
+// publication with errObjectTooLarge.
+func TestIntegrationAgentMergeLargeObject(t *testing.T) {
+	ctx := t.Context()
+	w := publishedWorkspaceFixture(t)
+	w.Published = ""
+	wsWrite(t, w.Path, "feature", "local\n")
+	commitInWorktree(t, w, "Feature")
+	large := strings.Repeat("x", 2<<20)
+	advanceRemoteBase(t, w, "large.bin", large)
+	agentMergeBase(t, w)
+	if _, _, err := w.Candidate(ctx, "agent-merge-large", "", nil); err != nil {
+		t.Fatalf("agent merge of large upstream object: %v", err)
+	}
+}
+
+// TestIntegrationAgentMergeNoFalseNegative verifies that the fix does not suppress
+// a genuine restricted-path change made by the agent itself. The agent's own .env
+// must still be caught by the scan.
+func TestIntegrationAgentMergeNoFalseNegative(t *testing.T) {
+	ctx := t.Context()
+	w := publishedWorkspaceFixture(t)
+	w.Published = ""
+	advanceRemoteBase(t, w, "upstream.txt", "upstream\n")
+	agentMergeBase(t, w)
+	// Agent adds its own restricted path.
+	wsWrite(t, w.Path, ".env", "local\n")
+	commitInWorktree(t, w, "Agent restricted")
+	if _, _, err := w.Candidate(ctx, "agent-restricted", "", nil); !errors.Is(err, errHistoryPath) {
+		t.Fatalf("agent's own restricted path not caught: %v", err)
+	}
+}
+
+// TestIntegrationAgentMergeNoBaseAdvance verifies that the fix does not change
+// behavior when the agent did not merge a newer base tip. The scan should use
+// the recorded baseline as before.
+func TestIntegrationAgentMergeNoBaseAdvance(t *testing.T) {
+	ctx := t.Context()
+	w := publishedWorkspaceFixture(t)
+	w.Published = ""
+	wsWrite(t, w.Path, "feature", "local\n")
+	// Do NOT advance the remote base or merge it.
+	head := commitInWorktree(t, w, "Feature")
+	base, err := w.mergedBaseTip(ctx, head, "", w.Expected)
+	if err != nil {
+		t.Fatalf("mergedBaseTip: %v", err)
+	}
+	if base != w.Expected {
+		t.Fatalf("mergedBaseTip advanced base without a merge: got %s, want %s", base, w.Expected)
+	}
+}
+
+// TestIntegrationAgentMergeSubmodulePin verifies that an agent-initiated merge of
+// a newer base tip that changes a submodule pin does not falsely trigger
+// ErrPinConfig for the upstream pin change.
+func TestIntegrationAgentMergeSubmodulePin(t *testing.T) {
+	ctx := t.Context()
+	w := publishedSubmoduleWorkspace(t)
+	dep := filepath.Join(w.Remote, "dep")
+	fixtureGit(t, dep, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+		"commit", "--allow-empty", "-m", "New upstream pin")
+	fixtureGit(t, dep, "push", "origin", "HEAD:refs/heads/update")
+	fixtureGit(t, w.Remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+		"commit", "-am", "Update upstream pin")
+	wsWrite(t, w.Path, "feature", "local\n")
+	commitInWorktree(t, w, "Feature")
+	agentMergeBase(t, w)
+	if _, _, err := w.Candidate(ctx, "agent-merge-pin", "controller-only", nil); err != nil {
+		t.Fatalf("agent merge of upstream pin change: %v", err)
+	}
+}

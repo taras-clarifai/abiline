@@ -302,6 +302,16 @@ func (w Workspace) checkOutgoing(ctx context.Context, head, pat string, secrets 
 			return err
 		}
 	}
+	// An agent can merge a newer tip of the base branch (e.g. git fetch origin &&
+	// git merge origin/main) without going through the server-mediated OfferHead flow.
+	// That leaves the scan baseline stale, so the upstream commits land inside
+	// base..head and are falsely attributed to the agent. Detect and verify the
+	// merged tip the same way the mediated flow does before scanning.
+	advanced, err := w.mergedBaseTip(ctx, head, pat, base)
+	if err != nil {
+		return err
+	}
+	base = advanced
 	revision := base + ".." + head
 	names, err := w.outgoingPaths(ctx, revision, base)
 	if err != nil {
@@ -329,6 +339,37 @@ func (w Workspace) checkOutgoing(ctx context.Context, head, pat string, secrets 
 		return err
 	}
 	return w.verifyOutgoingPins(ctx, pat, base, head)
+}
+
+// mergedBaseTip detects when the agent merged a newer tip of the base branch
+// that the server has not yet recorded. It verifies the tip against the remote
+// (confirming it is the current base branch head and a fast-forward from Expected)
+// and returns it as the scan base, mirroring the server-mediated OfferHead flow.
+// If the remote cannot be reached, the verification fails, or the agent did not
+// merge the current base tip, it returns the recorded base unchanged.
+func (w Workspace) mergedBaseTip(ctx context.Context, head, pat, base string) (string, error) {
+	branch := w.upstreamBranch()
+	ref := "refs/abiline/base-remote"
+	if _, err := w.remoteGit(ctx, w.Repository, pat, "fetch", "--no-tags", "--no-recurse-submodules",
+		w.Remote, "+refs/heads/"+branch+":"+ref); err != nil {
+		return base, nil
+	}
+	remoteBase, err := w.bareGit(ctx, "rev-parse", "--verify", ref+"^{commit}")
+	_, _ = w.bareGit(ctx, "update-ref", "-d", ref)
+	if err != nil || !shaPattern.MatchString(remoteBase) {
+		return base, nil
+	}
+	if remoteBase == base || remoteBase == w.Expected {
+		return base, nil
+	}
+	if _, err := w.bareGit(ctx, "merge-base", "--is-ancestor", remoteBase, head); err != nil {
+		return base, nil
+	}
+	if _, err := w.bareGit(ctx, "merge-base", "--is-ancestor", w.Expected, remoteBase); err != nil {
+		return base, nil
+	}
+	w.debug(ctx, "agent merged an unrecorded base tip", "remote_base", remoteBase, "recorded_base", base)
+	return remoteBase, nil
 }
 
 func (w Workspace) outgoingPaths(ctx context.Context, revision, base string) (string, error) {
