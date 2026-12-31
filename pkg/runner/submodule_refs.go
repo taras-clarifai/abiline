@@ -82,10 +82,16 @@ func (w Workspace) fetchSubmoduleRefs(ctx context.Context, cache, pat string) er
 	}
 	head, err := controllerGit(ctx, cache, nil, "rev-parse", "HEAD")
 	if err != nil {
+		if errors.Is(err, ErrProcessActive) {
+			return err
+		}
 		return w.buildSubmoduleCache(ctx, pat)
 	}
 	pinsChanged, configChanged, err := w.submoduleChanges(ctx, head, w.Expected, false)
 	if err != nil {
+		if errors.Is(err, ErrProcessActive) {
+			return err
+		}
 		return w.buildSubmoduleCache(ctx, pat)
 	}
 	if pinsChanged || configChanged {
