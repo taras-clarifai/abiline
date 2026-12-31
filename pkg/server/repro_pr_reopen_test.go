@@ -3,6 +3,7 @@
 package server
 
 import (
+	"database/sql"
 	"strings"
 	"testing"
 	"time"
@@ -107,5 +108,102 @@ func TestIntegrationRunPullReopenBounceScheduled(t *testing.T) {
 	}
 	if task.FinalizationReason.Valid {
 		t.Fatalf("stale pr_closed marker survived scheduled reopen bounce: %v", task.FinalizationReason)
+	}
+}
+
+// TestIntegrationRunPullReopenBounceScheduledClearFailure verifies that a transient
+// DB failure in the best-effort clearLinkedPullClosed call cannot leave a stale
+// pr_closed marker that FinalizeClosedPullIfIdle consumes to finalize a keep-open
+// task whose linked PR is open.
+//
+// A SQLite trigger blocks any UPDATE that clears finalization_reason from 'pr_closed'
+// to NULL, simulating a transient write failure (SQLITE_BUSY after the busy timeout,
+// context deadline, I/O error). The errRunReviewOpen cancellation finishes with
+// clearClosureMarker=true, so ClearLinkedPullClosedByID runs atomically inside the
+// recordOutcome transaction. When that clear also fails under the trigger, the whole
+// transaction rolls back — the execution stays active and the task is never finalized.
+// Without the fix (clearClosureMarker=false), the clear is skipped and
+// FinalizeClosedPullIfIdle consumes the stale marker, transitioning the task to
+// finalizing/finalized and wiping its session while the PR is open.
+func TestIntegrationRunPullReopenBounceScheduledClearFailure(t *testing.T) {
+	s, draft, closed := recurringDraftFixture(t)
+	queueFollowup(t, s, draft.ID, "103")
+	setAgentScript(t, s, "echo dirty > README\nexit 1")
+	executeNext(t, s, "failed")
+	closed.Store(true)
+	if r := post(s.routes(), "/tasks/run", "key", strings.Replace(githubRun, "91", "92", 1)); r.Code != 202 {
+		t.Fatalf("scheduled run while closed with dirty workspace: %d %s", r.Code, r.Body)
+	}
+	if r := post(s.routes(), "/tasks/finalize", "key", prClosure); r.Code != 202 {
+		t.Fatalf("closure webhook: %d %s", r.Code, r.Body)
+	}
+	closed.Store(false)
+	setAgentScript(t, s, "true")
+
+	dropTrigger := blockClearLinkedPullClosedMarker(t, s.cfg.DatabasePath)
+	defer dropTrigger()
+
+	ctx := t.Context()
+	claim, err := s.claim(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With the fix, the atomic ClearLinkedPullClosedByID inside recordOutcome also
+	// fails under the trigger, so the finish transaction rolls back and execute
+	// returns an error. The task must stay open with its session — never finalized.
+	if err := s.execute(ctx, claim.ID); err == nil {
+		t.Fatal("expected execute to fail when the closure marker clear is blocked")
+	}
+	task, err := s.store.GetTaskByID(ctx, draft.ID)
+	if err != nil || task.Lifecycle != lifecycleOpen || task.SessionID != draft.SessionID {
+		t.Fatalf("expected open task with preserved session when marker clear fails: lifecycle=%s reason=%v session=%q err=%v",
+			task.Lifecycle, task.FinalizationReason, task.SessionID, err)
+	}
+	if err := s.cleanFinalizedTasks(ctx, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	task, err = s.store.GetTaskByID(ctx, draft.ID)
+	if err != nil || task.Lifecycle != lifecycleOpen || task.SessionID != draft.SessionID {
+		t.Fatalf("task torn down by cleanup when marker clear failed: lifecycle=%s session=%q err=%v",
+			task.Lifecycle, task.SessionID, err)
+	}
+
+	// After the transient failure clears, the execution drains normally: the marker
+	// is cleared and the task stays open — never finalized. The execution is still
+	// in the preparing state (the failed finish transaction rolled back), so execute
+	// can process it directly without re-claiming.
+	dropTrigger()
+	if err := s.execute(ctx, claim.ID); err != nil {
+		t.Fatalf("execute after transient failure: %v", err)
+	}
+	task, err = s.store.GetTaskByID(ctx, draft.ID)
+	if err != nil || task.Lifecycle != lifecycleOpen || task.SessionID != draft.SessionID {
+		t.Fatalf("expected open task with preserved session after recovery: lifecycle=%s reason=%v session=%q err=%v",
+			task.Lifecycle, task.FinalizationReason, task.SessionID, err)
+	}
+	if task.FinalizationReason.Valid {
+		t.Fatalf("stale pr_closed marker survived recovery: %v", task.FinalizationReason)
+	}
+}
+
+// blockClearLinkedPullClosedMarker installs a SQLite trigger that aborts any UPDATE
+// clearing finalization_reason from 'pr_closed' to NULL, simulating a transient DB
+// write failure. The returned function drops the trigger and closes the connection.
+func blockClearLinkedPullClosedMarker(t *testing.T, dbPath string) (drop func()) {
+	t.Helper()
+	conn, err := sql.Open("sqlite", "file:"+dbPath+"?mode=rwc&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("open trigger connection: %v", err)
+	}
+	_, err = conn.Exec(`CREATE TRIGGER block_clear_pr_closed BEFORE UPDATE ON tasks
+WHEN NEW.finalization_reason IS NULL AND OLD.finalization_reason = 'pr_closed'
+BEGIN SELECT RAISE(ABORT, 'simulated clear failure'); END`)
+	if err != nil {
+		conn.Close()
+		t.Fatalf("create trigger: %v", err)
+	}
+	return func() {
+		_, _ = conn.Exec("DROP TRIGGER IF EXISTS block_clear_pr_closed")
+		_ = conn.Close()
 	}
 }

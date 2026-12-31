@@ -133,7 +133,7 @@ func (s *Service) execute(ctx context.Context, id string) error {
 	case errors.Is(err, errRunUnpublished):
 		return s.finish(ctx, id, execution.TaskID, "cancelled", "", err.Error(), true)
 	case errors.Is(err, errRunReviewOpen):
-		return s.finish(ctx, id, execution.TaskID, "cancelled", "", err.Error(), false)
+		return s.finish(ctx, id, execution.TaskID, "cancelled", "", err.Error(), true)
 	case errors.Is(err, errConflict), ctx.Err() != nil:
 		s.logger.DebugContext(ctx, "stopping execution", "error", err, "context_error", ctx.Err())
 		return s.finish(ctx, id, execution.TaskID, "cancelled", outcome.summary, "Execution stopped.", false)
