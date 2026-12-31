@@ -466,16 +466,17 @@ func (w Workspace) outgoingPathsWithExcludes(ctx context.Context, head string, b
 		if err != nil {
 			return "", err
 		}
-		// --cc omits paths matching any verified parent, which also hides a path
-		// the merge deleted from one parent when another parent never had it. Diff
-		// the same merges against each verified parent with -m --diff-filter=D so
-		// discarded restricted content is still reported; a retaining merge
-		// produces no deletion and stays accepted.
-		dropPaths, err := w.diffTreeStdin(ctx, historyDiffArgsCCDrops(), cc)
+		// --cc omits paths matching any verified parent, which hides restricted
+		// content a merge dropped or left stale relative to a verified parent.
+		// Compare each such merge against the verified parents' common ancestor so
+		// a clean upstream deletion is not blamed on the agent, while a deletion of
+		// shared content, a discarded upstream addition, or a stale -s ours rollback
+		// of a restricted file is still reported.
+		mergePaths, err := w.ccMergeAgentPaths(ctx, cc)
 		if err != nil {
 			return "", err
 		}
-		for _, extra := range []string{dropPaths, ccPaths} {
+		for _, extra := range []string{mergePaths, ccPaths} {
 			switch {
 			case paths == "":
 				paths = extra
@@ -503,13 +504,111 @@ func historyDiffArgsCC() []string {
 		"--ignore-submodules=none", "--name-only", "-z"}
 }
 
-// historyDiffArgsCCDrops diffs a merge against each verified parent separately
-// (-m) and keeps only deletions (--diff-filter=D): paths present in a verified
-// parent but absent from the merge result, i.e. content discarded during merge
-// resolution. --cc omits such paths when another verified parent never had them.
-func historyDiffArgsCCDrops() []string {
-	return []string{"diff-tree", "--stdin", "--root", "-r", "-m", "--diff-filter=D", "--no-commit-id", "--no-renames", "--no-ext-diff",
-		"--ignore-submodules=none", "--name-only", "-z"}
+// ccMergeAgentPaths reports restricted-path changes an agent can hide inside a
+// merge of two or more verified histories. --cc omits any path matching a verified
+// parent, so it misses paths the merge dropped from one parent when another parent
+// never had it, and paths the merge left at an older version while a verified parent
+// advanced it. Comparing the merge against the verified parents' common ancestor
+// distinguishes a clean upstream deletion (which must not block publication) from
+// content the agent deleted, an upstream addition the agent discarded, and a stale
+// -s ours rollback of a restricted file (which must).
+func (w Workspace) ccMergeAgentPaths(ctx context.Context, cc string) (string, error) {
+	var reported []string
+	for line := range strings.SplitSeq(cc, "\n") {
+		ids := strings.Fields(line)
+		if len(ids) < 3 { // merge commit and at least two verified parents
+			continue
+		}
+		merge, parents := ids[0], ids[1:]
+		mb, err := w.bareGit(ctx, append([]string{"merge-base"}, parents...)...)
+		if err != nil || !shaPattern.MatchString(mb) {
+			return "", errObjectScan
+		}
+		mergeNS, err := w.ccAncestorNameStatus(ctx, mb, merge)
+		if err != nil {
+			return "", err
+		}
+		parentDeleted := make(map[string]bool)
+		parentModified := make(map[string]bool)
+		parentAdded := make(map[string]bool)
+		for _, parent := range parents {
+			ns, err := w.ccAncestorNameStatus(ctx, mb, parent)
+			if err != nil {
+				return "", err
+			}
+			for p := range ns.deleted {
+				parentDeleted[p] = true
+			}
+			for p := range ns.modified {
+				parentModified[p] = true
+			}
+			for p := range ns.added {
+				parentAdded[p] = true
+			}
+		}
+		// A path the merge deleted from the common ancestor is a clean upstream
+		// deletion when a verified parent also deleted it; otherwise the agent
+		// removed shared content.
+		for path := range mergeNS.deleted {
+			if !parentDeleted[path] {
+				reported = append(reported, path)
+			}
+		}
+		// A path a verified parent added but the merge lacks was discarded by the
+		// agent (e.g. a -s ours merge dropping upstream content).
+		for path := range parentAdded {
+			if !mergeNS.changed[path] {
+				reported = append(reported, path)
+			}
+		}
+		// A restricted path a verified parent modified but the merge left at the
+		// ancestor version is a stale -s ours rollback.
+		for path := range parentModified {
+			if !mergeNS.changed[path] && unsafePath(path) {
+				reported = append(reported, path)
+			}
+		}
+	}
+	return strings.Join(reported, "\x00"), nil
+}
+
+func (w Workspace) ccAncestorNameStatus(ctx context.Context, base, commit string) (nameStatus, error) {
+	output, err := w.bareGit(ctx, "diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff",
+		"--ignore-submodules=none", "--name-status", "-z", base, commit)
+	if err != nil {
+		return nameStatus{}, err
+	}
+	return parseNameStatus(output), nil
+}
+
+type nameStatus struct {
+	changed, deleted, modified, added map[string]bool
+}
+
+func parseNameStatus(output string) nameStatus {
+	ns := nameStatus{
+		changed:  make(map[string]bool),
+		deleted:  make(map[string]bool),
+		modified: make(map[string]bool),
+		added:    make(map[string]bool),
+	}
+	fields := strings.Split(strings.TrimSuffix(output, "\x00"), "\x00")
+	for i := 0; i+1 < len(fields); i += 2 {
+		status, path := fields[i], fields[i+1]
+		if path == "" || status == "" {
+			continue
+		}
+		ns.changed[path] = true
+		switch status[0] {
+		case 'D':
+			ns.deleted[path] = true
+		case 'M':
+			ns.modified[path] = true
+		case 'A':
+			ns.added[path] = true
+		}
+	}
+	return ns
 }
 
 // A commit inherits the verified base if any parent has it. Only parents with different

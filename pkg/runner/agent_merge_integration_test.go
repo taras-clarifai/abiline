@@ -21,6 +21,16 @@ func advanceRemoteBase(t *testing.T, w Workspace, name, content string) string {
 	return head
 }
 
+// deleteRemoteBase commits a deletion of name on the remote base branch.
+func deleteRemoteBase(t *testing.T, w Workspace, name string) {
+	t.Helper()
+	fixtureGit(t, w.Remote, "checkout", w.upstreamBranch())
+	fixtureGit(t, w.Remote, "rm", "-f", "--", name)
+	fixtureGit(t, w.Remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+		"commit", "-m", "Upstream delete "+name)
+	fixtureGit(t, w.Remote, "checkout", w.Branch)
+}
+
 // agentMergeBase simulates the agent fetching and merging the updated base branch.
 func agentMergeBase(t *testing.T, w Workspace) {
 	t.Helper()
@@ -270,6 +280,68 @@ func TestIntegrationAgentMergeRestrictedPath(t *testing.T) {
 			"merge", "--no-edit", "-s", "ours", "FETCH_HEAD")
 		if _, _, err := w.Candidate(ctx, "agent-ours-merge-divergent", "", nil); !errors.Is(err, errHistoryPath) {
 			t.Fatalf("ours merge dropping upstream .env: err=%v, want errHistoryPath", err)
+		}
+	})
+
+	// published_divergent_upstream_deletes_env guards finding: when a restricted
+	// path is part of the common history (both the published tip and the upstream
+	// tip carry it) and upstream then deletes it, a normal merge correctly removes
+	// it. The per-parent deletion scan nevertheless reported the path against the
+	// published parent and blocked the clean merge. Comparing against the verified
+	// parents' common ancestor excludes a deletion a verified parent also made.
+	t.Run("published_divergent_upstream_deletes_env", func(t *testing.T) {
+		ctx := t.Context()
+		w := publishedWorkspaceFixture(t)
+		w.UpstreamBranch = "main"
+		// Put .env in the common history: upstream adds it and the agent merges it,
+		// so the published tip and the upstream tip share it.
+		advanceRemoteBase(t, w, ".env", "common\n")
+		agentMergeBase(t, w)
+		wsWrite(t, w.Path, "task-file", "task\n")
+		taskCommit := commitInWorktree(t, w, "Task branch commit")
+		importWorktreeHeadIntoController(t, w)
+		w.Expected, w.Published = taskCommit, taskCommit
+		wsWrite(t, w.Path, "feature", "local\n")
+		commitInWorktree(t, w, "Feature")
+		// Upstream deletes the shared .env.
+		deleteRemoteBase(t, w, ".env")
+		agentMergeBase(t, w)
+		head, changed, err := w.Candidate(ctx, "agent-merge-upstream-deletes-env", "", nil)
+		if err != nil || !changed {
+			t.Fatalf("clean upstream .env deletion: changed=%v, err=%v", changed, err)
+		}
+		if !strings.Contains(fixtureGitOutput(t, w.Repository, "diff", "--name-only", w.Published+".."+head), "feature") {
+			t.Fatalf("candidate does not contain the agent's feature")
+		}
+	})
+
+	// published_divergent_ours_merge_modifies_env guards finding: when a restricted
+	// path is in the common history and upstream advances it, an agent can merge
+	// with -s ours and retain the older version. --cc omits the path (it matches the
+	// published parent) and a deletion scan misses it (the path is modified, not
+	// deleted). The scan must detect the stale -s ours rollback as a restricted-path
+	// modification relative to the verified parents' common ancestor.
+	t.Run("published_divergent_ours_merge_modifies_env", func(t *testing.T) {
+		ctx := t.Context()
+		w := publishedWorkspaceFixture(t)
+		w.UpstreamBranch = "main"
+		// Put .env v1 in the common history.
+		advanceRemoteBase(t, w, ".env", "v1\n")
+		agentMergeBase(t, w)
+		wsWrite(t, w.Path, "task-file", "task\n")
+		taskCommit := commitInWorktree(t, w, "Task branch commit")
+		importWorktreeHeadIntoController(t, w)
+		w.Expected, w.Published = taskCommit, taskCommit
+		wsWrite(t, w.Path, "feature", "local\n")
+		commitInWorktree(t, w, "Feature")
+		// Upstream advances .env to v2.
+		advanceRemoteBase(t, w, ".env", "v2\n")
+		// Agent merges with -s ours, retaining the older .env v1.
+		fixtureGit(t, w.Path, "fetch", w.Remote, w.upstreamBranch())
+		fixtureGit(t, w.Path, "-c", "user.name=Dev", "-c", "user.email=d@example.invalid",
+			"merge", "--no-edit", "-s", "ours", "FETCH_HEAD")
+		if _, _, err := w.Candidate(ctx, "agent-ours-merge-modifies-env", "", nil); !errors.Is(err, errHistoryPath) {
+			t.Fatalf("ours merge retaining stale .env: err=%v, want errHistoryPath", err)
 		}
 	})
 }
