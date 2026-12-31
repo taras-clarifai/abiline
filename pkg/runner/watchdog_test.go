@@ -179,9 +179,21 @@ func TestPrepareWatchdogKillsProcessGroup(t *testing.T) {
 		cleanup()
 		t.Fatal(err)
 	}
+	// If waitForDescendant skips (e.g. /proc unavailable), still terminate the
+	// process group and reap the watcher so nothing leaks. Disarmed on the
+	// successful path once cleanup runs.
+	skipReap := true
+	defer func() {
+		if skipReap {
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			cmd.Wait()
+			cleanup()
+		}
+	}()
 	descendant := waitForDescendant(t, cmd.Process.Pid, 3*time.Second)
 	arm()
 	cleanup()
+	skipReap = false
 	if !waitForExit(cmd, 3*time.Second) {
 		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		cmd.Wait()
@@ -215,15 +227,34 @@ func waitForDescendant(t *testing.T, pid int, timeout time.Duration) int {
 
 // processExited reports whether pid is no longer running. It polls because the
 // descendant may be reparented and reaped asynchronously after the group kill.
+// kill(pid, 0) succeeds for an unreaped zombie, so /proc/<pid>/stat is read
+// and a 'Z' state is treated as terminated.
 func processExited(pid int, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if err := syscall.Kill(pid, 0); err != nil {
+		if processGone(pid) {
 			return true
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 	return false
+}
+
+// processGone reports whether pid is absent or a zombie. It reads
+// /proc/<pid>/stat, whose comm field may contain spaces and parens, so the
+// state is parsed after the last ')'. If /proc is unavailable, it falls back
+// to kill(pid, 0).
+func processGone(pid int) bool {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return syscall.Kill(pid, 0) != nil
+	}
+	s := string(data)
+	if idx := strings.LastIndexByte(s, ')'); idx >= 0 && idx+1 < len(s) {
+		s = s[idx+1:]
+	}
+	s = strings.TrimSpace(s)
+	return len(s) > 0 && s[0] == 'Z'
 }
 
 func TestPrepareWatchdogKillsSpecificPID(t *testing.T) {
