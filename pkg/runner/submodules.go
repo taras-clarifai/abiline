@@ -249,6 +249,9 @@ func (w Workspace) checkSubmoduleDestination(path string, initializing bool) err
 }
 
 func (w Workspace) installSubmodules(ctx context.Context, update submoduleUpdate) error {
+	if !w.Submodules {
+		return nil
+	}
 	// Register every module from .gitmodules, healing a half-installed previous
 	// attempt whose pins look unchanged on retry and would otherwise skip this step.
 	if _, err := w.localGit(ctx, "submodule", "init"); err != nil {
@@ -269,7 +272,10 @@ func (w Workspace) installSubmodules(ctx context.Context, update submoduleUpdate
 			return err
 		}
 	}
-	_, err := w.localGit(ctx, "submodule", "init")
+	if _, err := w.localGit(ctx, "submodule", "init"); err != nil {
+		return err
+	}
+	_, err := w.localGit(ctx, "submodule", "foreach", "--quiet", "--recursive", "git submodule init")
 	return err
 }
 
@@ -304,6 +310,10 @@ func (w Workspace) verifySubmodules(ctx context.Context) error {
 		if line != "" && line[0] != ' ' {
 			return ErrSubmodules
 		}
+	}
+	if _, err := w.localGit(ctx, "submodule", "foreach", "--quiet", "--recursive",
+		`test "$(git rev-parse -q --verify HEAD 2>/dev/null)" = "$sha1"`); err != nil {
+		return ErrSubmodules
 	}
 	return nil
 }
