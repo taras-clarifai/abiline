@@ -312,6 +312,9 @@ func (w Workspace) checkOutgoing(ctx context.Context, head, pat string, secrets 
 		return err
 	}
 	base = advanced
+	if base == head {
+		return nil
+	}
 	revision := base + ".." + head
 	names, err := w.outgoingPaths(ctx, revision, base)
 	if err != nil {
@@ -342,11 +345,16 @@ func (w Workspace) checkOutgoing(ctx context.Context, head, pat string, secrets 
 }
 
 // mergedBaseTip detects when the agent merged a newer tip of the base branch
-// that the server has not yet recorded. It verifies the tip against the remote
-// (confirming it is the current base branch head and a fast-forward from Expected)
-// and returns it as the scan base, mirroring the server-mediated OfferHead flow.
-// If the remote cannot be reached, the verification fails, or the agent did not
-// merge the current base tip, it returns the recorded base unchanged.
+// that the server has not yet recorded. It fetches the current base branch head,
+// computes the merge base of that tip and the candidate head (the tip the agent
+// actually merged, even if upstream has since advanced), and verifies it is a
+// downstream advance of the recorded base. For published (PR) tasks whose
+// Expected commits are absent from the upstream branch, the divergence point of
+// the recorded base and the upstream tip is used instead of a direct ancestry
+// check against Expected. It returns the verified tip as the scan base, mirroring
+// the server-mediated OfferHead flow. If the remote cannot be reached, the
+// verification fails, or the agent did not merge a newer base tip, it returns the
+// recorded base unchanged.
 func (w Workspace) mergedBaseTip(ctx context.Context, head, pat, base string) (string, error) {
 	branch := w.upstreamBranch()
 	ref := "refs/abiline/base-remote"
@@ -362,14 +370,38 @@ func (w Workspace) mergedBaseTip(ctx context.Context, head, pat, base string) (s
 	if remoteBase == base || remoteBase == w.Expected {
 		return base, nil
 	}
-	if _, err := w.bareGit(ctx, "merge-base", "--is-ancestor", remoteBase, head); err != nil {
+	// Use the merge base of the remote tip and head rather than remoteBase
+	// directly: if upstream advanced after the agent merged it, remoteBase is no
+	// longer an ancestor of head, but the merge base is the tip the agent
+	// actually merged. Multiple merge bases print several lines, which
+	// shaPattern rejects.
+	mergeBase, err := w.bareGit(ctx, "merge-base", "--all", remoteBase, head)
+	if err != nil || !shaPattern.MatchString(mergeBase) {
 		return base, nil
 	}
-	if _, err := w.bareGit(ctx, "merge-base", "--is-ancestor", w.Expected, remoteBase); err != nil {
+	if mergeBase == base || mergeBase == w.Expected {
 		return base, nil
 	}
-	w.debug(ctx, "agent merged an unrecorded base tip", "remote_base", remoteBase, "recorded_base", base)
-	return remoteBase, nil
+	// Verify mergeBase is a legitimate downstream advance of the recorded base.
+	// For unpublished tasks, base (refs/abiline/base) is on the upstream branch.
+	// For published (PR) tasks, base is the published task tip whose own commits
+	// are absent from the upstream branch, so w.Expected cannot be tested against
+	// the upstream tip directly. The divergence point merge-base(base, remoteBase)
+	// is the common ancestor of the recorded base and the upstream tip; mergeBase
+	// must be strictly downstream of it, confirming the agent merged a newer
+	// upstream tip rather than sharing only the branch point.
+	divergence, err := w.bareGit(ctx, "merge-base", "--all", base, remoteBase)
+	if err != nil || !shaPattern.MatchString(divergence) {
+		return base, nil
+	}
+	if mergeBase == divergence {
+		return base, nil
+	}
+	if _, err := w.bareGit(ctx, "merge-base", "--is-ancestor", divergence, mergeBase); err != nil {
+		return base, nil
+	}
+	w.debug(ctx, "agent merged an unrecorded base tip", "merge_base", mergeBase, "recorded_base", base)
+	return mergeBase, nil
 }
 
 func (w Workspace) outgoingPaths(ctx context.Context, revision, base string) (string, error) {

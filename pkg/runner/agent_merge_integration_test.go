@@ -27,6 +27,9 @@ func agentMergeBase(t *testing.T, w Workspace) {
 	fixtureGit(t, w.Path, "fetch", w.Remote, w.upstreamBranch())
 	fixtureGit(t, w.Path, "-c", "user.name=Dev", "-c", "user.email=d@example.invalid",
 		"merge", "--no-edit", "FETCH_HEAD")
+	if w.Submodules {
+		fixtureGit(t, w.Path, "submodule", "update", "--init", "--recursive")
+	}
 }
 
 // TestIntegrationAgentMergeRestrictedPath verifies that an agent-initiated merge of
@@ -73,6 +76,50 @@ func TestIntegrationAgentMergeRestrictedPath(t *testing.T) {
 			t.Fatalf("candidate does not contain the agent's feature")
 		}
 	})
+
+	t.Run("published_divergent", func(t *testing.T) {
+		ctx := t.Context()
+		w := publishedWorkspaceFixture(t)
+		w.UpstreamBranch = "main"
+		// Add a task-branch commit so Expected has commits absent from main,
+		// matching a real published PR task (the published fixture initializes
+		// Expected to main's initial commit, which would not exercise the
+		// divergent-history ancestry check).
+		wsWrite(t, w.Path, "task-file", "task\n")
+		taskCommit := commitInWorktree(t, w, "Task branch commit")
+		importWorktreeHeadIntoController(t, w)
+		w.Expected, w.Published = taskCommit, taskCommit
+		// Simulate an agent feature commit on top of the published head.
+		wsWrite(t, w.Path, "feature", "local\n")
+		commitInWorktree(t, w, "Feature")
+		// Upstream adds a restricted path after the workspace was created.
+		advanceRemoteBase(t, w, ".env", "upstream\n")
+		// Agent merges the updated base branch on its own initiative.
+		agentMergeBase(t, w)
+		head, changed, err := w.Candidate(ctx, "agent-merge-divergent", "", nil)
+		if err != nil || !changed {
+			t.Fatalf("divergent PR agent merge of restricted path: changed=%v, err=%v", changed, err)
+		}
+		if !strings.Contains(fixtureGitOutput(t, w.Repository, "diff", "--name-only", w.Published+".."+head), "feature") {
+			t.Fatalf("candidate does not contain the agent's feature")
+		}
+	})
+}
+
+// TestIntegrationAgentMergeFastForward verifies that an agent-initiated
+// fast-forward to the upstream tip (no own commits) produces an empty outgoing
+// range that Candidate accepts rather than failing with errObjectScan.
+func TestIntegrationAgentMergeFastForward(t *testing.T) {
+	ctx := t.Context()
+	w := publishedWorkspaceFixture(t)
+	w.Published = ""
+	// Upstream advances with a non-restricted change.
+	advanceRemoteBase(t, w, "upstream.txt", "upstream\n")
+	// Agent fast-forwards to the upstream tip without own commits.
+	agentMergeBase(t, w)
+	if _, _, err := w.Candidate(ctx, "agent-ff", "", nil); err != nil {
+		t.Fatalf("agent fast-forward to upstream tip: %v", err)
+	}
 }
 
 // TestIntegrationAgentMergeLargeObject verifies that an agent-initiated merge of
@@ -134,16 +181,22 @@ func TestIntegrationAgentMergeNoBaseAdvance(t *testing.T) {
 func TestIntegrationAgentMergeSubmodulePin(t *testing.T) {
 	ctx := t.Context()
 	w := publishedSubmoduleWorkspace(t)
+	w.UpstreamBranch = "main"
 	dep := filepath.Join(w.Remote, "dep")
 	fixtureGit(t, dep, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
 		"commit", "--allow-empty", "-m", "New upstream pin")
+	pin := fixtureGitOutput(t, dep, "rev-parse", "HEAD")
 	fixtureGit(t, dep, "push", "origin", "HEAD:refs/heads/update")
 	fixtureGit(t, w.Remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
 		"commit", "-am", "Update upstream pin")
 	wsWrite(t, w.Path, "feature", "local\n")
 	commitInWorktree(t, w, "Feature")
 	agentMergeBase(t, w)
-	if _, _, err := w.Candidate(ctx, "agent-merge-pin", "controller-only", nil); err != nil {
+	head, _, err := w.Candidate(ctx, "agent-merge-pin", "controller-only", nil)
+	if err != nil {
 		t.Fatalf("agent merge of upstream pin change: %v", err)
+	}
+	if got := fixtureGitOutput(t, w.Repository, "rev-parse", head+":dep"); got != pin {
+		t.Fatalf("candidate dep pin %s, want %s", got, pin)
 	}
 }
