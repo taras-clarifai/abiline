@@ -660,6 +660,31 @@ func publicationMarker(taskID string) string {
 
 func (s *Service) recordPublicationResult(ctx context.Context, execution db.ListPendingPublicationsRow, result publicationResult, now int64) error {
 	s.setTargetLogAttrs(common.LogAttrs(ctx), execution.SourceRepository, targetPull, int64(result.pullNumber))
+	// Publication observed the linked PR open, so a stale pr_closed latch left by a
+	// close->reopen bounce must be cleared before FinalizeClosedPullIfIdle runs. For
+	// auto-merge executions the fetch and clear run inside the transaction so a closure
+	// recorded during publication cannot be erased: the single DB connection serializes
+	// this transaction against the closure handler's MarkLinkedPullClosed, so a closure
+	// that races with the fetch blocks until the transaction commits, then sets its
+	// marker after the clear. Only a marker that already predates the fetch is cleared,
+	// and only if a fresh fetch confirms the PR is still open.
+	// Tradeoff accepted per review: running the fetch inside the bounded recordContext
+	// transaction (3s, see worker.go recordContext) rather than with the full 15s
+	// requestTimeout means a slow provider, or a GitHub App token refresh during the
+	// fetch that needs the same single connection (SetMaxOpenConns(1)), rolls the
+	// publication back and reschedules it via RetryPublication. That reschedule does
+	// not itself enforce maxPublicationAttempts: BeginPublicationAttempt already
+	// incremented the attempt counter at the start of this attempt, and the limit is
+	// only checked when publish() or reconcilePublication itself fails on a later
+	// attempt. If reconciliation keeps succeeding but this lookup keeps timing out,
+	// recordPublicationResult returns before that check, so retries can continue
+	// without an enforced limit. A slow provider may time out again on the next
+	// attempt, so recovery is not guaranteed. Moving the fetch outside the
+	// transaction would restore the budget and free the connection but reintroduces
+	// the closure-ordering race above, since MarkLinkedPullClosed sets
+	// finalization_reason idempotently with no revision; guarding the clear needs a
+	// schema migration plus regenerated sqlc, tracked as a separate follow-up.
+	clearLinkedPull := execution.OriginType == targetIssue && result.pullNumber > 0 && !result.pullClosed
 	ctx, cancel := recordContext(ctx)
 	defer cancel()
 	outcome := db.FinishExecutionParams{
@@ -699,8 +724,25 @@ func (s *Service) recordPublicationResult(ctx context.Context, execution db.List
 				SourceRepository: execution.SourceRepository,
 				PullNumber:       pullNumber,
 			})
-		case execution.OriginType == targetIssue && result.pullNumber > 0 && !execution.AutoMerge:
-			// A close event can arrive while the provider processes the auto-merge request.
+		case clearLinkedPull:
+			if execution.AutoMerge {
+				task, taskErr := q.GetTaskByID(ctx, execution.TaskID)
+				if taskErr != nil {
+					return taskErr
+				}
+				if !task.FinalizationReason.Valid || task.FinalizationReason.String != pullClosed {
+					break
+				}
+				verify, verifyCancel := context.WithTimeout(ctx, requestTimeout)
+				open, fetchErr := s.linkedPullOpen(verify, execution.SourceRepository, result.pullNumber)
+				verifyCancel()
+				if fetchErr != nil {
+					return fetchErr
+				}
+				if !open {
+					break
+				}
+			}
 			err = q.ClearLinkedPullClosed(ctx, db.ClearLinkedPullClosedParams{
 				ID:               execution.TaskID,
 				SourceRepository: execution.SourceRepository,
