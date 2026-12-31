@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -129,6 +130,50 @@ func TestIntegrationSubmoduleCacheAcrossSync(t *testing.T) {
 			}
 			if len(inits) > maxInits {
 				t.Fatalf("submodule initializations during sync and refresh = %d, want at most %d", len(inits), maxInits)
+			}
+		})
+	}
+}
+
+func TestIntegrationSubmoduleCacheSelfHeals(t *testing.T) {
+	for _, damage := range []string{"missing-head", "non-directory"} {
+		t.Run(damage, func(t *testing.T) {
+			w, module := submoduleCacheFixture(t, true)
+			cache := w.submoduleCache()
+			switch damage {
+			case "missing-head":
+				// Simulate an interrupted os.RemoveAll that deleted .git/HEAD.
+				if err := os.Remove(filepath.Join(cache, ".git", "HEAD")); err != nil {
+					t.Fatal(err)
+				}
+			case "non-directory":
+				// Replace the cache directory with a file.
+				if err := os.RemoveAll(cache); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(cache, []byte("corrupt"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// A damaged cache must self-heal by rebuilding instead of failing.
+			if err := w.RefreshSubmoduleRefs(t.Context(), ""); err != nil {
+				t.Fatalf("refresh after %s did not self-heal: %v", damage, err)
+			}
+			// The rename-swap must not leave a stale .old directory.
+			if _, err := os.Stat(cache + ".old"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("stale cache directory remains after %s", damage)
+			}
+			// Submodule refs must be correct after the rebuild.
+			local := filepath.Join(w.Path, "dep")
+			tip := fixtureGitOutput(t, module, "rev-parse", "main")
+			for _, ref := range []string{"origin/main", "origin/HEAD"} {
+				if got := fixtureGitOutput(t, local, "rev-parse", ref+"^{commit}"); got != tip {
+					t.Fatalf("%s after %s: got %s, want %s", ref, damage, got, tip)
+				}
+			}
+			// A second refresh must succeed, proving the cache is no longer wedged.
+			if err := w.RefreshSubmoduleRefs(t.Context(), ""); err != nil {
+				t.Fatalf("second refresh after %s: %v", damage, err)
 			}
 		})
 	}
