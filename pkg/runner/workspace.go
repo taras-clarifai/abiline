@@ -236,11 +236,31 @@ func (w Workspace) hasFileChanges(ctx context.Context) (bool, error) {
 	return changed != 0 || untracked != 0, err
 }
 
+// hasFileChangesExcludingScratch is like hasFileChanges but also ignores staged
+// .abiline scratch entries. The stash pathspec (:(exclude).abiline) leaves any
+// staged scratch entry in the index, so it is not a real change relative to the
+// stash; the reset --keep that immediately follows removes it from the index.
+func (w Workspace) hasFileChangesExcludingScratch(ctx context.Context) (bool, error) {
+	changed, untracked, err := w.fileChangesExcludingScratch(ctx)
+	return changed != 0 || untracked != 0, err
+}
+
 func (w Workspace) fileChanges(ctx context.Context) (changed, untracked int, err error) {
+	return w.countChanges(ctx, untrackedScratch)
+}
+
+func (w Workspace) fileChangesExcludingScratch(ctx context.Context) (changed, untracked int, err error) {
+	return w.countChanges(ctx, scratchLine)
+}
+
+func (w Workspace) countChanges(ctx context.Context, skip func(string) bool) (changed, untracked int, err error) {
 	files, err := w.status(ctx, "--untracked-files=normal", "--ignore-submodules=none")
+	if err != nil {
+		return 0, 0, err
+	}
 	for _, line := range files {
 		switch {
-		case line == "" || untrackedScratch(line):
+		case line == "" || skip(line):
 			continue
 		case strings.HasPrefix(line, "?? "):
 			untracked++
@@ -248,7 +268,7 @@ func (w Workspace) fileChanges(ctx context.Context) (changed, untracked int, err
 			changed++
 		}
 	}
-	return changed, untracked, err
+	return changed, untracked, nil
 }
 
 // ShelveChanges keeps interrupted work local and restores the head expected by the next execution.
@@ -326,7 +346,9 @@ func (w Workspace) stash(ctx context.Context, executionID string) error {
 	// file): git reports "No valid patches in input" but saves the stash and leaves no
 	// file changes relative to HEAD. Treat a non-zero exit as spurious only when no file
 	// changes remain, so the reset that follows can still restore the expected head.
-	if changed, verifyErr := w.hasFileChanges(ctx); verifyErr == nil && !changed {
+	// The check ignores .abiline scratch entries: the stash pathspec (:(exclude).abiline)
+	// leaves any staged scratch entry in the index, and reset --keep clears it next.
+	if changed, verifyErr := w.hasFileChangesExcludingScratch(ctx); verifyErr == nil && !changed {
 		return nil
 	}
 	return err

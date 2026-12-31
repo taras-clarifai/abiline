@@ -346,6 +346,44 @@ func TestShelveChangesIntentToAddOutsideScratch(t *testing.T) {
 	}
 }
 
+// An intent-to-add scratch entry under .abiline/ (fully staged by stageIntentToAdd
+// because git stash cannot write a tree with intent-to-add entries) combined with a
+// staged cached deletion that triggers the spurious stash exit-1-after-success must
+// not wedge ShelveChanges. The stash pathspec (:(exclude).abiline) leaves the staged
+// scratch entry in the index; the spurious-exit tolerance check must ignore it so the
+// reset --keep that follows can clear it, leaving the workspace reusable.
+func TestShelveChangesScratchIntentToAddAndStagedCachedDeletion(t *testing.T) {
+	w := shelveFixture(t)
+	if err := os.Mkdir(filepath.Join(w.Path, ".abiline"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	wsWrite(t, w.Path, ".abiline/cache", "scratch\n")
+	wsGit(t, w.Path, "rm", "--cached", "README")
+	wsGit(t, w.Path, "add", "-N", ".abiline/cache")
+	before := wsGitOut(t, w.Path, "status", "--porcelain")
+	if !strings.Contains(before, " A .abiline/cache") || !strings.Contains(before, "D  README") {
+		t.Fatalf("setup status %q does not contain both a scratch ITA entry and a staged cached deletion", before)
+	}
+
+	if err := w.ShelveChanges(t.Context(), "exec-scratch-deletion"); err != nil {
+		t.Fatalf("ShelveChanges returned error: %v", err)
+	}
+	if head := strings.TrimSpace(wsGitOut(t, w.Path, "rev-parse", "HEAD")); head != w.Expected {
+		t.Errorf("HEAD = %s, want %s", head, w.Expected)
+	}
+	if _, err := exec.Command("git", "-C", w.Path, "rev-parse", "--verify", "refs/stash").CombinedOutput(); err != nil {
+		t.Errorf("expected a stash to be recorded: %v", err)
+	}
+	// The scratch file must remain on disk (not cleaned up by the stash).
+	if _, err := os.Stat(filepath.Join(w.Path, ".abiline", "cache")); err != nil {
+		t.Errorf("scratch file removed after shelve: %v", err)
+	}
+	changed, err := w.HasChanges(t.Context())
+	if err != nil || changed {
+		t.Errorf("HasChanges after shelve = (%t, %v), want (false, <nil>)", changed, err)
+	}
+}
+
 func shelveFixture(t *testing.T) Workspace {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
