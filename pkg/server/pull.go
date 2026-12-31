@@ -140,6 +140,19 @@ func (s *Service) getTaskPull(ctx context.Context, task db.Task) (*pullRequest, 
 	return pull, err
 }
 
+// linkedPullOpen re-fetches the linked pull request to confirm it is still open.
+// It gates ClearLinkedPullClosed during auto-merge publication: the publication's
+// earlier observation may have raced with a close event, so a fresh fetch prevents
+// wiping a genuine pr_closed latch while still clearing a stale one left by a
+// close->reopen bounce (whose reopen event no provider path handles).
+func (s *Service) linkedPullOpen(ctx context.Context, repository string, number int) (bool, error) {
+	pull, err := s.getPull(ctx, repository, number)
+	if err != nil {
+		return false, err
+	}
+	return pull.state == "open", nil
+}
+
 func (s *Service) currentTaskHead(ctx context.Context, task db.Task) (string, error) {
 	if !task.PullNumber.Valid {
 		return "", nil

@@ -660,6 +660,21 @@ func publicationMarker(taskID string) string {
 
 func (s *Service) recordPublicationResult(ctx context.Context, execution db.ListPendingPublicationsRow, result publicationResult, now int64) error {
 	s.setTargetLogAttrs(common.LogAttrs(ctx), execution.SourceRepository, targetPull, int64(result.pullNumber))
+	// Publication observed the linked PR open, so a stale pr_closed latch left by a
+	// close->reopen bounce must be cleared before FinalizeClosedPullIfIdle runs. For
+	// auto-merge executions the earlier observation may have raced with a close event
+	// while the provider processed the mutation, so re-verify the PR is still open with
+	// a fresh fetch before clearing; a genuine close leaves the latch in place.
+	clearLinkedPull := execution.OriginType == targetIssue && result.pullNumber > 0 && !result.pullClosed
+	if clearLinkedPull && execution.AutoMerge {
+		verify, cancel := context.WithTimeout(ctx, requestTimeout)
+		open, err := s.linkedPullOpen(verify, execution.SourceRepository, result.pullNumber)
+		cancel()
+		if err != nil {
+			return errors.Join(err, s.retryPublication(ctx, execution, now))
+		}
+		clearLinkedPull = open
+	}
 	ctx, cancel := recordContext(ctx)
 	defer cancel()
 	outcome := db.FinishExecutionParams{
@@ -699,8 +714,7 @@ func (s *Service) recordPublicationResult(ctx context.Context, execution db.List
 				SourceRepository: execution.SourceRepository,
 				PullNumber:       pullNumber,
 			})
-		case execution.OriginType == targetIssue && result.pullNumber > 0 && !execution.AutoMerge:
-			// A close event can arrive while the provider processes the auto-merge request.
+		case clearLinkedPull:
 			err = q.ClearLinkedPullClosed(ctx, db.ClearLinkedPullClosedParams{
 				ID:               execution.TaskID,
 				SourceRepository: execution.SourceRepository,
