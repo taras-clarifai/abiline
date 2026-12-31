@@ -24,7 +24,7 @@ func githubQueueStatus(w http.ResponseWriter, branch, sha string, queued bool) {
 func TestIntegrationRunGitHubAutoMerge(t *testing.T) {
 	for _, mode := range []string{"default", "enabled", "lost creation", "lost activation", "rejected", "draft", "merged", "early close",
 		"changed head", "retargeted", "wrong response base", "wrong response head", "cancelled after crash", "lost queue",
-		"unprocessable", "rate limited", "read outage"} {
+		"unprocessable", "rate limited", "rate limited 403", "read outage"} {
 		t.Run(mode, func(t *testing.T) {
 			const body = "Check links\nabi-keep-open: true\nabi-repo: owner/backend"
 			var head, branch, pull atomic.Value
@@ -88,6 +88,15 @@ func TestIntegrationRunGitHubAutoMerge(t *testing.T) {
 					case "rate limited":
 						if requests.Load() == 1 {
 							fmt.Fprint(w, `{"errors":[{"type":"RATE_LIMITED"}]}`)
+							return true
+						}
+						respond(`"autoMergeRequest":{"enabledAt":"2026-01-03T00:00:00Z"}`)
+					case "rate limited 403":
+						if requests.Load() == 1 {
+							w.Header().Set("X-RateLimit-Remaining", "0")
+							w.Header().Set("X-RateLimit-Reset", fmt.Sprint(time.Now().Add(-time.Minute).Unix()))
+							w.WriteHeader(http.StatusForbidden)
+							fmt.Fprint(w, `{"message":"API rate limit exceeded"}`)
 							return true
 						}
 						respond(`"autoMergeRequest":{"enabledAt":"2026-01-03T00:00:00Z"}`)
@@ -191,7 +200,7 @@ func TestIntegrationRunGitHubAutoMerge(t *testing.T) {
 			want := int32(1)
 			if mode == "default" || mode == "draft" || mode == "changed head" || mode == "retargeted" {
 				want = 0
-			} else if mode == "rate limited" {
+			} else if mode == "rate limited" || mode == "rate limited 403" {
 				want = 2
 			}
 			if requests.Load() != want || creates.Load() != 1 {
