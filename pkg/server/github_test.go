@@ -68,6 +68,84 @@ func TestGitHubAutoMergeStatus(t *testing.T) {
 	}
 }
 
+func TestGitHubAutoMergeRateLimitClassification(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		respond   func(rec *httptest.ResponseRecorder)
+		wantRetry bool
+	}{
+		{
+			name: "primary rate limit 403",
+			respond: func(rec *httptest.ResponseRecorder) {
+				rec.Header().Set(github.HeaderRateRemaining, "0")
+				rec.Header().Set(github.HeaderRateReset, fmt.Sprint(time.Now().Add(-time.Minute).Unix()))
+				rec.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(rec, `{"message":"API rate limit exceeded"}`)
+			},
+			wantRetry: true,
+		},
+		{
+			name: "secondary rate limit 403",
+			respond: func(rec *httptest.ResponseRecorder) {
+				rec.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(rec, `{"message":"secondary rate limit","documentation_url":"https://docs.github.com/rest/overview/rate-limits-for-the-rest-api#about-secondary-rate-limits"}`)
+			},
+			wantRetry: true,
+		},
+		{
+			name: "too many requests 429",
+			respond: func(rec *httptest.ResponseRecorder) {
+				rec.WriteHeader(http.StatusTooManyRequests)
+				fmt.Fprint(rec, `{"message":"rate limited"}`)
+			},
+			wantRetry: true,
+		},
+		{
+			name: "permission forbidden 403",
+			respond: func(rec *httptest.ResponseRecorder) {
+				rec.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(rec, `{"message":"resource not accessible","documentation_url":"https://docs.github.com/rest"}`)
+			},
+			wantRetry: false,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var posts atomic.Int32
+			host := githubRetryFixture(t, &Config{}, func(req *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				switch {
+				case req.Method == http.MethodGet && req.URL.Path == "/repos/owner/backend":
+					fmt.Fprint(rec, `{"full_name":"owner/backend","default_branch":"main","permissions":{"push":true},"allow_squash_merge":true}`)
+				case req.Method == http.MethodPost && req.URL.Path == "/graphql":
+					defer req.Body.Close()
+					posts.Add(1)
+					tt.respond(rec)
+				default:
+					t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
+					rec.WriteHeader(http.StatusNotFound)
+				}
+				res := rec.Result()
+				res.Request = req
+				return res, nil
+			})
+			pull := &pullRequest{
+				nodeID:   "pr12",
+				base:     "main",
+				branch:   "topic",
+				sha:      "head",
+				baseRepo: "owner/backend",
+			}
+			_, err := host.enableAutoMerge(t.Context(), pull, func() error { return nil })
+			if errors.Is(err, errAutoMergeRetry) != tt.wantRetry {
+				t.Fatalf("got %v (%T), want retry=%t", err, err, tt.wantRetry)
+			}
+			if posts.Load() != 1 {
+				t.Fatalf("expected exactly 1 GraphQL POST, got %d", posts.Load())
+			}
+		})
+	}
+}
+
 func TestGitHubPullRetryClassification(t *testing.T) {
 	for _, tt := range []struct {
 		status            int

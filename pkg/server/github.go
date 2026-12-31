@@ -457,9 +457,12 @@ func (s *githubHost) enableAutoMerge(ctx context.Context, pull *pullRequest, aut
 	if err := authorize(); err != nil {
 		return false, err
 	}
+	var rateLimited *github.RateLimitError
+	var secondaryLimited *github.AbuseRateLimitError
 	if response, err := s.github.Do(req, &result); err != nil {
 		if response != nil && (response.StatusCode == http.StatusTooManyRequests ||
-			response.StatusCode == http.StatusUnauthorized && s.installation != nil) {
+			response.StatusCode == http.StatusUnauthorized && s.installation != nil) ||
+			errors.As(err, &rateLimited) || errors.As(err, &secondaryLimited) {
 			return false, errAutoMergeRetry
 		}
 		return false, err
