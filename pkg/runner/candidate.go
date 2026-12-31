@@ -322,11 +322,17 @@ func (w Workspace) checkOutgoing(ctx context.Context, head, pat string, secrets 
 	// diverges from upstream once the agent merges a newer base tip; excluding
 	// both keeps already-published task commits out of the scan while still
 	// excluding the upstream commits the agent merged. For unpublished tasks the
-	// recorded base is an ancestor of the merged tip, so excluding the merged tip
-	// alone is sufficient and the recorded base is redundant.
+	// recorded base is an ancestor of the merged tip: excluding it too is
+	// redundant, and doing so would let an "ours" merge drop upstream restricted
+	// content undetected (the merge tree matches the feature parent, so a combined
+	// diff omits the removed path). Keep the recorded base only when it still
+	// contributes independent history, i.e. it is not an ancestor of the verified
+	// tip.
 	excludes := []string{base}
 	if recorded != "" && recorded != base {
-		excludes = append(excludes, recorded)
+		if _, err := w.bareGit(ctx, "merge-base", "--is-ancestor", recorded, base); err != nil {
+			excludes = append(excludes, recorded)
+		}
 	}
 	names, err := w.outgoingPathsWithExcludes(ctx, head, excludes)
 	if err != nil {
@@ -519,6 +525,13 @@ func historyDiffInput(ctx context.Context, git func(context.Context, ...string) 
 // agent, so it is diffed against every verified parent and only paths differing from
 // all of them are reported. With a single base the second value is always empty and
 // the behavior matches historyDiffInput exactly.
+//
+// A merge can inherit a verified history through an earlier merge even when none of
+// its direct parents map to that tip (for example a later merge of two branches that
+// both descend from a published tip, one of which had already absorbed upstream). To
+// avoid losing that history, each walked commit records the full set of verified
+// bases it inherits, and a merge is diffed with --cc whenever its parents carry
+// different sets, not only when their single inherited tips differ.
 func historyDiffInputCore(ctx context.Context, git func(context.Context, ...string) (string, error), revArgs, bases []string) (string, string, error) {
 	args := append([]string{"rev-list", "--parents", "--topo-order", "--reverse"}, revArgs...)
 	history, err := git(ctx, args...)
@@ -528,6 +541,7 @@ func historyDiffInputCore(ctx context.Context, git func(context.Context, ...stri
 	var input, cc strings.Builder
 	remainingChecks := maxHistoricalMergeChecks
 	upstream := make(map[string]string)
+	carries := make(map[string]map[string]bool)
 	verified := make(map[string]bool, len(bases))
 	for _, b := range bases {
 		verified[b] = true
@@ -560,8 +574,10 @@ func historyDiffInputCore(ctx context.Context, git func(context.Context, ...stri
 			}
 		}
 		upstream[commit] = tip
+		carries[commit] = inheritedBases(parents, carries, verified)
 		// A merge that combines two or more distinct verified histories (a published
-		// PR task tip and the upstream base tip) must not attribute either side's
+		// PR task tip and the upstream base tip, or a later merge of branches that
+		// inherited different subsets of them) must not attribute either side's
 		// content to the agent. Diff it against every verified parent with --cc so
 		// only paths differing from all of them (genuine merge edits) are reported.
 		// This can only trigger when more than one base is supplied.
@@ -569,9 +585,13 @@ func historyDiffInputCore(ctx context.Context, git func(context.Context, ...stri
 			distinct := make(map[string]bool)
 			var verifiedParents []string
 			for _, parent := range parents {
-				ptip := upstream[parent]
-				if ptip != "" && verified[ptip] {
-					distinct[ptip] = true
+				if ps := carries[parent]; len(ps) > 0 {
+					for b := range ps {
+						distinct[b] = true
+					}
+					verifiedParents = append(verifiedParents, parent)
+				} else if verified[parent] {
+					distinct[parent] = true
 					verifiedParents = append(verifiedParents, parent)
 				}
 			}
@@ -596,6 +616,24 @@ func historyDiffInputCore(ctx context.Context, git func(context.Context, ...stri
 		input.WriteByte('\n')
 	}
 	return input.String(), cc.String(), nil
+}
+
+// inheritedBases returns the set of verified bases a commit inherits from its
+// parents: the union of what each walked parent carries, plus any parent that is
+// itself a verified boundary tip (excluded commits are not walked, so a verified
+// base appears here only as a missing parent).
+func inheritedBases(parents []string, carries map[string]map[string]bool, verified map[string]bool) map[string]bool {
+	set := make(map[string]bool)
+	for _, parent := range parents {
+		if ps := carries[parent]; len(ps) > 0 {
+			for b := range ps {
+				set[b] = true
+			}
+		} else if verified[parent] {
+			set[parent] = true
+		}
+	}
+	return set
 }
 
 func (w Workspace) scanOutgoingObjects(ctx context.Context, objects string, secrets []string) error {

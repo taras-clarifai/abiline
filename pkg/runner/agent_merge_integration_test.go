@@ -132,6 +132,88 @@ func TestIntegrationAgentMergeRestrictedPath(t *testing.T) {
 			t.Fatalf("candidate does not contain the agent's feature")
 		}
 	})
+
+	// unpublished_ours_merge guards finding: when the recorded base is an
+	// ancestor of the verified upstream tip, excluding both lets an "ours"
+	// merge drop the upstream restricted path undetected (the merge tree matches
+	// the feature parent, so a combined diff omits the removed path). The scan
+	// must still catch the removal.
+	t.Run("unpublished_ours_merge", func(t *testing.T) {
+		ctx := t.Context()
+		w := publishedWorkspaceFixture(t)
+		w.Published = ""
+		wsWrite(t, w.Path, "feature", "local\n")
+		commitInWorktree(t, w, "Feature")
+		advanceRemoteBase(t, w, ".env", "upstream\n")
+		// Agent merges upstream with -s ours, retaining the feature tree and
+		// dropping the upstream .env.
+		fixtureGit(t, w.Path, "fetch", w.Remote, w.upstreamBranch())
+		fixtureGit(t, w.Path, "-c", "user.name=Dev", "-c", "user.email=d@example.invalid",
+			"merge", "--no-edit", "-s", "ours", "FETCH_HEAD")
+		if _, _, err := w.Candidate(ctx, "agent-ours-merge", "", nil); !errors.Is(err, errHistoryPath) {
+			t.Fatalf("ours merge dropping upstream .env: err=%v, want errHistoryPath", err)
+		}
+	})
+
+	// unpublished_sequential_merges guards finding: after the agent merges U1
+	// (adds .env) and then U2, the first merge's restricted path must stay
+	// excluded from attribution. With the recorded base also excluded, U1's .env
+	// was diffed against the feature parent and blamed on the agent.
+	t.Run("unpublished_sequential_merges", func(t *testing.T) {
+		ctx := t.Context()
+		w := publishedWorkspaceFixture(t)
+		w.Published = ""
+		wsWrite(t, w.Path, "feature", "local\n")
+		commitInWorktree(t, w, "Feature")
+		advanceRemoteBase(t, w, ".env", "upstream\n")
+		agentMergeBase(t, w)
+		advanceRemoteBase(t, w, "upstream2.txt", "upstream2\n")
+		agentMergeBase(t, w)
+		head, changed, err := w.Candidate(ctx, "agent-merge-sequential", "", nil)
+		if err != nil || !changed {
+			t.Fatalf("sequential agent merges: changed=%v, err=%v", changed, err)
+		}
+		if !strings.Contains(fixtureGitOutput(t, w.Repository, "diff", "--name-only", w.Expected+".."+head), "feature") {
+			t.Fatalf("candidate does not contain the agent's feature")
+		}
+	})
+
+	// published_divergent_multilevel guards finding: a later merge of two
+	// branches that both descend from the published tip must not lose the
+	// upstream history an earlier merge absorbed. Single-tip inheritance made
+	// both parents carry only the published tip, so the merge was diffed against
+	// each parent with -m and the upstream .env (absent from one parent) was
+	// blamed on the agent. Carrying the inherited set of verified bases makes
+	// the merge use --cc, which omits paths matching any verified parent.
+	t.Run("published_divergent_multilevel", func(t *testing.T) {
+		ctx := t.Context()
+		w := publishedWorkspaceFixture(t)
+		w.UpstreamBranch = "main"
+		wsWrite(t, w.Path, "task-file", "task\n")
+		taskCommit := commitInWorktree(t, w, "Task branch commit")
+		importWorktreeHeadIntoController(t, w)
+		w.Expected, w.Published = taskCommit, taskCommit
+		wsWrite(t, w.Path, "feature", "local\n")
+		commitInWorktree(t, w, "Feature")
+		advanceRemoteBase(t, w, ".env", "upstream\n")
+		agentMergeBase(t, w)
+		// A second branch off the published tip, merged back in. Its parent
+		// carries only the published history.
+		fixtureGit(t, w.Path, "branch", "side", taskCommit)
+		fixtureGit(t, w.Path, "checkout", "side")
+		wsWrite(t, w.Path, "side", "side\n")
+		commitInWorktree(t, w, "Side")
+		fixtureGit(t, w.Path, "checkout", w.Branch)
+		fixtureGit(t, w.Path, "-c", "user.name=Dev", "-c", "user.email=d@example.invalid",
+			"merge", "--no-edit", "side")
+		head, changed, err := w.Candidate(ctx, "agent-merge-multilevel", "", nil)
+		if err != nil || !changed {
+			t.Fatalf("multilevel PR agent merge: changed=%v, err=%v", changed, err)
+		}
+		if !strings.Contains(fixtureGitOutput(t, w.Repository, "diff", "--name-only", w.Published+".."+head), "feature") {
+			t.Fatalf("candidate does not contain the agent's feature")
+		}
+	})
 }
 
 // TestIntegrationAgentMergeFastForward verifies that an agent-initiated
