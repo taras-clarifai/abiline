@@ -52,10 +52,20 @@ func (w Workspace) cacheSubmoduleRefs(stage string) error {
 		return nil
 	}
 	cache := w.submoduleCache()
-	if err := os.RemoveAll(cache); err != nil {
+	// Move the existing cache aside before replacing it so a crash leaves either the
+	// old or the new cache, not a partially deleted directory.
+	stale := cache + ".old"
+	_ = os.RemoveAll(stale)
+	if _, err := os.Lstat(cache); err == nil {
+		if err := os.Rename(cache, stale); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(stage, cache); err != nil {
+		_ = os.Rename(stale, cache)
 		return err
 	}
-	return os.Rename(stage, cache)
+	return os.RemoveAll(stale)
 }
 
 // Keep authenticated Git in a private checkout of the verified commit. Never use remotes from the writable workspace.
@@ -68,15 +78,21 @@ func (w Workspace) fetchSubmoduleRefs(ctx context.Context, cache, pat string) er
 		return err
 	}
 	if !info.IsDir() {
-		return ErrWorkspaceIdentity
+		return w.buildSubmoduleCache(ctx, pat)
 	}
 	head, err := controllerGit(ctx, cache, nil, "rev-parse", "HEAD")
 	if err != nil {
-		return err
+		if errors.Is(err, ErrProcessActive) {
+			return err
+		}
+		return w.buildSubmoduleCache(ctx, pat)
 	}
 	pinsChanged, configChanged, err := w.submoduleChanges(ctx, head, w.Expected, false)
 	if err != nil {
-		return err
+		if errors.Is(err, ErrProcessActive) {
+			return err
+		}
+		return w.buildSubmoduleCache(ctx, pat)
 	}
 	if pinsChanged || configChanged {
 		return w.buildSubmoduleCache(ctx, pat)
