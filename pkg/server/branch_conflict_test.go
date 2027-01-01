@@ -786,11 +786,23 @@ git -C dep checkout --detach FETCH_HEAD`)
 }
 
 func TestIntegrationClosedOwnPublicationPRRecovery(t *testing.T) {
-	for _, keepOpen := range []bool{false, true} {
+	for _, tc := range []struct {
+		keepOpen      bool
+		branchDeleted bool
+	}{
+		{false, false},
+		{true, false},
+		{false, true},
+		{true, true},
+	} {
 		name := "default"
-		if keepOpen {
+		if tc.keepOpen {
 			name = "keep_open"
 		}
+		if tc.branchDeleted {
+			name += "_branch_deleted"
+		}
+		keepOpen := tc.keepOpen
 		t.Run(name, func(t *testing.T) {
 			var draft atomic.Pointer[db.Task]
 			var prClosed atomic.Bool
@@ -875,6 +887,16 @@ func TestIntegrationClosedOwnPublicationPRRecovery(t *testing.T) {
 
 			prClosed.Store(true)
 
+			// Simulate GitHub's "delete head branches on merge": the marker PR is
+			// merged and closed, and the remote branch is gone. Recovery must still
+			// adopt the closed PR instead of wedging behind errBranchGone.
+			if tc.branchDeleted {
+				fixtureGit(t, service.remoteURL(""), "branch", "-D", task.Branch)
+				if head, hErr := service.workspace(task).RemoteHead(ctx, ""); hErr != nil || head != "" {
+					t.Fatalf("expected deleted branch to have no remote head: %q %v", head, hErr)
+				}
+			}
+
 			_, _, err = service.prepareExecution(ctx, db.GetExecutionByIDRow{
 				TaskID:     task.ID,
 				TargetType: targetIssue,
@@ -899,5 +921,123 @@ func TestIntegrationClosedOwnPublicationPRRecovery(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestIntegrationClosedOwnPublicationPRRecoveryEmptySession(t *testing.T) {
+	var draft atomic.Pointer[db.Task]
+	var prClosed atomic.Bool
+
+	service := workerFixture(t, func(w http.ResponseWriter, r *http.Request) bool {
+		task := draft.Load()
+		if task == nil || !prClosed.Load() {
+			return false
+		}
+		body := "Closes owner/tracker#42\n\n" + publicationMarker(task.ID)
+		switch r.URL.Path {
+		case "/repos/owner/backend/pulls":
+			if r.Method == http.MethodGet {
+				fmt.Fprintf(w, `[{"number":12,"state":"closed","draft":true,"body":%q,
+					"base":{"ref":%q,"repo":{"full_name":"owner/backend"}},
+					"head":{"ref":%q,"sha":%q,"repo":{"full_name":"owner/backend"}}}]`,
+					body, task.BaseBranch, task.Branch, task.PublishedSha)
+				return true
+			}
+		case "/repos/owner/backend/pulls/12":
+			fmt.Fprintf(w, `{"number":12,"state":"closed","draft":true,"body":%q,
+				"base":{"ref":%q,"repo":{"full_name":"owner/backend"}},
+				"head":{"ref":%q,"sha":%q,"repo":{"full_name":"owner/backend"}}}`,
+				body, task.BaseBranch, task.Branch, task.PublishedSha)
+			return true
+		}
+		return false
+	}, func(w http.ResponseWriter, r *http.Request) bool {
+		task := draft.Load()
+		if task == nil {
+			return false
+		}
+		switch r.URL.Path {
+		case "/repos/owner/backend/pulls":
+			if r.Method == http.MethodGet {
+				fmt.Fprint(w, "[]")
+				return true
+			}
+			fallthrough
+		case "/repos/owner/backend/pulls/12":
+			fmt.Fprintf(w, `{"number":12,"state":"open","draft":true,
+				"base":{"ref":%q,"repo":{"full_name":"owner/backend"}},
+				"head":{"ref":%q,"sha":%q,"repo":{"full_name":"owner/backend"}}}`,
+				task.BaseBranch, task.Branch, task.PublishedSha)
+		case "/repos/owner/backend/branches/" + task.Branch:
+			fmt.Fprintf(w, `{"name":%q,"commit":{"sha":%q}}`, task.Branch, task.PublishedSha)
+		default:
+			return false
+		}
+		return true
+	})
+
+	setAgentScript(t, service, "echo changed > README")
+	execution := executeIssueFixture(t, service)
+
+	ctx := t.Context()
+	task, err := service.store.GetTaskByID(ctx, execution.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task.PublishedSha = execution.CandidateSha
+	draft.Store(&task)
+
+	if err := service.publishPending(ctx, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+
+	task, err = service.store.GetTaskByID(ctx, execution.TaskID)
+	if err != nil || !task.PullNumber.Valid || task.PullNumber.Int64 != 12 {
+		t.Fatalf("expected linked PR after publication: %v, %v", task.PullNumber, err)
+	}
+
+	originalBranch := task.Branch
+
+	if err := service.store.RecordAssociatedPull(ctx, db.RecordAssociatedPullParams{
+		ID:         task.ID,
+		PullNumber: sql.NullInt64{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	prClosed.Store(true)
+
+	if err := service.store.RecordWorkspace(ctx, db.RecordWorkspaceParams{
+		ID:          task.ID,
+		Branch:      task.Branch,
+		SessionID:   "",
+		ExpectedSha: task.ExpectedSha,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	space := service.workspace(task)
+	for _, p := range []string{space.Path, space.Repository} {
+		if err := os.RemoveAll(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	state, prepared, err := service.prepareExecution(ctx, db.GetExecutionByIDRow{
+		TaskID:     task.ID,
+		TargetType: targetIssue,
+		EventType:  eventIssueComment,
+	})
+	if err != nil {
+		t.Fatalf("expected prepareExecution to succeed for empty-session recovery, got: %v", err)
+	}
+	if !state.Created {
+		t.Fatalf("expected workspace to be created")
+	}
+	if prepared.Branch == originalBranch {
+		t.Fatalf("expected new branch after recovery, got same branch: %q", prepared.Branch)
+	}
+	if prepared.SessionID == "" {
+		t.Fatal("expected non-empty session ID after recovery")
 	}
 }
