@@ -78,6 +78,60 @@ func TestIntegrationHookSubmoduleState(t *testing.T) {
 	}
 }
 
+// TestIntegrationHookSubmoduleIgnoreAll pins the threat model that
+// hashWorktree's doc comment already claims: a dirty submodule gitlink must
+// still surface when submodule.<name>.ignore=all is configured (whether in the
+// tracked .gitmodules or repo-local .git/config), so a hook that mutates or
+// commits inside the submodule is caught by ErrHookChanges instead of silently
+// leaving the before/after snapshots equal. Mirrors the publication-gate
+// coverage in TestIntegrationCandidateBlocksModifiedSubmodule.
+func TestIntegrationHookSubmoduleIgnoreAll(t *testing.T) {
+	ctx := t.Context()
+	worktree := buildWorkspaceWithSubmoduleFixture(t)
+	space := Workspace{
+		Path:       worktree,
+		Branch:     "main",
+		Submodules: true,
+		GitCommand: []string{"/usr/bin/git"},
+	}
+	fixtureGit(t, worktree, "config", "submodule.dep.ignore", "all")
+	noOpHook := writeHookScript(t, "exit 0\n")
+
+	cleanHash, err := space.hookState(ctx)
+	if err != nil {
+		t.Fatalf("clean workspace hookState should succeed under ignore=all, got %v", err)
+	}
+	if cleanHash == ([sha256.Size]byte{}) {
+		t.Fatal("clean workspace hookState returned a zero hash")
+	}
+	if err := space.Hook(ctx, []string{"/bin/sh", "-s"}, noOpHook, nil); err != nil {
+		t.Fatalf("no-op hook on a clean submodule workspace with ignore=all should succeed, got %v", err)
+	}
+
+	// A hook that mutates a file inside the submodule working tree must trip
+	// ErrHookChanges. Without --ignore-submodules=none the " M dep" gitlink
+	// entry is suppressed by ignore=all, the recursion is skipped and the
+	// before/after snapshots are equal, so this is the exact regression.
+	mutateSubmodule := writeHookScript(t, "printf hook-change > dep/injected\n")
+	if err := space.Hook(ctx, []string{"/bin/sh", "-s"}, mutateSubmodule, nil); !errors.Is(err, ErrHookChanges) {
+		t.Fatalf("hook modifying a submodule file under ignore=all should return ErrHookChanges, got %v", err)
+	}
+	if err := os.Remove(filepath.Join(worktree, "dep", "injected")); err != nil {
+		t.Fatal(err)
+	}
+	if err := space.Hook(ctx, []string{"/bin/sh", "-s"}, noOpHook, nil); err != nil {
+		t.Fatalf("no-op hook should succeed after removing the hook-caused submodule file, got %v", err)
+	}
+
+	// A hook that advances the submodule HEAD (a committed pin change) moves
+	// only the gitlink, which ignore=all hides from a plain `git status`; the
+	// recursion restored by --ignore-submodules=none must still capture it.
+	commitInsideSubmodule := writeHookScript(t, "git -C dep -c user.name=Hook -c user.email=hook@example.invalid commit --allow-empty -m 'Hook pin'\n")
+	if err := space.Hook(ctx, []string{"/bin/sh", "-s"}, commitInsideSubmodule, nil); !errors.Is(err, ErrHookChanges) {
+		t.Fatalf("hook committing inside a submodule under ignore=all should return ErrHookChanges, got %v", err)
+	}
+}
+
 func TestIntegrationHookNestedSubmoduleState(t *testing.T) {
 	ctx := t.Context()
 	worktree := buildWorkspaceWithNestedSubmoduleFixture(t)

@@ -131,7 +131,7 @@ func (w Workspace) hashWorktree(ctx context.Context, rel string, root *os.Root, 
 		}
 		io.WriteString(hash, value+"\x00")
 	}
-	status, err := w.localGit(ctx, gitArgs("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--no-renames")...)
+	status, err := w.localGit(ctx, gitArgs("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--no-renames", "--ignore-submodules=none")...)
 	if err != nil {
 		return err
 	}
