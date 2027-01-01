@@ -212,9 +212,11 @@ func (s *Service) prepareExecution(ctx context.Context, execution db.GetExecutio
 	}
 	state, task, err := s.prepare(ctx, execution.TaskID)
 	if errors.Is(err, errLinkedPullClosed) && canReplaceClosedReview(task, execution.TargetType) {
-		if reloaded, rErr := s.loadOpenTask(ctx, task.ID); rErr == nil {
-			task = reloaded
+		reloaded, rErr := s.loadOpenTask(ctx, task.ID)
+		if rErr != nil {
+			return state, task, safePhaseError(rErr, errExecutionState)
 		}
+		task = reloaded
 		if err := s.replaceClosedIssueBranch(ctx, task); err != nil {
 			return state, task, err
 		}
