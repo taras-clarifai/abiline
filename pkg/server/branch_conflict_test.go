@@ -786,11 +786,23 @@ git -C dep checkout --detach FETCH_HEAD`)
 }
 
 func TestIntegrationClosedOwnPublicationPRRecovery(t *testing.T) {
-	for _, keepOpen := range []bool{false, true} {
+	for _, tc := range []struct {
+		keepOpen      bool
+		branchDeleted bool
+	}{
+		{false, false},
+		{true, false},
+		{false, true},
+		{true, true},
+	} {
 		name := "default"
-		if keepOpen {
+		if tc.keepOpen {
 			name = "keep_open"
 		}
+		if tc.branchDeleted {
+			name += "_branch_deleted"
+		}
+		keepOpen := tc.keepOpen
 		t.Run(name, func(t *testing.T) {
 			var draft atomic.Pointer[db.Task]
 			var prClosed atomic.Bool
@@ -874,6 +886,16 @@ func TestIntegrationClosedOwnPublicationPRRecovery(t *testing.T) {
 			}
 
 			prClosed.Store(true)
+
+			// Simulate GitHub's "delete head branches on merge": the marker PR is
+			// merged and closed, and the remote branch is gone. Recovery must still
+			// adopt the closed PR instead of wedging behind errBranchGone.
+			if tc.branchDeleted {
+				fixtureGit(t, service.remoteURL(""), "branch", "-D", task.Branch)
+				if head, hErr := service.workspace(task).RemoteHead(ctx, ""); hErr != nil || head != "" {
+					t.Fatalf("expected deleted branch to have no remote head: %q %v", head, hErr)
+				}
+			}
 
 			_, _, err = service.prepareExecution(ctx, db.GetExecutionByIDRow{
 				TaskID:     task.ID,

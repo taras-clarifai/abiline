@@ -38,9 +38,6 @@ func (s *Service) issueBranchHead(ctx context.Context, task db.Task) (string, er
 		s.logError(ctx, "cannot inspect issue branch", err, "branch", task.Branch)
 		return "", safePhaseError(err, errBranchCheck)
 	}
-	if head == "" {
-		return "", errBranchGone
-	}
 	pull, err := s.findPublicationPR(ctx, task)
 	if err != nil {
 		s.logError(ctx, "cannot verify issue branch ownership", err, "branch", task.Branch)
@@ -51,15 +48,28 @@ func (s *Service) issueBranchHead(ctx context.Context, task db.Task) (string, er
 	}
 	if pull != nil {
 		if pull.state != "open" {
+			// The branch may be gone precisely because the publication PR merged
+			// (e.g. GitHub's "delete head branches on merge"); adopt the closed
+			// marker PR so FinalizeClosedPullIfIdle can finalize the task instead
+			// of wedging it behind errBranchGone, which 69ee880 intended but made
+			// unreachable by placing adoption after the head-existence bail-out.
 			if err := s.adoptClosedPublicationPR(ctx, task, pull); err != nil {
 				s.logError(ctx, "cannot adopt closed publication pull request", err, "branch", task.Branch)
 				return "", errBranchCheck
 			}
 			return "", errLinkedPullClosed
 		}
+		if head == "" {
+			// An open PR exists for this branch but the remote head could not be
+			// read; treat it as a missing branch rather than risking a stale SHA.
+			return "", errBranchGone
+		}
 		if pull.sha != head {
 			return "", errBranchOwner
 		}
+	}
+	if head == "" {
+		return "", errBranchGone
 	}
 	return head, s.verifyWritableHead(ctx, task.SourceRepository, task.Branch, head)
 }
